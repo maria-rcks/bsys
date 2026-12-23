@@ -103,6 +103,7 @@ What its image uses, by the list of its agent. "In the code" means only that bsy
 - **Missing altogether:** `x-systemd.device-timeout`, `StandardOutput=journal+console`, `system.conf.d`, `user.conf.d`, `sleep.conf.d`, `environment.d`, `systemd-run`, limits on slices, and the parts for networkd's files, `networkctl`, `systemd-networkd-wait-online`, names (resolved) and time (timesyncd).
 - **In the code:** `fstab` with labels, bind mounts and `nofail`, an `uninitialized` machine-id, lingering users, `LoadCredential=`, timers with `Persistent=` and `RandomizedDelaySec=`, `IOSchedulingClass=`, memory and processor settings, `Delegate=`, `systemctl` with `--global`, `--no-block`, `--failed` and `mask`.
 - **Packages:** the hooks `DPkg::Pre-Invoke` (takes the snapshot; without it there is no undo) and `Post-Invoke`, `dpkg-query --admindir`, `apt-mark showmanual`, pins, `--force-confold`, and a readable `/var/lib/dpkg/status`.
+- **Going back and forth:** an undo brings back the old manager, but not `/home`, `/var/log` and `/var/lib/bloodos`. What bsys writes there must let systemd start afterwards, and the other way round (untested). `/sbin/init` belongs to bsys's own package, which excludes `systemd-sysv`. If both are ever to be installed together, the link needs a `dpkg-divert`, and a test that reinstalls `systemd-sysv`.
 - **Beside it:** rootless podman with a divided group and the user's D-Bus, `dbus-broker`, and T3 Code's own user unit, which updates and restarts itself.
 
 Five behaviors to copy, each of which cost bloodos a bug:
