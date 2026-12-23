@@ -4,12 +4,13 @@ One program in Blood that is process 1 and the only manager of a Linux machine t
 
 ## The parts
 
-| Process | Size in memory | Does | When it dies |
+| Process | Memory | Does | When it dies |
 |---|---|---|---|
 | `init`, process 1 | 0.2 MB | collects ended processes, starts the manager again | the machine ends, so it does nothing else: no files, no requests, no memory taken after the start |
-| `bsys manager` | 1.9 MB | units, jobs, sockets, timers, control groups, requests | comes back within milliseconds and goes on |
-| `bsys log` | 1.1 MB | turns what services say into files | comes back; services keep writing |
-| `bsys keep` | 0.4 MB | holds copies of the listening sockets | is started again |
+| `bsys manager` | 1.3 MB | units, jobs, sockets, timers, control groups, requests | another one goes on where it stopped |
+| `bsys log` | 0.6 MB | turns what services, programs and the kernel say into files | is started again; services keep writing |
+| `bsys bus` | 0.4 MB | answers systemd's D-Bus calls by asking the manager | is started again |
+| `bsys keep` | 0.2 MB | holds copies of the listening sockets | is started again |
 
 `systemctl` and `journalctl` are links to the same program.
 
@@ -17,7 +18,7 @@ One program in Blood that is process 1 and the only manager of a Linux machine t
 
 - **Services are children of process 1, not of the manager.** The manager starts them with `CLONE_PARENT`. Process 1 passes on who ended through a pipe that it holds itself, so no news is lost while the manager is away.
 - **State is written down** after each round of events, one small record for each unit, in memory. A new manager reads it and goes on in the middle of a start or stop.
-- **Listening sockets** stay open in `keep`. The new manager takes them back, so no connection is refused.
+- **Listening sockets** stay open in `keep`. The new manager takes them back, so no connection is refused. One that was accepted in the very moment of the crash is cut.
 - **Output goes into a named pipe** for each service, opened for reading and writing by the service. Writing never fails, also when nobody reads. `/dev/stdout` works, which it doesn't under systemd.
 
 A Blood program ends when an index is out of range. Here that ends one part for a moment, not the machine.
