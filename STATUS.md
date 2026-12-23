@@ -15,7 +15,7 @@
 | Check | Result |
 |---|---|
 | `check/like_systemd.py`: 58 units started, run and stopped by systemd and by bsys | 999 of 1,000 answers the same. The other one is Ubuntu's extra `/snap/bin` in `PATH` |
-| the same, while bsys's manager is killed about 20 times | 999 of 1,000 |
+| the same, while bsys's manager is killed about 20 times | 999 of 1,000, in ten runs of ten |
 | `check/like_systemd_files.py`: 385 unit files read by both | 4,777 of 4,958 values the same. Most of the rest is order that bsys works out only at the start |
 | `check/crash.py`: connections during 36 kills of the manager | 15,012 made, none refused, 8 cut, slowest answer 18 ms |
 | `check/broken.sh`: order in a circle, nonsense units, manager and log killed, a memory hog, a processor hog, a jumping clock, a full disk | 20 of 20 |
