@@ -3,7 +3,7 @@
 
 usage (as root): bench/vm/image.py DEBIAN_FOLDER INITS_FOLDER OUT [real]
 INITS_FOLDER holds what the other systems' own `make install` made: root-dinit, root-s6, root-openrc,
-root-systemd, runit, busybox, and the two programs `first` and `ready`.
+root-systemd, runit, busybox, rust with rustysd, rsdctl and horust, and the two programs `first` and `ready`.
 
 Every case is a folder /bench/INIT/COUNT[-plain|-hang]: COUNT services that say when they run, and an
 SSH server. All systems do the same before them: mount /dev/pts, /dev/shm and the control groups,
@@ -263,6 +263,19 @@ for n, kind in COUNTS:
 
     d = case("busybox", n, kind, "/bench/bb/init", binds="/bench/cur/inittab /etc/inittab", off="/bench/bb/busybox poweroff",
              inittab="::sysinit:/bench/early.sh\n" + (f"::once:{WAIT}\n" if hang else "") + "".join(f"::respawn:{c}\n" for _, c in runs) + "::respawn:/bench/ssh.sh\n::shutdown:/bench/bb/busybox mount -o remount,ro /")
+    # Two written in Rust. Both supervise, but neither prepares a machine or turns it off: they get the
+    # same early script as dinit, and when they end, the kernel ends the machine.
+    d = case("rustysd", n, kind, "/bench/rust.sh\n/bench/rust/rustysd\n-c\n/bench/cur/config", off="/bench/bb/busybox kill -TERM 1", **{k: f"/bench/rust/rsdctl /run/rustysd/control.socket {v}" for k, v in (("stop_one", "stop bb-0.service"), ("start_one", "restart bb-0.service"), ("restart_one", "restart bb-0.service"))})
+    put(f"{d}/config/rustysd_config.toml", 'logging_dir = "/var/log/rustysd"\nlog_to_stdout = false\nlog_to_disk = true\nnotifications_dir = "/run/rustysd"\nunit_dirs = ["/bench/cur/units"]\ntarget_unit = "default.target"\n')
+    put(f"{d}/units/default.target", "[Unit]\nDescription=all\n")
+    for x, cmd in [("ssh", "/bench/ssh.sh")] + runs + ([("hang", WAIT)] if hang else []):
+        put(f"{d}/units/{x}.service", f"[Unit]\nDescription={x}\n[Service]\n" + ("Type=oneshot\n" if x == "hang" else "Restart=always\n") + f"ExecStart={cmd}\n" + ("StandardOutput=file:/dev/null\nStandardError=file:/dev/null\n" if plain else "") + "[Install]\nWantedBy=default.target\n")
+    d = case("horust", n, kind, "/bench/rust.sh\n/bench/rust/horust\n--services-path\n/bench/cur/services\n--uds-folder-path\n/run/horust", off="/bench/bb/busybox kill -TERM 1")
+    for x, cmd in [("ssh", "/bench/ssh.sh")] + runs + ([("hang", WAIT)] if hang else []):
+        out_ = "/dev/null" if plain else f"/var/log/horust-{x}.log"
+        put(f"{d}/services/{x}.toml", f"command = '{cmd}'\nstdout = '{out_}'\nstderr = '{out_}'\n[restart]\nstrategy = 'always'\n")
+put("bench/rust.sh", '#!/bench/bb/busybox sh\n/bench/early.sh\n/bench/bb/busybox mkdir -p /run/rustysd /run/horust /var/log/rustysd\nexec "$@"\n', 0o755)
+sh("cp", "-a", "--no-preserve=ownership", inits / "rust", b / "rust")
 put("etc/inittab", "")
 link("bench/bb/init", "busybox")
 (root / "bench/none").mkdir()

@@ -6,7 +6,7 @@ IMAGE_FOLDER comes from bench/vm/image.py. Without --case it runs all of them.
 """
 import argparse, collections, concurrent.futures, json, os, pathlib, re, select, statistics, subprocess, tempfile, time
 
-INITS = ["bsys", "systemd", "dinit", "runit", "s6", "openrc", "busybox"]
+INITS = ["bsys", "systemd", "dinit", "runit", "s6", "openrc", "busybox", "rustysd", "horust"]
 # name: services, kind, processors, memory, words for `first`, more for qemu, what happens to the disk
 CASES = {
     "bare": (0, "", 4, 2048, "do=boot", [], ""),
