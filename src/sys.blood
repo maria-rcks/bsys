@@ -68,6 +68,7 @@ pub shareable extern service Sys {
     fn c_accept(fd: i32, a: u64, n: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
     fn c_connect(fd: i32, @ptr a: [u8], n: u32) -> i32 fails { std.os.Errno } = "connect";
     fn c_shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn c_setsockopt64(fd: i32, level: i32, opt: i32, @ptr v: [u64], n: u32) -> i32 = "setsockopt";
     fn c_setsockopt(fd: i32, level: i32, opt: i32, @ptr v: [i32], n: u32) -> i32 = "setsockopt";
     fn c_getsockopt(fd: i32, level: i32, opt: i32, @ptr mut v: [i32], @ptr mut n: [u32]) -> i32 = "getsockopt";
     fn c_recvmsg(fd: i32, @ptr mut m: [u64], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";

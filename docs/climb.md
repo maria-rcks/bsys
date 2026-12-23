@@ -32,6 +32,7 @@ Median of 3 boots, ms from the kernel's start, before any change:
 | whole Debian, SSH | looking at all devices took 0.4 ms for each: rules asked for files that a device doesn't have, 465,000 times | the names in each device's folder are remembered, and rules that can't fit a kind of device are left out | 1.73 to 1.70 s |
 | whole Debian, SSH | drivers loaded one after the other, after everything else | the kernel's list of missing drivers is read first, and four processes load them | with the row above |
 | whole Debian, SSH | Debian's start disk: 18 MB to unpack, shell scripts, and a wait for every driver | a start disk of our own, 9 MB unpacked, which waits only for the root folder | 1.70 to 1.21 s |
+| whole Debian, SSH | `networking.service` waited 0.4 s for every driver of the machine, then `dhclient` and its scripts took 0.1 s | a network setup of our own, which reads the same file and waits only for the card | 1.21 to 0.79 s |
 
 ## Tried and undone, or not worth it
 
@@ -45,7 +46,6 @@ Median of 3 boots, ms from the kernel's start, before any change:
 
 ## Next
 
-1. Whole Debian: `networking.service` waits 0.4 s for all drivers (`udevadm settle`) before it asks for an address. A network setup of our own waits only for the card.
 1. Memory with few services: 2.2 MB, against 1.5 of busybox and 0.9 of runit.
 2. The last service on a slow disk: 130 ms after the kernel against 59 of busybox.
 3. The second set of inputs that is never looked at while tuning: Debian's own services with their real unit files.

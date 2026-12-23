@@ -749,3 +749,14 @@ Type=oneshot
 TimeoutSec=180
 RemainAfterExit=yes
 ExecStart=/usr/bin/udevadm settle
+=== networking.service.d/50-bsys.conf
+# bsys reads /etc/network/interfaces itself. What it doesn't know it gives to ifup, as before.
+[Service]
+ExecStart=
+ExecStart=@/usr/lib/bsys/bsys bsys-net network start
+ExecStop=
+ExecStop=@/usr/lib/bsys/bsys bsys-net network stop
+=== ifupdown-pre.service.d/50-bsys.conf
+[Service]
+ExecStart=
+ExecStart=@/usr/lib/bsys/bsys bsys-net network pre

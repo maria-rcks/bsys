@@ -37,7 +37,8 @@ while left and time.monotonic() < 40:
         del left[n]
     time.sleep(0.004)
 time.sleep(1)
-kb = weight(["/usr/lib/bsys/", "bsys-log", "bsys-keep", "bsys-bus"]) or weight(["/sbin/init", "systemd-journald"])
+# Everything that each system brings for its duties: process 1, log, devices, logins, addresses.
+kb = weight(["/usr/lib/bsys/", "bsys-"]) or weight(["/sbin/init", "/usr/lib/systemd/", "dhclient"])
 free = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
 # Opened only now: the login prompt hangs up everybody who had the console open before it.
 print("\nCLOCK", " ".join(f"{k}={v:.2f}" for k, v in seen.items()), f"manager_kb={kb} used_mb={(free['MemTotal'] - free['MemAvailable']) // 1024}", file=open("/dev/ttyS0", "w"), flush=True)

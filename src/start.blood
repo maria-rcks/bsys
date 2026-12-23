@@ -275,7 +275,12 @@ pub fn start_machine(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
         let st = std.sys.zero_stat()
         if Sys.c_stat(cstr(r).view_of(), mut st) == 0 { let n = st.words[5].to_u64(); let _ = poke("/sys/power/resume", "${n >> 8 & 0xfff}:${n & 0xff | n >> 12 & 0xfff00}") }
     }
-    if fs.len() == 0 { if device_path(node) is .Some(p) && dev_at(p, "add") is .Some(d) { let _ = disk_id(mut d, []); fs = d.get("ID_FS_TYPE") } }
+    // A disk that has only just appeared may not tell its size yet.
+    let known_by = mono() + 10 * SEC
+    while fs.len() == 0 && mono() < known_by {
+        if device_path(node) is .Some(p) && dev_at(p, "add") is .Some(d) { let _ = disk_id(mut d, []); fs = d.get("ID_FS_TYPE") }
+        if fs.len() == 0 { sleep_ms(2) }
+    }
     if fs.len() == 0 { return lost("$node has no file system that i know") }
     e.load(fs.replace("-", "_"), false)
     let r = mount_here(node, "/root", fs, "$options${if more.len() > 0 { ",$more" } else { "" }}")

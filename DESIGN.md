@@ -12,6 +12,7 @@ One program in Blood that is process 1 and the only manager of a Linux machine t
 | `bsys bus` | 0.4 MB | answers systemd's D-Bus calls by asking the manager | is started again |
 | `bsys keep` | 0.2 MB | holds copies of the listening sockets | is started again |
 | `bsys-dev` | 3 MB | devices: rules, names, links, modules | is started again, and doesn't look at everything once more |
+| `bsys-net` | 0.6 MB | network from `/etc/network/interfaces`, addresses that a server lends | addresses stay until their time is over; `systemctl restart networking` |
 
 `systemctl` and `journalctl` are links to the same program.
 
@@ -30,6 +31,7 @@ A Blood program ends when an index is out of range. Here that ends one part for 
 - **Control groups for each unit**, as in systemd, because limits on memory and processors are the point on a machine for agents. dinit, runit, s6 and busybox don't make them unless told to, which saves them about 0.1 ms for each service.
 - **Timeouts and timers use the clock that nobody can set.** Only `OnCalendar=` looks at the date.
 - **What is missing is said.** Security settings that bsys reads but does not apply are listed by `systemctl status`.
+- **What bsys doesn't know it gives back.** `/etc/network/interfaces` with bridges, VLANs, wireless or anything else that isn't in our reader goes to Debian's `ifup` as a whole, and the start disk refuses disks that it can't open. A wrong guess here would lock somebody out of their machine.
 - **No program of systemd in the end.** What is still borrowed is replaced one by one. The order is in [STATUS.md](STATUS.md).
 - **A start waits for nothing that nobody needs.** What takes long and is rarely used runs beside the others, and what can happen after the start does. The next start gets a list of the files that this one read, and asks the disk for them at once. Unit files lie in one file for it, and count only while the real ones are unchanged.
 
@@ -43,12 +45,12 @@ The build measures these and fails when one is over ([build/budget.sh](build/bud
 
 | What | At most |
 |---|---|
-| the program | 3600 KB |
+| the program | 3750 KB |
 | process 1 on disk | 130 KB |
 | memory of its own | 500 KB |
 | memory with its code | 2300 KB |
 
-The program was 3100 KB before it took the place of udev's daemon and `udevadm` (0.6 MB, and a library of 4.5 MB that systemd's programs share).
+The program was 3100 KB before it took the place of udev's daemon and `udevadm` (0.6 MB, and a library of 4.5 MB that systemd's programs share). The start disk took 80 KB and the network 120 KB. The network takes the place of `dhclient` (2.8 MB).
 
 ## The boundary to bloodos
 

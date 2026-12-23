@@ -1,0 +1,298 @@
+/// `bsys network start` and `stop`: what `networking.service` runs. It sets up what is marked `auto`
+/// in /etc/network/interfaces, and stays as `bsys-net` while addresses are only lent.
+namespace bsys
+
+priv const NET_RUN: str = "/run/network"
+
+priv fn config() -> Interfaces needs { Sys, std.os.Libc } {
+    let n = Interfaces { auto: [], stanzas: [], odd: "" }
+    read_interfaces("/etc/network/interfaces", mut n, 0)
+    n
+}
+
+/// What it says when something in the file is not for it.
+priv fn foreign(n: Interfaces) -> str needs { Sys, std.os.Libc } {
+    if n.odd.len() > 0 { return n.odd.clone() }
+    // Another resolver wants to hear of name servers by its own way.
+    if exists("/etc/resolvconf/run") || exists("/sbin/resolvconf") { for s in n.stanzas { if s.method == "dhcp" || s.get("dns-nameservers").len() > 0 { return "resolvconf" } } }
+    ""
+}
+
+pub fn network(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let what = if args.len() > 0 { args[0].clone() } else { "" }
+    if env("CONFIGURE_INTERFACES") == .Some("no") { return 0 }
+    let n = config()
+    let why = foreign(n)
+    match what {
+        // The unit that waits for all devices only has to when `ifup` does the work.
+        "pre" => { if why.len() > 0 { let _ = udev_settle_all(); }; 0 }
+        "start" => {
+            if why.len() > 0 { say("The file has $why, so ifup does it.\n"); return give_to_ifup(["/usr/sbin/ifup", "-a", "--read-environment"]) }
+            net_start(n)
+        }
+        "stop" => {
+            if why.len() > 0 { return give_to_ifup(["/usr/sbin/ifdown", "-a", "--read-environment", "--exclude=lo"]) }
+            net_stop(n)
+        }
+        _ => { complain("usage: bsys network start|stop"); 2 }
+    }
+}
+
+priv fn udev_settle_all() -> u8 needs { Sys, std.os.Libc } { udevadm(["settle"]) }
+
+priv fn give_to_ifup(words: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let vars: Vec<str> = []
+    for v in (read_text("/proc/self/environ") ?? "").split("\0") { if v.len() > 0 { vars.push(v.clone()) } }
+    let w = CWords.new(words)
+    let e = CWords.new(vars)
+    let _ = try Sys.c_execve(cstr(words[0]).view_of(), w.at.view_of(), e.at.view_of())
+    if !w.alive() || !e.alive() { return 127 }
+    complain("bsys-net: can't start ${words[0]}")
+    1
+}
+
+/// Runs the commands of a paragraph and the scripts of a folder, as `ifup` does.
+priv fn hooks(s: Stanza, keys: Vec<str>, mode: str, phase: str, dir: str) -> bool needs { Sys, std.os.Libc } {
+    let vars: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "IFACE=${s.name}", "LOGICAL=${if s.name == "--all" { "auto" } else { s.name.clone() }}", "ADDRFAM=${s.family}", "METHOD=${s.method}", "CLASS=auto", "MODE=$mode", "PHASE=$phase", "VERBOSITY=0"]
+    let two: Option<(std.bytes.Bytes, u64)> = if s.method == "static" { address_of(s) } else { .None }
+    for i in 0..s.keys.len() {
+        let k = upper_name(s.keys[i])
+        // The length of the net comes as a value of its own.
+        if two is .Some(_) && k == "ADDRESS" { vars.push("IF_ADDRESS=${s.values[i][0..at_byte(s.values[i], '/')]}"); continue }
+        if two is .Some(_) && k == "NETMASK" { continue }
+        vars.push("IF_$k=${s.values[i]}")
+    }
+    if two is .Some(t) { vars.push("IF_NETMASK=${if s.get("netmask").len() > 0 { s.get("netmask") } else { "${t.1}" }}") }
+    for i in 0..s.keys.len() { if has(keys, s.keys[i]) && run_with(["/bin/sh", "-c", s.values[i].clone()], vars) != 0 { complain("bsys-net: ${s.name}: '${s.values[i]}' failed"); return false } }
+    // Nobody wants to hear of the loopback.
+    if s.method == "loopback" { return true }
+    for n in list("/etc/network/$dir") {
+        let p = "/etc/network/$dir/$n"
+        if !plain_name(n) || Sys.c_access(cstr(p).view_of(), 1) != 0 { continue }
+        if run_with([p.clone()], vars) != 0 { complain("bsys-net: ${s.name}: $p failed") }
+    }
+    true
+}
+
+priv fn upper_name(s: str) -> str { let o = std.bytes.Bytes.new(); let b: [u8] = s; for c in b { o.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else if c == '-' { '_' } else { c }) }; std.text.from_utf8_lossy(o) }
+
+/// Like `run_program`, with an environment.
+priv fn run_with(words: Vec<str>, vars: Vec<str>) -> i32 needs { Sys, std.os.Libc } {
+    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
+    let at = Sys.c_addr64(mut a, b"\0", 0)
+    let w = CWords.new(words)
+    let e = CWords.new(vars)
+    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    if pid == 0 { let _ = try Sys.c_execve(cstr(words[0]).view_of(), w.at.view_of(), e.at.view_of()); Sys.c_exit(127) }
+    if pid < 0 || a[4].black_box() != 17 || !w.alive() || !e.alive() { return 127 }
+    let st: i32 = 0
+    while Sys.c_waitpid(pid.to_i32(), mut st, 0) < 0 { sleep_ms(1) }
+    if st & 0x7f != 0 { 128 + (st & 0x7f) } else { st >> 8 & 0xff }
+}
+
+/// Whether the interface is there, with the name that it keeps.
+priv fn card_ready(name: str) -> bool needs { Sys, std.os.Libc } {
+    let i = sys_of(name, "ifindex")
+    if i.len() == 0 { return false }
+    name == "lo" || !exists("/run/udev/cold") && !exists("/run/udev/data") || exists("/run/udev/data/n$i")
+}
+
+/// `ifup`, `ifdown` and `ifquery` keep in these files what is up.
+priv fn note_state(name: str, on: bool) needs { Sys, std.os.Libc } {
+    let _ = mkdirs(NET_RUN, 493)
+    let l = raw_lines("$NET_RUN/ifstate").filter { x => !x.starts_with("$name=") }
+    if on { l.push("$name=$name") }
+    let _ = replace_file("$NET_RUN/ifstate", if l.len() > 0 { "${join(l, "\n")}\n" } else { "" }, 420, false)
+    let _ = replace_file("$NET_RUN/ifstate.$name", if on { "$name\n" } else { "" }, 420, false)
+}
+
+/// Everything of one interface that needs no server. Answers whether a server is to be asked.
+priv fn bring_up(n: Interfaces, name: str, mut l: Link) -> bool needs { Sys, std.os.Libc } {
+    let ask = false
+    let index = number(sys_of(name, "ifindex")) ?? 0
+    for s in n.stanzas {
+        if s.name != name { continue }
+        if !hooks(s, ["pre-up"], "start", "pre-up", "if-pre-up.d") { return false }
+        let conf = "/proc/sys/net/ipv6/conf/$name"
+        if s.family == "inet6" {
+            for k in [("accept_ra", s.get("accept_ra")), ("autoconf", s.get("autoconf")), ("use_tempaddr", s.get("privext"))] { if k.1.len() > 0 { let _ = poke("$conf/${k.0}", k.1) } }
+            if s.method == "auto" { let _ = poke("$conf/accept_ra", if s.get("accept_ra").len() > 0 { s.get("accept_ra") } else { "2" }); let _ = poke("$conf/autoconf", "1") }
+            if s.method == "static" && s.get("accept_ra").len() == 0 { let _ = poke("$conf/accept_ra", "0") }
+        }
+        let hw = after(s.get("hwaddress"), "ether ") ?? s.get("hwaddress")
+        if hw.contains(":") { let b = std.bytes.Bytes.new(); b.push_u16_le(1); for x in hw.trim().split(":") { b.push_byte((hex_number(x) ?? 0).to_u8()) }; let _ = if_up(name, false); let _ = if_set(name, 0x8924, b) }
+        if number(s.get("mtu")) is .Some(m) { let b = std.bytes.Bytes.new(); b.push_u32_le(m.to_u32()); let _ = if_set(name, 0x8922, b) }
+        let r = if_up(name, true)
+        if r != 0 { complain("bsys-net: can't turn on $name"); return false }
+        if s.method == "dhcp" { ask = true }
+        if s.method == "static" {
+            let a = address_of(s) ?? { complain("bsys-net: $name: '${s.get("address")}' is no address"); return false }
+            let metric = number(s.get("metric")) ?? 0
+            let e = l.address(index, a.0, a.1, read_v4(s.get("broadcast")), 0, true)
+            if e != 0 { complain("bsys-net: $name: can't set ${s.get("address")} (error $e)"); return false }
+            // Nobody can use a new IPv6 address before the kernel has asked whether it is taken.
+            if s.family == "inet6" { for _ in 0..(number(s.get("dad-attempts")) ?? 60) * 20 { if !tentative(index) { break }; sleep_ms(5) } }
+            let g = s.get("gateway")
+            if g.len() > 0 && g != "none" {
+                let over = bytes_of(g) ?? { complain("bsys-net: $name: '$g' is no address"); return false }
+                let none = std.bytes.Bytes.new()
+                for _ in 0..over.len() { none.push_byte(0) }
+                let e2 = l.route(index, none, 0, .Some(over), metric, false, true, true)
+                if e2 != 0 { complain("bsys-net: $name: can't set the way over $g (error $e2)") }
+            }
+        }
+        let dns = fields("${s.get("dns-nameservers")} ${s.get("dns-nameserver")}")
+        if dns.len() > 0 { write_resolver(dns, s.get("dns-domain"), s.get("dns-search")) }
+        // Those of a lent address run when it is there.
+        if s.method != "dhcp" && !hooks(s, ["up", "post-up"], "start", "post-up", "if-up.d") { return false }
+    }
+    if !ask { note_state(name, true) }
+    ask
+}
+
+/// Whether the kernel still checks one of the interface's own addresses. Those that begin with fe80 are
+/// the kernel's business.
+priv fn tentative(index: u64) -> bool needs { Sys, std.os.Libc } {
+    for l in raw_lines("/proc/net/if_inet6") { let f = fields(l); if f.len() == 6 && hex_number(f[1]) == .Some(index) && f[3] == "00" && (hex_number(f[4]) ?? 0) & 0x40 != 0 { return true } }
+    false
+}
+
+/// The file is only written when it is a plain one. A link belongs to another resolver.
+priv fn write_resolver(dns: Vec<str>, domain: str, search: str) needs { Sys, std.os.Libc } {
+    if dns.len() == 0 || link_info("/etc/resolv.conf") is .Some(i) && i.is_link() { return }
+    let t = ""
+    if domain.len() > 0 { t.push("domain $domain\n") }
+    if search.len() > 0 { t.push("search $search\n") } else if domain.len() > 0 { t.push("search $domain\n") }
+    for d in dns { t.push("nameserver $d\n") }
+    if (read_text("/etc/resolv.conf") ?? "") != t { let _ = replace_file("/etc/resolv.conf", t, 420, false) }
+}
+
+priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
+    let _ = mkdirs(NET_RUN, 493)
+    let l = Link.open(0)
+    let left = n.auto.clone()
+    let clients: Vec<Client> = []
+    let code: u8 = 0
+    let end = mono() + 60 * SEC
+    // The scripts also run once for all together, before the first and after the last.
+    let whole = Stanza { name: "--all", family: "meta", method: "none", keys: [], values: [] }
+    let _ = hooks(whole, [], "start", "pre-up", "if-pre-up.d")
+    // Each as soon as it is there. A card that never comes doesn't hold up the others.
+    while left.len() > 0 && mono() < end {
+        let wait: Vec<str> = []
+        for name in left {
+            if !card_ready(name) { wait.push(name.clone()); continue }
+            if n.stanzas.find_index({ s => s.name == name }) is .None { complain("bsys-net: nothing says what $name should be"); code = 1; continue }
+            if !bring_up(n, name, mut l) { continue }
+            let metric: u64 = 0
+            for s in n.stanzas { if s.name == name && s.method == "dhcp" { metric = number(s.get("metric")) ?? 0 } }
+            if Client.new(name, metric) is .Some(c) { clients.push(c) } else { complain("bsys-net: can't ask for an address on $name"); code = 1 }
+        }
+        left = move wait
+        for i in 0..clients.len() { if clients[i].turn(mut l) { settled(n, clients, i) } }
+        if left.len() > 0 { sleep_ms(1) }
+    }
+    for x in left { complain("bsys-net: there is no $x"); code = 1 }
+    if clients.len() == 0 { let _ = hooks(whole, [], "start", "post-up", "if-up.d"); return code }
+    // From here in two: one goes on asking, the other ends when all have an address, or after a minute.
+    let ends: [i32; 2] = [-1, -1]
+    let _ = Sys.c_pipe2(mut ends, O_CLOEXEC)
+    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
+    let at = Sys.c_addr64(mut a, b"\0", 0)
+    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    if a[4].black_box() != 17 { return 1 }
+    if pid > 0 {
+        close(ends[1])
+        let p: [u32; 2] = [ends[0].to_u32(), 1]
+        if Sys.c_poll(mut p, 1, 60000) <= 0 { complain("bsys-net: no server gave an address within a minute. It goes on asking."); return 1 }
+        let _ = hooks(whole, [], "start", "post-up", "if-up.d")
+        return code
+    }
+    close(ends[0])
+    let _ = Sys.c_setsid()
+    let _ = replace_file("$NET_RUN/bsys-net.pid", "${Sys.c_getpid()}\n", 420, false)
+    let events = Link.open(1)
+    let told = false
+    let up: Vec<bool> = [sys_of(c.name, "carrier") == "1" for c in clients]
+    loop {
+        for i in 0..clients.len() { if clients[i].turn(mut l) { settled(n, clients, i) } }
+        let all = true
+        let next: u64 = std.u64.MAX
+        for c in clients { if !c.done { all = false }; next = std.num.min(next, c.next) }
+        if all && !told { told = true; let _ = write(ends[1], "x"); close(ends[1]) }
+        let p: Vec<u32> = [events.fd.to_u32(), 1]
+        for c in clients { p.push(c.fd.to_u32()); p.push(1) }
+        let now = mono()
+        let ms: i32 = if next <= now { 0 } else { std.num.min((next - now) / 1000 + 1, 86_400_000).to_i32() }
+        let len = p.len()
+        let _ = Sys.c_poll(mut p.slice_mut(0, len), len / 2, ms)
+        if p[1] >> 16 != 0 {
+            // A cable was plugged in, or a card is gone.
+            let b = std.bytes.Bytes.zeroed(8192)
+            let _ = read(events.fd, mut b.slice_mut(0, 8192))
+            for i in 0..clients.len() {
+                let on = sys_of(clients[i].name, "carrier") == "1"
+                if on && !up[i] { clients[i].woken() }
+                up[i] = on
+                if sys_of(clients[i].name, "ifindex").len() == 0 { return 0 }
+            }
+        }
+        continue()
+    }
+}
+
+/// An address came, or went.
+priv fn settled(n: Interfaces, all: Vec<Client>, i: u64) needs { Sys, std.os.Libc } {
+    let name = all[i].name.clone()
+    if !all[i].has { return }
+    let dns: Vec<str> = []
+    let domain = ""
+    let search = ""
+    for c in all { if c.has { for d in c.lease.dns { add_new(mut dns, d) }; if domain.len() == 0 { domain = c.lease.domain.clone() }; if search.len() == 0 { search = c.lease.search.clone() } } }
+    write_resolver(dns, domain, search)
+    let host = (read_text("/proc/sys/kernel/hostname") ?? "").trim()
+    if all[i].lease.name.len() > 0 && (host.len() == 0 || host == "localhost" || host == "(none)") { let _ = Sys.c_sethostname(all[i].lease.name) }
+    if (read_text("$NET_RUN/ifstate.$name") ?? "").len() > 0 { return }
+    note_state(name, true)
+    for s in n.stanzas { if s.name == name && s.method == "dhcp" { let _ = hooks(s, ["up", "post-up"], "start", "post-up", "if-up.d") } }
+}
+
+priv fn net_stop(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
+    if number((read_text("$NET_RUN/bsys-net.pid") ?? "").trim()) is .Some(p) && (read_text("/proc/$p/cmdline") ?? "").starts_with("bsys-net") { let _ = send(p.to_i32(), 15) }
+    let _ = unlink("$NET_RUN/bsys-net.pid")
+    // At the end of the machine the kernel does the rest, unless somebody wants to do something first.
+    let last = exists("/run/bsys/ending")
+    let whole = Stanza { name: "--all", family: "meta", method: "none", keys: [], values: [] }
+    let _ = hooks(whole, [], "stop", "pre-down", "if-down.d")
+    for name in n.auto {
+        if name == "lo" { continue }
+        for s in n.stanzas { if s.name == name { let _ = hooks(s, ["down", "pre-down"], "stop", "pre-down", "if-down.d") } }
+        // One that is set up by hand is left as it is.
+        let by_hand = n.stanzas.find_index({ s => s.name == name && s.method != "manual" }) is .None
+        if !last && !by_hand { let _ = flush(name); let _ = if_up(name, false) }
+        for s in n.stanzas { if s.name == name { let _ = hooks(s, ["post-down"], "stop", "post-down", "if-post-down.d") } }
+        note_state(name, false)
+    }
+    let _ = hooks(whole, [], "stop", "post-down", "if-post-down.d")
+    0
+}
+
+/// Takes all IPv4 addresses from an interface. Those of IPv6 go when it is turned off.
+priv fn flush(name: str) -> i32 needs { Sys, std.os.Libc } {
+    let index = number(sys_of(name, "ifindex")) ?? return -1
+    let l = Link.open(0)
+    let b = std.bytes.Bytes.new()
+    b.push_byte(2); b.push_byte(0); b.push_byte(0); b.push_byte(0); b.push_u32_le(0)
+    let found = l.list(22, b)
+    for m in found {
+        if m.len() < 24 || std.bytes.load_u32_le(m, 4) != index.to_u32() { continue }
+        let i: u64 = 8
+        while i + 4 <= m.len() {
+            let len = std.bytes.load_u16_le(m, i).to_u64()
+            if len < 4 || i + len > m.len() { break }
+            if std.bytes.load_u16_le(m, i + 2) == 2 && len == 8 { let a = std.bytes.Bytes.new(); a.push_bytes(m.view_range(i + 4, i + 8)); let _ = l.address(index, a, m.byte(1).to_u64(), .None, 0, false) }
+            i += (len + 3) / 4 * 4
+        }
+    }
+    0
+}

@@ -1,0 +1,303 @@
+/// Asking for an address: DHCP, RFC 2131 and 2132, for all interfaces of a machine in one process.
+namespace bsys
+
+@derive(Copy, Eq)
+priv enum At { Look, Again, Request, Bound, Renew, Rebind }
+
+/// What a server gave.
+pub struct Lease { addr: u32, server: u32, mask: u32, routers: Vec<u32>, dns: Vec<str>, domain: str, search: str, name: str, mtu: u64, life: u64, t1: u64, t2: u64, routes: Vec<(u32, u64, u32)> }
+priv fn no_lease() -> Lease { Lease { addr: 0, server: 0, mask: 0, routers: [], dns: [], domain: "", search: "", name: "", mtu: 0, life: 0, t1: 0, t2: 0, routes: [] } }
+
+pub struct Client {
+    name: str, index: u64, mac: std.bytes.Bytes, fd: i32, at: At, xid: u32, began: u64, next: u64, wait: u64, lease: Lease, since: u64, metric: u64
+    /// Whether an address is set now.
+    has: bool, done: bool, tries: u64
+}
+
+pub fn Client.new(name: str, metric: u64) -> Option<Client> needs { Sys, std.os.Libc } {
+    let index = number(sys_of(name, "ifindex")) ?? return .None
+    let mac = std.bytes.Bytes.new()
+    for x in sys_of(name, "address").split(":") { mac.push_byte((hex_number(x) ?? 0).to_u8()) }
+    if mac.len() != 6 { return .None }
+    // Whole IP packets, because the interface has no address yet.
+    let fd: i32 = try { Sys.c_socket(17, 2 | O_CLOEXEC | O_NONBLOCK, 8)? } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { return .None }
+    if !(try { Sys.c_bind(fd, card(index, std.bytes.Bytes.new()).view_of(), 20)? == 0 } catch { std.os.Errno { .. } => false }) { close(fd); return .None }
+    // Only answers to a DHCP client: UDP, not a later part of a packet, to port 68.
+    let code: Vec<u64> = [0x30 | 9 << 32, 0x15 | 6 << 24 | 17 << 32, 0x28 | 6 << 32, 0x45 | 4 << 16 | 0x1fff << 32, 0xb1, 0x48 | 2 << 32, 0x15 | 1 << 24 | 68 << 32, 0x06 | 0xffff << 32, 0x06]
+    let prog: [u64; 2] = [code.len(), Sys.c_addr64(mut code.slice_mut(0, 9), b"\0", 0)]
+    if Sys.c_setsockopt64(fd, 1, 26, prog, 16) != 0 || code[0].black_box() == 0 { complain("bsys-net: $name: can't filter packets") }
+    let dice: [u64; 1] = [0]
+    let _ = try Sys.c_syscall(318, Sys.c_addr64(mut dice, b"\0", 0), 8, 0, 0, 0)
+    let c = Client { name: name.clone(), index, mac: move mac, fd, at: .Look, xid: (dice[0].black_box() & 0xffff_ffff).to_u32(), began: mono(), next: 0, wait: 500_000, lease: no_lease(), since: 0, metric, has: false, done: false, tries: 0 }
+    // The address of last time, if its time isn't over. The server only has to say yes, once.
+    let old = (read_text(lease_file(name)) ?? "").trim().split(" ")
+    if old.len() == 3 && read_v4(old[0]) is .Some(a) && read_v4(old[1]) is .Some(s) && (number(old[2]) ?? 0) > wall() / SEC { c.lease.addr = a; c.lease.server = s; c.at = .Again }
+    .Some(c)
+}
+
+priv fn lease_file(name: str) -> str { "/var/lib/bsys/lease.$name" }
+
+/// `sockaddr_ll`: IP packets on one interface, to a hardware address.
+priv fn card(index: u64, to: std.bytes.Bytes) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    a.push_u16_le(17); a.push_byte(8); a.push_byte(0); a.push_u32_le(index.to_u32())
+    a.push_u16_le(0); a.push_byte(0); a.push_byte(6)
+    for i in 0..8 { a.push_byte(if i < to.len() { to.byte(i) } else if i < 6 { 255 } else { 0 }) }
+    a
+}
+
+priv fn put16(mut b: std.bytes.Bytes, v: u32) { b.push_byte((v >> 8 & 255).to_u8()); b.push_byte((v & 255).to_u8()) }
+priv fn put32(mut b: std.bytes.Bytes, v: u32) { put16(mut b, v >> 16); put16(mut b, v & 0xffff) }
+priv fn option32(mut b: std.bytes.Bytes, k: u8, v: u32) { b.push_byte(k); b.push_byte(4); put32(mut b, v) }
+
+/// The sum that IP and UDP carry: of 16-bit words, in ones' complement.
+priv fn sum16(b: std.bytes.Bytes, from: u64, start: u32) -> u32 {
+    let s = start
+    let i = from
+    while i < b.len() { s += b.byte(i).to_u32() << 8 | (if i + 1 < b.len() { b.byte(i + 1).to_u32() } else { 0 }); i += 2 }
+    while s > 0xffff { s = (s & 0xffff) + (s >> 16) }
+    s
+}
+
+/// Kind 1 looks for servers, 3 asks for an address, 7 gives it back.
+fn Client.send(mut c: Client, kind: u8) needs { Sys, std.os.Libc } {
+    let have = c.at == .Renew || c.at == .Rebind || kind == 7
+    let d = std.bytes.Bytes.new()
+    d.push_byte(1); d.push_byte(1); d.push_byte(6); d.push_byte(0)
+    put32(mut d, c.xid)
+    put16(mut d, std.num.min((mono() - c.began) / SEC, 65535).to_u32())
+    put16(mut d, 0)
+    put32(mut d, if have { c.lease.addr } else { 0 })
+    put32(mut d, 0); put32(mut d, 0); put32(mut d, 0)
+    for i in 0..16 { d.push_byte(if i < 6 { c.mac.byte(i) } else { 0 }) }
+    for _ in 0..192 { d.push_byte(0) }
+    put32(mut d, 0x63825363)
+    d.push_byte(53); d.push_byte(1); d.push_byte(kind)
+    if (c.at == .Request || c.at == .Again) && kind == 3 { option32(mut d, 50, c.lease.addr) }
+    if c.at == .Request && kind == 3 || kind == 7 { option32(mut d, 54, c.lease.server) }
+    if kind != 7 {
+        let n: str = (read_text("/proc/sys/kernel/hostname") ?? "").trim()
+        if n.len() > 0 && n.len() < 64 && n != "localhost" { d.push_byte(12); d.push_byte(n.len().to_u8()); d.push_str(n) }
+        d.push_byte(57); d.push_byte(2); put16(mut d, 1472)
+        d.push_byte(55); d.push_byte(9)
+        for o in [1u8, 121, 3, 6, 12, 15, 26, 28, 119] { d.push_byte(o) }
+    }
+    d.push_byte(255)
+    while d.len() < 300 { d.push_byte(0) }
+    // To everybody, except when the server is known and only has to say yes again.
+    let to: u32 = if c.at == .Renew || kind == 7 { c.lease.server } else { 0xffff_ffff }
+    if to != 0xffff_ffff {
+        // An address is set, so the kernel finds the way itself.
+        let u: i32 = try { Sys.c_socket(2, 2 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+        if u < 0 { return }
+        let on: [i32; 1] = [1]
+        let _ = Sys.c_setsockopt(u, 1, 2, on, 4)
+        let _ = try Sys.c_bind(u, inet(c.lease.addr, 68).view_of(), 16)
+        let _ = try { Sys.c_connect(u, inet(to, 67).view_of(), 16)? } catch { std.os.Errno { .. } => -1 }
+        let _ = write(u, d)
+        close(u)
+        return
+    }
+    let u = std.bytes.Bytes.new()
+    put16(mut u, 68); put16(mut u, 67); put16(mut u, (d.len() + 8).to_u32()); put16(mut u, 0)
+    u.push_bytes(d.view_of())
+    let from = if have { c.lease.addr } else { 0 }
+    let pseudo = (from >> 16) + (from & 0xffff) + 0xffff + 0xffff + 17 + u.len().to_u32()
+    let s = 0xffff - sum16(u, 0, pseudo)
+    if s == 0 { s = 0xffff }
+    u.set(6, (s >> 8).to_u8()); u.set(7, (s & 255).to_u8())
+    let p = std.bytes.Bytes.new()
+    p.push_byte(0x45); p.push_byte(0x10); put16(mut p, (u.len() + 20).to_u32()); put32(mut p, 0); p.push_byte(64); p.push_byte(17); put16(mut p, 0)
+    put32(mut p, from); put32(mut p, to)
+    let h = 0xffff - sum16(p, 0, 0)
+    p.set(10, (h >> 8).to_u8()); p.set(11, (h & 255).to_u8())
+    p.push_bytes(u.view_of())
+    let dest = card(c.index, std.bytes.Bytes.new())
+    let len = p.len()
+    let part: [u64; 2] = [Sys.c_addr(mut p.slice_mut(0, len), b"\0", 0), len]
+    let m: [u64; 7] = [Sys.c_addr(mut dest.slice_mut(0, 20), b"\0", 0), 20, Sys.c_addr64(mut part, b"\0", 0), 1, 0, 0, 0]
+    let _ = try Sys.c_sendmsg(c.fd, m, 0)
+    if part[1].black_box() == 0 || dest.len() == 0 || p.len() == 0 { return }
+}
+
+priv fn inet(a: u32, port: u32) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_u16_le(2); put16(mut b, port); put32(mut b, a); for _ in 0..8 { b.push_byte(0) }; b }
+
+/// Reads an answer. Says its kind (2 an offer, 5 yes, 6 no) and what is in it.
+priv fn Client.read(mut c: Client, b: std.bytes.Bytes, n: u64) -> Option<(u8, Lease)> {
+    if n < 28 || b.byte(0) >> 4 != 4 || b.byte(9) != 17 { return .None }
+    let h = (b.byte(0) & 15).to_u64() * 4
+    let d = h + 8
+    if n < d + 240 || b.byte(h + 2).to_u32() << 8 | b.byte(h + 3).to_u32() != 68 { return .None }
+    if b.byte(d) != 2 || big(b, d + 4) != c.xid || big(b, d + 236) != 0x63825363 { return .None }
+    for i in 0..6 { if b.byte(d + 28 + i) != c.mac.byte(i) { return .None } }
+    let l = no_lease()
+    l.addr = big(b, d + 16)
+    let kind: u8 = 0
+    let i = d + 240
+    let classless = false
+    while i + 1 < n && b.byte(i) != 255 {
+        let k = b.byte(i)
+        if k == 0 { i += 1; continue }
+        let len = b.byte(i + 1).to_u64()
+        let v = i + 2
+        if v + len > n { break }
+        i = v + len
+        match k {
+            53 => if len == 1 { kind = b.byte(v) }
+            1 => if len == 4 { l.mask = big(b, v) }
+            54 => if len == 4 { l.server = big(b, v) }
+            51 => if len == 4 { l.life = big(b, v).to_u64() }
+            58 => if len == 4 { l.t1 = big(b, v).to_u64() }
+            59 => if len == 4 { l.t2 = big(b, v).to_u64() }
+            26 => if len == 2 { l.mtu = b.byte(v).to_u64() << 8 | b.byte(v + 1).to_u64() }
+            3 => { let q: u64 = 0; while q + 4 <= len { l.routers.push(big(b, v + q)); q += 4 } }
+            6 => { let q: u64 = 0; while q + 4 <= len { l.dns.push(ip4_text(big(b, v + q))); q += 4 } }
+            12 => l.name = clean_name(b, v, len)
+            15 => l.domain = clean_name(b, v, len)
+            121 => {
+                classless = true
+                let q = v
+                while q < v + len {
+                    let w = b.byte(q).to_u64()
+                    let parts = (w + 7) / 8
+                    if w > 32 || q + 1 + parts + 4 > v + len { break }
+                    let net: u32 = 0
+                    for x in 0..4 { net = net << 8 | (if x < parts { b.byte(q + 1 + x).to_u32() } else { 0 }) }
+                    l.routes.push((net, w, big(b, q + 1 + parts)))
+                    q += 5 + parts
+                }
+            }
+            119 => l.search = search_list(b, v, len)
+            _ => ()
+        }
+    }
+    // Ways to single nets take the place of the plain list of routers.
+    if classless { l.routers.clear() }
+    .Some((kind, l))
+}
+
+/// Only what a name may have: it ends up in files that others read.
+priv fn clean_name(b: std.bytes.Bytes, v: u64, len: u64) -> str {
+    let o = std.bytes.Bytes.new()
+    for i in v..v + len { let c = b.byte(i); if c == 0 { break }; if !(std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_') { return "" }; o.push_byte(c) }
+    std.text.from_utf8_lossy(o)
+}
+
+/// Names as DNS packs them, RFC 3397: parts with their length, and references back.
+priv fn search_list(b: std.bytes.Bytes, v: u64, len: u64) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < len {
+        let name = ""
+        let at = i
+        let jumped = false
+        let hops: u64 = 0
+        loop {
+            if at >= len || hops > 32 { return join(out, " ") }
+            let n = b.byte(v + at).to_u64()
+            if n == 0 { if !jumped { i = at + 1 }; break }
+            if n >= 192 { if at + 1 >= len { return join(out, " ") }; if !jumped { i = at + 2 }; jumped = true; hops += 1; at = (n & 63) << 8 | b.byte(v + at + 1).to_u64(); continue() }
+            if at + 1 + n > len { return join(out, " ") }
+            let p = clean_name(b, v + at + 1, n)
+            if p.len() == 0 { return join(out, " ") }
+            if name.len() > 0 { name.push(".") }
+            name.push(p)
+            at += n + 1
+            continue()
+        }
+        if name.len() > 0 { out.push(name) }
+    }
+    join(out, " ")
+}
+
+/// What is to be done now. Answers whether an address was set or lost.
+pub fn Client.turn(mut c: Client, mut l: Link) -> bool needs { Sys, std.os.Libc } {
+    let changed = false
+    let b = std.bytes.Bytes.zeroed(2048)
+    loop {
+        let n = read(c.fd, mut b.slice_mut(0, 2048))
+        if n <= 0 { break }
+        let got = c.read(b, n.to_u64()) ?? continue()
+        if got.0 == 2 && c.at == .Look && got.1.addr != 0 {
+            c.lease = got.1.clone()
+            c.at = .Request
+            c.tries = 0
+            c.wait = 500_000
+            c.send(3)
+            c.next = mono() + c.wait
+        } else if got.0 == 5 && (c.at == .Request || c.at == .Again || c.at == .Renew || c.at == .Rebind) && got.1.addr != 0 {
+            c.take(got.1, mut l)
+            changed = true
+        } else if got.0 == 6 && c.at != .Look && c.at != .Bound {
+            // No longer ours: from the beginning.
+            if c.has { c.leave(mut l); changed = true }
+            c.restart()
+        }
+        continue()
+    }
+    let now = mono()
+    if c.next > now { return changed }
+    match c.at {
+        .Bound => { c.at = .Renew; c.xid += 1; c.began = now; c.send(3); c.next = now + std.num.max((c.lease.t2 - std.num.min(c.lease.t1, c.lease.t2)) * SEC / 2, 60 * SEC) }
+        .Renew | .Rebind => {
+            if now >= c.since + c.lease.life * SEC { c.leave(mut l); c.restart(); return true }
+            if now >= c.since + c.lease.t2 * SEC { c.at = .Rebind }
+            c.send(3)
+            c.next = std.num.min(now + std.num.max((c.since + c.lease.life * SEC - now) / 2, 60 * SEC), c.since + c.lease.life * SEC)
+        }
+        _ => {
+            c.tries += 1
+            // Nobody answers to the old address or to the offer.
+            if c.tries > 3 && c.at != .Look { c.restart() }
+            c.send(if c.at == .Look { 1 } else { 3 })
+            c.next = now + c.wait
+            c.wait = std.num.min(c.wait * 2, 16 * SEC)
+        }
+    }
+    changed
+}
+
+fn Client.restart(mut c: Client) { c.at = .Look; c.lease = no_lease(); c.tries = 0; c.wait = 500_000; c.next = 0; c.xid += 1 }
+
+/// The cable is back: maybe in another net. The server says whether the address still holds.
+pub fn Client.woken(mut c: Client) { if c.has { c.at = .Again; c.tries = 0; c.wait = 500_000; c.xid += 1; c.began = c.since }; c.next = 0 }
+
+/// Sets what the server gave.
+fn Client.take(mut c: Client, got: Lease, mut l: Link) needs { Sys, std.os.Libc } {
+    let old = c.lease.clone()
+    let had = c.has
+    let g = got.clone()
+    if g.life == 0 { g.life = 3600 }
+    if g.server == 0 { g.server = old.server }
+    if g.t1 == 0 || g.t1 >= g.life { g.t1 = g.life / 2 }
+    if g.t2 <= g.t1 || g.t2 >= g.life { g.t2 = std.num.max(g.life / 8 * 7, g.t1 + 1) }
+    let prefix = if g.mask != 0 { mask_len(g.mask) } else { 24 }
+    if had && old.addr != g.addr { c.leave(mut l) }
+    let r = l.address(c.index, of_big(g.addr), prefix, .None, if g.life >= 0xffff_ffff { 0 } else { g.life }, true)
+    if r != 0 { complain("bsys-net: ${c.name}: can't set ${ip4_text(g.addr)} (error $r)") }
+    if g.mtu >= 576 && number(sys_of(c.name, "mtu")) is .Some(m) && m != g.mtu { let v = std.bytes.Bytes.new(); v.push_u32_le(g.mtu.to_u32()); let _ = if_set(c.name, 0x8922, v) }
+    for w in g.routes { let _ = l.route(c.index, of_big(w.0), w.1, if w.2 == 0 { .None } else { .Some(of_big(w.2)) }, c.metric, true, false, true) }
+    if g.routers.len() > 0 {
+        // A router outside of the own net, as some providers have it, is a neighbour all the same.
+        if g.routers[0] & mask_of(prefix) != g.addr & mask_of(prefix) || prefix == 32 { let _ = l.route(c.index, of_big(g.routers[0]), 32, .None, c.metric, true, false, true) }
+        let q = l.route(c.index, of_big(0), 0, .Some(of_big(g.routers[0])), c.metric, true, false, true)
+        if q != 0 { complain("bsys-net: ${c.name}: can't set the way over ${ip4_text(g.routers[0])} (error $q)") }
+    }
+    if !had || old.addr != g.addr { say("${c.name}: ${ip4_text(g.addr)}/$prefix from ${ip4_text(g.server)} for ${g.life} s, after ${(mono() - c.began) / 1000} ms\n") }
+    c.lease = move g
+    c.has = true
+    c.done = true
+    c.at = .Bound
+    c.since = mono()
+    c.next = c.since + c.lease.t1 * SEC
+    let _ = mkdirs("/var/lib/bsys", 448)
+    let _ = replace_file(lease_file(c.name), "${ip4_text(c.lease.addr)} ${ip4_text(c.lease.server)} ${wall() / SEC + c.lease.life}\n", 384, false)
+}
+
+/// Takes the address away.
+pub fn Client.leave(mut c: Client, mut l: Link) needs { Sys, std.os.Libc } {
+    if !c.has { return }
+    let _ = l.address(c.index, of_big(c.lease.addr), if c.lease.mask != 0 { mask_len(c.lease.mask) } else { 24 }, .None, 0, false)
+    c.has = false
+}

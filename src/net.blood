@@ -1,0 +1,201 @@
+/// The network as Debian's /etc/network/interfaces describes it: interfaces(5). Addresses that are
+/// written there, and those that a server gives (DHCP, RFC 2131). Anything rarer than that, such as
+/// bridges, VLANs, wireless or mappings, is left to Debian's own `ifup`, as a whole.
+namespace bsys
+
+/// One `iface` paragraph.
+pub struct Stanza { name: str, family: str, method: str, keys: Vec<str>, values: Vec<str> }
+pub struct Interfaces { auto: Vec<str>, stanzas: Vec<Stanza>, odd: str }
+
+const NET_KEYS: str = "address netmask broadcast gateway mtu hwaddress metric scope pre-up up post-up down pre-down post-down dns-nameservers dns-nameserver dns-search dns-domain hostname accept_ra autoconf privext dad-attempts preferred-lifetime description"
+
+pub fn read_interfaces(path: str, mut n: Interfaces, deep: u64) needs { Sys, std.os.Libc } {
+    let whole = ""
+    let in_iface = false
+    for raw in (read_text(path) ?? "").split("\n") {
+        if whole.len() == 0 && raw.trim_start().starts_with("#") { continue }
+        if before(raw, "\\") is .Some(b) { whole.push(b); whole.push(" "); continue }
+        whole.push(raw)
+        let line = std.mem.replace(mut whole, "")
+        let f = fields(line)
+        if f.len() == 0 { continue }
+        match f[0] {
+            "auto" | "allow-auto" => { in_iface = false; for x in f.slice(1, f.len()) { if x.contains("/") || x.contains("=") { n.odd = "a pattern, $x" }; add_new(mut n.auto, x) } }
+            "source" | "source-directory" => {
+                in_iface = false
+                for x in f.slice(1, f.len()) {
+                    let p = if x.starts_with("/") { x.clone() } else { "${dir_of(path)}/$x" }
+                    if deep > 5 { continue }
+                    if f[0] == "source-directory" { for e in list(p) { if plain_name(e) { read_interfaces("$p/$e", mut n, deep + 1) } } }
+                    else if is_glob(p) { for e in spread(dir_of(p), base_of(p)) { read_interfaces("${dir_of(p)}/$e", mut n, deep + 1) } }
+                    else { read_interfaces(p, mut n, deep + 1) }
+                }
+            }
+            "iface" => {
+                in_iface = true
+                if f.len() != 4 { n.odd = "'$line'"; n.stanzas.push(Stanza { name: "", family: "", method: "", keys: [], values: [] }); continue }
+                if f[1].contains(".") || f[1].contains(":") || f[1].contains("/") { n.odd = "the interface ${f[1]}" }
+                let known = f[2] == "inet" && has(["loopback", "dhcp", "static", "manual"], f[3]) || f[2] == "inet6" && has(["auto", "static", "manual", "loopback"], f[3])
+                if !known { n.odd = "${f[2]} ${f[3]}" }
+                n.stanzas.push(Stanza { name: f[1].clone(), family: f[2].clone(), method: f[3].clone(), keys: [], values: [] })
+            }
+            _ => {
+                if f[0].starts_with("allow-") || f[0] == "no-auto-down" { in_iface = false; continue }
+                if !in_iface || !has(fields(NET_KEYS), f[0]) { n.odd = f[0].clone(); continue }
+                let k = n.stanzas.len() - 1
+                n.stanzas[k].keys.push(f[0].clone())
+                n.stanzas[k].values.push(line.trim()[f[0].len()..].trim())
+            }
+        }
+    }
+}
+
+priv fn plain_name(s: str) -> bool { let b: [u8] = s; for c in b { if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false } }; b.len() > 0 }
+pub fn Stanza.get(s: Stanza, k: str) -> str { for i in 0..s.keys.len() { if s.keys[i] == k { return s.values[i].clone() } }; "" }
+
+// Numbers
+
+pub fn ip4_text(v: u32) -> str { "${v >> 24}.${v >> 16 & 255}.${v >> 8 & 255}.${v & 255}" }
+priv fn mask_len(mask: u32) -> u64 { let n: u64 = 0; let m = mask; while m & 0x8000_0000 != 0 { n += 1; m = m << 1 }; n }
+priv fn mask_of(n: u64) -> u32 { if n == 0 { 0 } else { 0xffff_ffffu32 << (32 - std.num.min(n, 32)).to_u32() } }
+
+/// An address with the length of its net: `1.2.3.4/24`, or with a `netmask` beside it.
+priv fn address_of(s: Stanza) -> Option<(std.bytes.Bytes, u64)> {
+    let a = s.get("address")
+    let c = at_byte(a, '/')
+    let mask = if c < a.len() { a[c + 1..].clone() } else { s.get("netmask") }
+    let b = bytes_of(a[0..c]) ?? return .None
+    let n = if mask.contains(".") { mask_len(read_v4(mask) ?? return .None) } else if mask.len() > 0 { number(mask) ?? return .None } else if b.len() == 4 { 32 } else { 64 }
+    .Some((b, n))
+}
+
+/// The 4 or 16 bytes of an address.
+priv fn bytes_of(s: str) -> Option<std.bytes.Bytes> {
+    let b = std.bytes.Bytes.new()
+    if s.contains(":") { let six = read_v6(s) ?? return .None; for w in six { b.push_byte((w >> 8).to_u8()); b.push_byte((w & 255).to_u8()) } }
+    else { let v = read_v4(s) ?? return .None; for k in [24u32, 16, 8, 0] { b.push_byte((v >> k & 255).to_u8()) } }
+    .Some(b)
+}
+
+// The kernel's side: rtnetlink(7)
+
+pub struct Link { fd: i32, seq: u32 }
+
+pub fn Link.open(groups: u32) -> Link needs { Sys, std.os.Libc } {
+    let fd: i32 = try { Sys.c_socket(16, 3 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+    let a = std.bytes.Bytes.new()
+    a.push_u16_le(16); a.push_u16_le(0); a.push_u32_le(0); a.push_u32_le(groups)
+    if fd >= 0 { let _ = try Sys.c_bind(fd, a.view_of(), 12) }
+    Link { fd, seq: 0 }
+}
+
+priv fn net_part(mut b: std.bytes.Bytes, kind: u16, v: [u8]) {
+    b.push_u16_le((v.len() + 4).to_u16())
+    b.push_u16_le(kind)
+    b.push_bytes(v)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+}
+
+/// Sends one request and answers the kernel's error, 0 for none.
+pub fn Link.ask(mut l: Link, kind: u16, flags: u16, body: std.bytes.Bytes) -> i32 needs { Sys, std.os.Libc } {
+    l.seq += 1
+    let m = std.bytes.Bytes.new()
+    m.push_u32_le((body.len() + 16).to_u32())
+    m.push_u16_le(kind)
+    // Always: this is a request, and an answer is wanted.
+    m.push_u16_le(flags | 5)
+    m.push_u32_le(l.seq)
+    m.push_u32_le(0)
+    m.push_bytes(body.view_of())
+    if write(l.fd, m) != 0 { return -1 }
+    let b = std.bytes.Bytes.zeroed(8192)
+    for _ in 0..50 {
+        let n = read(l.fd, mut b.slice_mut(0, 8192))
+        if n < 20 { return -1 }
+        // 2 is an error message, which also says that all went well.
+        if std.bytes.load_u16_le(b, 4) == 2 && std.bytes.load_u32_le(b, 8) == l.seq { return 0 - std.bytes.load_u32_le(b, 16).to_i32() }
+    }
+    -1
+}
+
+/// Adds an address, or takes it away. `life` in seconds, 0 for ever.
+pub fn Link.address(mut l: Link, index: u64, addr: std.bytes.Bytes, prefix: u64, broadcast: Option<u32>, life: u64, on: bool) -> i32 needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if addr.len() == 4 { 2 } else { 10 }); b.push_byte(prefix.to_u8()); b.push_byte(0); b.push_byte(0)
+    b.push_u32_le(index.to_u32())
+    net_part(mut b, 2, addr.view_of())
+    net_part(mut b, 1, addr.view_of())
+    if addr.len() == 4 && prefix < 31 {
+        let v = broadcast ?? (big(addr, 0) | ~mask_of(prefix))
+        net_part(mut b, 4, of_big(v).view_of())
+    }
+    if life > 0 { let c = std.bytes.Bytes.new(); for x in [life.to_u32(), life.to_u32(), 0u32, 0] { c.push_u32_le(x) }; net_part(mut b, 6, c.view_of()) }
+    l.ask(if on { 20 } else { 21 }, if on { 0x500 } else { 0 }, b)
+}
+
+/// A way to a net, or to everywhere, over another machine.
+pub fn Link.route(mut l: Link, index: u64, to: std.bytes.Bytes, prefix: u64, over: Option<std.bytes.Bytes>, metric: u64, from_dhcp: bool, onlink: bool, on: bool) -> i32 needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    let six = to.len() == 16 || over is .Some(o) && o.len() == 16
+    b.push_byte(if six { 10 } else { 2 }); b.push_byte(prefix.to_u8()); b.push_byte(0); b.push_byte(0)
+    // The main table; who made it: 16 is DHCP, 3 the start of the machine; how far: a neighbour or beyond; a usual route.
+    b.push_byte(254); b.push_byte(if from_dhcp { 16 } else { 3 }); b.push_byte(if over is .None && !six { 253 } else { 0 }); b.push_byte(1)
+    // 4: the other machine is on this wire, whatever the addresses look like.
+    b.push_u32_le(if onlink { 4 } else { 0 })
+    if prefix > 0 { net_part(mut b, 1, to.view_of()) }
+    if over is .Some(o) { net_part(mut b, 5, o.view_of()) }
+    let i = std.bytes.Bytes.new(); i.push_u32_le(index.to_u32()); net_part(mut b, 4, i.view_of())
+    if metric > 0 { let p = std.bytes.Bytes.new(); p.push_u32_le(metric.to_u32()); net_part(mut b, 6, p.view_of()) }
+    l.ask(if on { 24 } else { 25 }, if on { 0x500 } else { 0 }, b)
+}
+
+priv fn big(b: std.bytes.Bytes, i: u64) -> u32 { b.byte(i).to_u32() << 24 | b.byte(i + 1).to_u32() << 16 | b.byte(i + 2).to_u32() << 8 | b.byte(i + 3).to_u32() }
+priv fn of_big(v: u32) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); for k in [24u32, 16, 8, 0] { b.push_byte((v >> k & 255).to_u8()) }; b }
+
+/// Turns an interface on or off, or sets its MTU or hardware address, through `struct ifreq`.
+priv fn if_set(name: str, what: i32, v: std.bytes.Bytes) -> i32 needs { Sys, std.os.Libc } {
+    let fd: i32 = try { Sys.c_socket(2, 2 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 || name.len() > 15 { return -1 }
+    let r = std.bytes.Bytes.zeroed(40)
+    let n: [u8] = name
+    for i in 0..n.len() { r.set(i, n[i]) }
+    for i in 0..v.len() { r.set(16 + i, v.byte(i)) }
+    let code = Sys.c_ioctl(fd, what, Sys.c_addr(mut r.slice_mut(0, 40), b"\0", 0))
+    close(fd)
+    if r.byte(0).black_box() == 0 { -1 } else { code }
+}
+priv fn if_up(name: str, on: bool) -> i32 needs { Sys, std.os.Libc } {
+    let f = hex_number(after(sys_of(name, "flags"), "0x") ?? "0") ?? 0
+    let want = if on { f | 1 } else { f & ~1u64 }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le((want & 0xffff).to_u16())
+    if_set(name, 0x8914, b)
+}
+priv fn sys_of(name: str, file: str) -> str needs { Sys, std.os.Libc } { (read_text("/sys/class/net/$name/$file") ?? "").trim() }
+
+/// All answers to a question about many: the parts after the header of each message.
+pub fn Link.list(mut l: Link, kind: u16, body: std.bytes.Bytes) -> Vec<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let out: Vec<std.bytes.Bytes> = []
+    l.seq += 1
+    let m = std.bytes.Bytes.new()
+    m.push_u32_le((body.len() + 16).to_u32()); m.push_u16_le(kind); m.push_u16_le(0x301); m.push_u32_le(l.seq); m.push_u32_le(0)
+    m.push_bytes(body.view_of())
+    if write(l.fd, m) != 0 { return out }
+    let b = std.bytes.Bytes.zeroed(65536)
+    for _ in 0..1000 {
+        let n = read(l.fd, mut b.slice_mut(0, 65536))
+        if n < 16 { return out }
+        let at: u64 = 0
+        while at + 16 <= n.to_u64() {
+            let len = std.bytes.load_u32_le(b, at).to_u64()
+            let k = std.bytes.load_u16_le(b, at + 4)
+            // 3 is the end of the list, 2 an error.
+            if k == 3 || k == 2 || len < 16 || at + len > n.to_u64() { return out }
+            let x = std.bytes.Bytes.new()
+            x.push_bytes(b.view_range(at + 16, at + len))
+            out.push(move x)
+            at += (len + 3) / 4 * 4
+        }
+    }
+    out
+}

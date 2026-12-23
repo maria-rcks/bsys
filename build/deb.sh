@@ -21,13 +21,14 @@ for kind in system user; do
   f=
   while IFS= read -r l; do
     case $l in
-      "=== "*) f=$sys/$kind/${l#=== };;
+      "=== "*) f=$sys/$kind/${l#=== }; mkdir -p "$(dirname "$f")";;
       "+++ "*) l=${l#+++ }; p=$sys/$kind/${l%% -> *}; mkdir -p "$(dirname "$p")"; ln -s "${l##* -> }" "$p"; f=;;
       "#"*) ;;
       *) [ -n "$f" ] && printf '%s\n' "$l" >> "$f";;
     esac
   done < units/$kind
 done
+mkdir -p "$r/usr/lib/modprobe.d"; printf '# These drivers would each make an interface that nobody asked for.\noptions dummy numdummies=0\noptions bonding max_bonds=0\noptions ifb numifbs=0\n' > "$r/usr/lib/modprobe.d/bsys.conf"
 cp units/tmpfiles "$r/usr/lib/tmpfiles.d/bsys.conf"; cp units/sysusers "$r/usr/lib/sysusers.d/bsys.conf"
 for n in systemd1 login1 hostname1 timedate1 locale1; do
   cat > "$r/usr/share/dbus-1/system.d/org.freedesktop.$n.conf" <<X

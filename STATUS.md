@@ -38,11 +38,11 @@ A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, 
 
 | | bsys | systemd |
 |---|---|---|
-| Kernel start until SSH answers | **1.21 s** (1.31) | 2.90 s (3.00) |
-| Kernel start until T3 Code answers | **3.23 s** (3.50) | 4.83 s (4.91) |
-| Memory of the manager with its log, after the boot | **2.2 MB** | 14.3 MB |
+| Kernel start until SSH answers | **0.79 s** (0.92) | 2.75 s (2.94) |
+| Kernel start until T3 Code answers | **2.61 s** (3.05) | 4.50 s (4.66) |
+| Memory of everything each brings: process 1, log, devices, logins, addresses | **4.1 MB** (4.3) | 20.2 MB (21.6) |
 
-bsys starts with its own start disk here, systemd with Debian's. With Debian's start disk, in which bsys's part for devices runs, bsys took 1.70 s until SSH. In that round one start of five took 3.6 s, and later 3 of 12, which ran side by side, a second more than the others. It did not happen in the 45 starts after that. The cause is not known. This machine is slower than the one of the first measurements (0.93 and 2.09 s until SSH).
+bsys uses its own start disk and network setup here, systemd those of Debian (`initramfs-tools`, `ifupdown`, `dhclient`). With Debian's start disk and `ifup`, bsys took 1.70 s until SSH. In that version one start of five took 3.6 s, and later 3 of 12, which ran side by side, a second more than the others. The cause is not known. It has not come back since.
 
 | Search in 884 MB of log, 5 times | bsys | journalctl | grep | rg |
 |---|---|---|---|---|
@@ -63,6 +63,7 @@ bsys starts with its own start disk here, systemd with Debian's. With Debian's s
 - Taking over a screen and devices for desktops (`TakeControl`, `TakeDevice`).
 - **Devices:** the rules files are still those of Debian's package udev, as data. The database of hardware names (`*_FROM_DATABASE`), stable MAC addresses for virtual interfaces and alternative interface names are missing. Compared only on virtual machines so far, not on real hardware.
 - **The start disk** (`bsys start-disk`) knows plain disks and partitions with ext4, xfs and btrfs. It refuses encrypted disks, LVM, RAID and network disks, for which Debian's stays. The package doesn't install it by itself, and it ran only on virtual machines.
+- **Network:** only `/etc/network/interfaces`, and of it `loopback`, `dhcp`, `static` and `manual` for IPv4, `auto`, `static` and `manual` for IPv6. Everything else goes to `ifup`. networkd's files and netplan are not read. `ifdown` on an address that bsys got from a server still starts `dhclient`.
 - systemd's client library is still loaded by three of Debian's own programs: `dbus-daemon`, `rsyslogd` and `agetty`. The login module for PAM is systemd's too.
 - `journalctl -g` finds plain text, not patterns.
 - Path units are looked at twice a second. Automounts are skipped. Limits on slices are not set.

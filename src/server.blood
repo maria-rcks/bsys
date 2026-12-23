@@ -672,6 +672,7 @@ fn Server.end_all(mut s: Server, how: str) needs { Sys, std.os.Libc } {
     if s.ending.len() > 0 { return }
     s.ending = how.clone()
     s.e.stopping = true
+    if s.boot { let _ = replace_file("${s.e.run}/ending", how, 420, false) }
     s.e.log_line(5, "Stopping everything: $how")
     for i in 0..s.e.u.len() {
         let a = s.e.active(i)
