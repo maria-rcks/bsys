@@ -26,7 +26,7 @@
 | `check/broken.sh`: order in a circle, nonsense units, manager and log killed, a memory hog, a processor hog, a jumping clock, a full disk | 20 of 20 |
 | `check/power.sh`: power cut 2.4 to 5.6 s after the start, while services restart | came back 8 of 8 times |
 | `check/packages.sh`: redis, memcached, at, postgresql-common, mariadb, haproxy installed, installed again and removed by apt | 48 of 48 |
-| `check/without.sh`: process 1 of a container with its own control groups, without inotify, without /sys, control groups, inotify and named pipes, without signalfd and `rt_sigtimedwait`, and without epoll, where it stops with one sentence. At rest none of them keeps a processor busy | 46 of 46 |
+| `check/without.sh`: process 1 of a container with its own control groups, without inotify, without /sys, control groups, inotify and named pipes, without signalfd and `rt_sigtimedwait`, without `clone3`, and without epoll, where it stops with one sentence. At rest a missing call keeps no processor busy | 57 of 57 |
 | `check/logins.sh`: su, SSH, sessions, a login without D-Bus, the user's services, lingering, bus activation, syslog | 25 of 25, 22 of them as on stock Debian |
 
 ## Numbers

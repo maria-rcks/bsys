@@ -44,16 +44,14 @@ priv fn read_input() -> str needs { Sys, std.os.Libc } {
 
 /// Runs a program and waits. Answers its status, 127 when it doesn't start.
 pub fn run_program(args: Vec<str>) -> i32 needs { Sys, std.os.Libc } {
-    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
-    let at = Sys.c_addr64(mut a, b"\0", 0)
     let w = CWords.new(args)
     let e = CWords.new(["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"])
-    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    let pid: i64 = new_process(0, 17, -1)
     if pid == 0 {
         for d in ["/usr/sbin", "/usr/bin", "/sbin", "/bin"] { let _ = try Sys.c_execve(cstr(if args[0].starts_with("/") { args[0].clone() } else { "$d/${args[0]}" }).view_of(), w.at.view_of(), e.at.view_of()) }
         Sys.c_exit(127)
     }
-    if pid < 0 || a[4].black_box() != 17 || !w.alive() || !e.alive() { return 127 }
+    if pid < 0 || !w.alive() || !e.alive() { return 127 }
     let st: i32 = 0
     while Sys.c_waitpid(pid.to_i32(), mut st, 0) < 0 { sleep_ms(1) }
     if st & 0x7f != 0 { 128 + (st & 0x7f) } else { st >> 8 & 0xff }

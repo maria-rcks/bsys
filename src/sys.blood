@@ -431,6 +431,43 @@ pub fn send_file(fd: i32, text: std.bytes.Bytes, file: i32) -> bool needs { Sys,
     n.to_u64() == len || write(fd, text.view_range(n.to_u64(), len)) == 0
 }
 
+const CLONE_PARENT: u64 = 0x8000
+const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000
+
+/// A new process, in the group whose folder is open as `dir` if that isn't -1. Answers 0 in the new
+/// one, and here its number or the negative error. `signal` tells the parent of its end.
+pub fn new_process(flags: u64, signal: u64, dir: i32) -> i64 needs { Sys, std.os.Libc } {
+    let all = flags | (if dir >= 0 { CLONE_INTO_CGROUP } else { 0 })
+    let a: [u64; 11] = [all, 0, 0, 0, signal, 0, 0, 0, 0, 0, if dir >= 0 { dir.to_u64() } else { 0 }]
+    let at = Sys.c_addr64(mut a, b"\0", 0)
+    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+    if a[0].black_box() != all { return -22 }
+    // Kernels before 5.7 and some containers refuse `clone3`: they don't know it, or say that it's
+    // not allowed. `clone` can do the same in two steps.
+    if pid != -38 && pid != -1 && pid != -22 { return pid }
+    let old: i64 = try { Sys.c_syscall(56, flags | signal, 0, 0, 0, 0)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+    if old == 0 && dir >= 0 {
+        // Nothing of a service may run outside of its group.
+        let name = cstr("cgroup.procs")
+        let len = name.len()
+        let fd: i64 = try { Sys.c_syscall(257, dir.to_u64(), Sys.c_addr(mut name.slice_mut(0, len), b"\0", 0), 0x80001, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+        if name.len() != len || fd < 0 || write(fd.to_i32(), "0") != 0 { complain("bsys: can't move a new process into its control group"); Sys.c_exit(219) }
+        close(fd.to_i32())
+    }
+    if old > 0 && flags & CLONE_PARENT != 0 {
+        // A young kernel may take the flag and ignore it. Then nobody would hear of its end.
+        // Its number stands two words after the name, which may hold anything.
+        let parts = (read_text("/proc/$old/stat") ?? "").split(")")
+        let f = fields(parts[parts.len() - 1])
+        if f.len() > 1 && number(f[1]) == .Some(Sys.c_getpid().to_u64()) {
+            complain("bsys: this kernel can't make a process beside another one (CLONE_PARENT)")
+            let _ = send(old.to_i32(), 9)
+            return -38
+        }
+    }
+    old
+}
+
 /// A file to wait on, or the end of this program: nothing here works without one.
 pub fn new_epoll() -> i32 needs { Sys, std.os.Libc } {
     try { Sys.c_epoll_create(O_CLOEXEC)? } catch { std.os.Errno { code } => {

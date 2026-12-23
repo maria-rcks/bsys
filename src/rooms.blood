@@ -275,9 +275,7 @@ fn users_for(u: Unit, uid: u32, gid: u32) -> i32 needs { Sys, std.os.Libc } {
     let there: [i32; 2] = [-1, -1]
     if Sys.c_pipe2(mut there, O_CLOEXEC) != 0 { return stop_with(217, "can't have users of its own", 1) }
     let me = Sys.c_getpid()
-    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
-    let at = Sys.c_addr64(mut a, b"\0", 0)
-    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    let pid: i64 = new_process(0, 17, -1)
     if pid == 0 {
         close(there[1])
         let b: [u8; 1] = [0]
@@ -290,7 +288,7 @@ fn users_for(u: Unit, uid: u32, gid: u32) -> i32 needs { Sys, std.os.Libc } {
     close(there[1])
     let st: i32 = 0
     let _ = Sys.c_waitpid(pid.to_i32(), mut st, 0)
-    if pid < 0 || r != 0 || st != 0 || a[4].black_box() != 17 { return stop_with(217, "can't have users of its own", r) }
+    if pid < 0 || r != 0 || st != 0 { return stop_with(217, "can't have users of its own", r) }
     0
 }
 

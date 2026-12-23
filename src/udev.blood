@@ -31,9 +31,7 @@ pub fn devices(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     k.static_nodes()
     // The start disk of a machine runs it like this, and goes on when it listens.
     if has(args, "--daemon") || has(args, "-d") {
-        let a: [u64; 11] = [0; 11]
-        let pid: i64 = try { Sys.c_syscall(435, Sys.c_addr64(mut a, b"\0", 0), 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
-        if a[0].black_box() == 0 && pid > 0 { return 0 }
+        if new_process(0, 0, -1) > 0 { return 0 }
         let _ = Sys.c_setsid()
     }
     if value_of((read_text("/proc/self/environ") ?? "").split("\0"), "NOTIFY_SOCKET").len() > 0 { let _ = notify(["--ready"]) }
@@ -178,10 +176,8 @@ priv fn Keeper.handle(mut k: Keeper, mut d: Dev) needs { Sys, std.os.Libc } {
         } else { steps.push(line) }
     }
     if steps.len() > 0 {
-        let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
-        let at = Sys.c_addr64(mut a, b"\0", 0)
-        let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
-        if a[4].black_box() == 17 && pid == 0 { for s in steps { let _ = d.run_and_read(s) }; k.broadcast(d); Sys.c_exit(0) }
+        let pid: i64 = new_process(0, 17, -1)
+        if pid == 0 { for s in steps { let _ = d.run_and_read(s) }; k.broadcast(d); Sys.c_exit(0) }
     } else { k.broadcast(d) }
     k.for_units(d)
     for c in d.complaints { complain("bsys-dev: ${d.path}: $c") }
@@ -222,10 +218,8 @@ priv fn Keeper.send_modules(mut k: Keeper) needs { Sys, std.os.Libc } {
 }
 
 priv fn load_beside(l: Vec<str>) needs { Sys, std.os.Libc } {
-    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
-    let at = Sys.c_addr64(mut a, b"\0", 0)
-    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
-    if a[4].black_box() == 17 && pid == 0 { let _ = load_modules(l); Sys.c_exit(0) }
+    let pid: i64 = new_process(0, 17, -1)
+    if pid == 0 { let _ = load_modules(l); Sys.c_exit(0) }
 }
 
 /// Tells the programs that listen through libudev. Its message begins with a mark, and with sums of

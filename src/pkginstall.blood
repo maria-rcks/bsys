@@ -37,8 +37,6 @@ fn sync_file(path: str) needs { Sys, std.os.Libc } { let fd = open(path, O_RDONL
 fn Tools.script(mut t: Tools, file: str, name: str, i: u64, args: Vec<str>) -> i32 needs { Sys, std.os.Libc } {
     if !exists(file) { return 0 }
     let n = t.db.all[i].clone()
-    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
-    let at = Sys.c_addr64(mut a, b"\0", 0)
     let words_: Vec<str> = [file.clone()]
     for w in args { words_.push(w.clone()) }
     let w = CWords.new(words_)
@@ -50,7 +48,7 @@ fn Tools.script(mut t: Tools, file: str, name: str, i: u64, args: Vec<str>) -> i
     if value_of(vars, "PATH").len() == 0 { vars.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") }
     let e = CWords.new(vars)
     // The script calls dpkg's tools, and those read the list from the disk.
-    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    let pid: i64 = new_process(0, 17, -1)
     if pid == 0 {
         let _ = Sys.c_umask(18)
         let _ = try Sys.c_chdir(b"/\0")
@@ -58,7 +56,7 @@ fn Tools.script(mut t: Tools, file: str, name: str, i: u64, args: Vec<str>) -> i
         // Without a first line that names a shell.
         Sys.c_exit(126)
     }
-    if pid < 0 || a[4].black_box() != 17 || !w.alive() || !e.alive() { return 127 }
+    if pid < 0 || !w.alive() || !e.alive() { return 127 }
     let st: i32 = 0
     while Sys.c_waitpid(pid.to_i32(), mut st, 0) < 0 { sleep_ms(1) }
     // Triggers and aside-moved files that the script asked for.

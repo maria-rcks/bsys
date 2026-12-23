@@ -78,13 +78,11 @@ priv fn upper_name(s: str) -> str { let o = std.bytes.Bytes.new(); let b: [u8] =
 
 /// Like `run_program`, with an environment.
 priv fn run_with(words: Vec<str>, vars: Vec<str>) -> i32 needs { Sys, std.os.Libc } {
-    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
-    let at = Sys.c_addr64(mut a, b"\0", 0)
     let w = CWords.new(words)
     let e = CWords.new(vars)
-    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    let pid: i64 = new_process(0, 17, -1)
     if pid == 0 { let _ = try Sys.c_execve(cstr(words[0]).view_of(), w.at.view_of(), e.at.view_of()); Sys.c_exit(127) }
-    if pid < 0 || a[4].black_box() != 17 || !w.alive() || !e.alive() { return 127 }
+    if pid < 0 || !w.alive() || !e.alive() { return 127 }
     let st: i32 = 0
     while Sys.c_waitpid(pid.to_i32(), mut st, 0) < 0 { sleep_ms(1) }
     if st & 0x7f != 0 { 128 + (st & 0x7f) } else { st >> 8 & 0xff }
@@ -197,10 +195,7 @@ priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
     // From here in two: one goes on asking, the other ends when all have an address, or after a minute.
     let ends: [i32; 2] = [-1, -1]
     let _ = Sys.c_pipe2(mut ends, O_CLOEXEC)
-    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
-    let at = Sys.c_addr64(mut a, b"\0", 0)
-    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
-    if a[4].black_box() != 17 { return 1 }
+    let pid: i64 = new_process(0, 17, -1)
     if pid > 0 {
         close(ends[1])
         let p: [u32; 2] = [ends[0].to_u32(), 1]

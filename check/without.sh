@@ -93,7 +93,15 @@ five() { # no epoll, and no way to go on
   quiet no-epoll
   end no-epoll
 }
-for t in one two three four five; do ($t > "$w/$t.out" 2>&1 || echo "BAD  $t ended early" >> "$w/$t.out") & done; wait
-cat "$w"/{one,two,three,four,five}.out
-for n in own-groups no-inotify little no-signals no-epoll; do echo "-- console of $n"; head -c 1200 "$w/$n/console" 2>/dev/null; done
+six() { # as before Linux 5.7, and in some containers: no clone3
+  root no-clone3; start no-clone3 chroot "$w/no-clone3" /bin/without 435 /usr/lib/bsys/init
+  look no-clone3
+  is "no-clone3: each service has a group" "$(ctl "$w/no-clone3" show once.service much.service -p ControlGroup | grep -c '/system.slice/.*service')" 2
+  ctl "$w/no-clone3" start long.service; is "no-clone3: and is in it" "$(inside "$w/no-clone3" /bin/busybox cat /proc/"$(ctl "$w/no-clone3" show long.service -p MainPID | cut -d= -f2)"/cgroup | grep -c '/system.slice/long.service')" 1
+  is "no-clone3: nothing is said to be missing" "$(grep -c . "$w/no-clone3/console")" 0
+  end no-clone3
+}
+for t in one two three four five six; do ($t > "$w/$t.out" 2>&1 || echo "BAD  $t ended early" >> "$w/$t.out") & done; wait
+cat "$w"/{one,two,three,four,five,six}.out
+for n in own-groups no-inotify little no-signals no-epoll no-clone3; do echo "-- console of $n"; head -c 1200 "$w/$n/console" 2>/dev/null; done
 ! grep -q '^BAD' "$w"/*.out

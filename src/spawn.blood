@@ -19,9 +19,6 @@ pub struct Start {
     spared: bool
 }
 
-const CLONE_PARENT: u64 = 0x8000
-const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000
-
 /// Answers the process number, or the negative error.
 pub fn spawn(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, std.sys.Env } {
     let dir: i32 = if s.group.len() > 0 { open(s.group, O_RDONLY | O_DIRECTORY, 0) } else { -1 }
@@ -32,15 +29,11 @@ pub fn spawn(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, std
 
 /// The same, with the folder of its group open already.
 pub fn spawn_into(u: Unit, c: Command, s: Start, dir: i32) -> i32 needs { Sys, std.os.Libc, std.sys.Env } {
-    let flags = CLONE_PARENT | (if dir >= 0 { CLONE_INTO_CGROUP } else { 0 })
-    let args: [u64; 11] = [flags, 0, 0, 0, 0, 0, 0, 0, 0, 0, if dir >= 0 { dir.to_u64() } else { 0 }]
-    let at = Sys.c_addr64(mut args, b"\0", 0)
-    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+    let pid = new_process(CLONE_PARENT, 0, dir)
     if pid == 0 {
         let why = child(u, c, s)
         Sys.c_exit(why)
     }
-    if args[0].black_box() != flags { return -22 }
     pid.to_i32()
 }
 

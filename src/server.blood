@@ -147,10 +147,8 @@ fn door(path: str, kind: i32, mode: u32) -> i32 needs { Sys, std.os.Libc } {
 
 /// Starts another part of this program as a neighbour, not as a child: it outlives the manager.
 fn neighbour(args: Vec<str>, keep: Vec<i32>) -> i32 needs { Sys, std.os.Libc } {
-    let a: [u64; 11] = [CLONE_PARENT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    let at = Sys.c_addr64(mut a, b"\0", 0)
-    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
-    if pid != 0 { return if a[0].black_box() == CLONE_PARENT { pid.to_i32() } else { -1 } }
+    let pid = new_process(CLONE_PARENT, 0, -1)
+    if pid != 0 { return pid.to_i32() }
     let none: [u64; 16] = [0; 16]
     let _ = Sys.c_sigprocmask(2, none, 0)
     let _ = Sys.c_signal(13, 0)

@@ -961,9 +961,7 @@ pub fn cat_to_log(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     if i < args.len() {
         if name.len() == 0 { name = base_of(args[i]) }
         if Sys.c_pipe2(mut ends, 0) != 0 { return 1 }
-        let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
-        let at = Sys.c_addr64(mut a, b"\0", 0)
-        pid = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+        pid = new_process(0, 17, -1)
         if pid == 0 {
             let _ = Sys.c_dup2(ends[1], 1)
             let _ = Sys.c_dup2(ends[1], 2)
@@ -972,7 +970,7 @@ pub fn cat_to_log(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
             Sys.c_exit(run_program(args.slice(i, args.len())))
         }
         close(ends[1])
-        if pid < 0 || a[4].black_box() != 17 { return 1 }
+        if pid < 0 { return 1 }
     }
     if name.len() == 0 { name = "cat" }
     let fd: i32 = try { Sys.c_socket(1, 2 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }

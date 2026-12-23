@@ -73,9 +73,7 @@ pub fn run_generators() needs { Sys, std.os.Libc, std.sys.Env } {
             if n == "systemd-cryptsetup-generator" && !exists("/etc/crypttab") { continue }
             let p = "$d/$n"
             if Sys.c_access(cstr(p).view_of(), 1) != 0 || (readlink(p) ?? "") == "/dev/null" { continue }
-            let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
-            let at = Sys.c_addr64(mut a, b"\0", 0)
-            let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+            let pid: i64 = new_process(0, 17, -1)
             if pid == 0 {
                 let w = CWords.new([p.clone(), "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late"])
                 let e = CWords.new(["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "SYSTEMD_SCOPE=system", "SYSTEMD_IN_INITRD=0", "SYSTEMD_FIRST_BOOT=0"])
@@ -83,7 +81,7 @@ pub fn run_generators() needs { Sys, std.os.Libc, std.sys.Env } {
                 let _ = try Sys.c_execve(cstr(p).view_of(), w.at.view_of(), e.at.view_of())
                 if w.alive() && e.alive() { Sys.c_exit(127) }
             }
-            if pid > 0 && a[4].black_box() == 17 { pids.push(pid.to_i32()) }
+            if pid > 0 { pids.push(pid.to_i32()) }
         }
     }
     units_from_fstab("/run/systemd/generator")
