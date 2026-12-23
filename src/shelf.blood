@@ -90,8 +90,8 @@ pub fn learn(run: str) needs { Sys, std.os.Libc } {
     let out = std.bytes.Bytes.new()
     let total: u64 = 0
     for p in order {
-        // Unit files are on the shelf already, and logs are only written.
-        if kind_of(base_of(p)) != .Other || p.starts_with("/var/log/") { continue }
+        // Unit files are on the shelf already, logs are only written, and of this program little is needed.
+        if kind_of(base_of(p)) != .Other || p.starts_with("/var/log/") || p.starts_with("/usr/lib/bsys/") { continue }
         if p.contains("\t") || p.contains("\n") || !(info(p) is .Some(i) && i.is_file()) { continue }
         for r in in_memory(p) { total += r.1; if total < 512 << 20 { out.push_str("$p\t${r.0}\t${r.1}\n") } }
     }

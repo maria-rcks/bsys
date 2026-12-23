@@ -248,3 +248,9 @@ sh("truncate", "-s", "3G", out / "disk.img")
 sh("mkfs.ext4", "-q", "-d", root, out / "disk.img")
 sh("chmod", "666", out / "disk.img")
 print("made", out / "disk.img", "with", len(l), "modules in the start disk")
+# The same machine before its very first start: no keys for SSH, no name of its own.
+new = out / "new.img"
+sh("cp", "--sparse=always", out / "disk.img", new)
+for c in ["rm /etc/machine-id"] + [f"rm /etc/ssh/{p.name}" for p in (root / "etc/ssh").glob("ssh_host_*")]:
+    sh("debugfs", "-w", "-R", c, new, stderr=subprocess.DEVNULL)
+sh("chmod", "666", new)

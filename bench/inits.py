@@ -4,7 +4,7 @@
 usage: bench/inits.py IMAGE_FOLDER [--case NAME ...] [--init NAME ...] [--rounds N] [--jobs N] [--raw FILE] [--show]
 IMAGE_FOLDER comes from bench/vm/image.py. Without --case it runs all of them.
 """
-import argparse, collections, json, os, pathlib, re, select, statistics, subprocess, tempfile, time
+import argparse, collections, concurrent.futures, json, os, pathlib, re, select, statistics, subprocess, tempfile, time
 
 INITS = ["bsys", "systemd", "dinit", "runit", "s6", "openrc", "busybox"]
 # name: services, kind, processors, memory, words for `first`, more for qemu, what happens to the disk
@@ -63,23 +63,30 @@ def boot(images, disk, init, case, limit=90, cut=False, words=""):
     return r, text
 
 
+def disk(new, under, kind):
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", kind, "-b", str(under), str(new)], check=True)
+
+
+def before(images, init, n, kind):
+    """A machine that ran before, for eight seconds and twice, and was turned off properly. Some systems prepare the next start when this one is over."""
+    seen = pathlib.Path(images) / f"seen-{init}-{n}{kind}.qcow2"
+    if not seen.exists():
+        new = seen.with_suffix(".new")
+        disk(new, pathlib.Path(images) / "disk.img", "raw")
+        case = next(k for k, c in CASES.items() if (c[0], c[1]) == (n, kind) and not c[6] and not c[5] and c[4] == "do=boot")
+        for _ in range(2):
+            boot(images, new, init, case, 60, words="stay=8")
+        os.replace(new, seen)
+    return seen
+
+
 def one(images, init, case, show):
     d = pathlib.Path(tempfile.mkdtemp(prefix="inits."))
     how = CASES[case][6]
-    kind = f"{CASES[case][0]}{CASES[case][1]}"
-    seen = pathlib.Path(images) / f"seen-{init}-{kind}.qcow2"
-    make = lambda new, under, f: subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", f, "-b", str(under), str(new)], check=True)
     if how == "new":  # never started, no keys, no machine id
-        new = pathlib.Path(images) / "new.img"
-        make(d / "disk", new, "raw")
+        disk(d / "disk", pathlib.Path(images) / "new.img", "raw")
     else:
-        if not seen.exists():  # a machine that ran before, and was turned off properly
-            make(d / "before", pathlib.Path(images) / "disk.img", "raw")
-            # Two starts of eight seconds: some systems prepare the next start when this one is over.
-            for _ in range(2):
-                boot(images, d / "before", init, next(k for k, c in CASES.items() if f"{c[0]}{c[1]}" == kind and not c[6] and not c[5] and c[4] == "do=boot"), 60, words="stay=8")
-            os.replace(d / "before", seen)
-        make(d / "disk", seen, "qcow2")
+        disk(d / "disk", before(images, init, *CASES[case][:2]), "qcow2")
         if how == "cut":
             boot(images, d / "disk", init, case, cut=True)
     r, text = boot(images, d / "disk", init, case)
@@ -134,6 +141,9 @@ if __name__ == "__main__":
     a.add_argument("--show", action="store_true")
     a.add_argument("--seconds", type=float, default=1e9, help="start no more boots after this long")
     o = a.parse_args()
+    # Side by side, because nobody measures these.
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda x: before(o.images, *x), sorted({(i, *CASES[c][:2]) for c in o.case for i in o.init if CASES[c][6] != "new"})))
     begin, res = time.time(), []
     for r in range(o.rounds):
         for c in o.case:

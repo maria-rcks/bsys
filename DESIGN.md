@@ -26,10 +26,22 @@ A Blood program ends when an index is out of range. Here that ends one part for 
 ## Choices
 
 - **The log is plain text**, one line for each record, with a small index that tells which services and times are in each 256 KB. A search skips what can't match and uses all processors. `grep` works too, when nothing else does.
-- **Control groups for each unit**, as in systemd, because limits on memory and processors are the point on a machine for agents. dinit, runit and s6 start faster because they don't do this.
+- **Control groups for each unit**, as in systemd, because limits on memory and processors are the point on a machine for agents. dinit, runit, s6 and busybox don't make them unless told to, which saves them about 0.1 ms for each service.
 - **Timeouts and timers use the clock that nobody can set.** Only `OnCalendar=` looks at the date.
 - **What is missing is said.** Security settings that bsys reads but does not apply are listed by `systemctl status`.
-- **Debian's helper programs are borrowed at first** (udev, logind, tmpfiles, sysusers, the generators) and replaced one by one. The order is in [STATUS.md](STATUS.md).
+- **No program of systemd in the end.** udev and the login module are still borrowed, and are replaced one by one. The order is in [STATUS.md](STATUS.md).
+- **A start waits for nothing that nobody needs.** What takes long and is rarely used runs beside the others, and what can happen after the start does. The next start gets a list of the files that this one read, and asks the disk for them at once. Unit files lie in one file for it, and count only while the real ones are unchanged.
+
+## Budget
+
+The build measures these and fails when one is over ([build/budget.sh](build/budget.sh)). A change that needs more raises the number here in the same commit, and says why. Memory is that of all parts together, 3 s after the start of 20 services. "Its own" leaves out the program's code, which the kernel can drop and read again.
+
+| What | At most |
+|---|---|
+| the program | 3300 KB |
+| process 1 on disk | 130 KB |
+| memory of its own | 500 KB |
+| memory with its code | 2300 KB |
 
 ## The boundary to bloodos
 
