@@ -2,7 +2,9 @@
 # Check and build both programs, and the module for PAM, into out/. The module needs libpam0g-dev.
 set -eu
 cd "$(dirname "$0")/.."; mkdir -p out
-for d in init src pam; do (cd $d && blood check >"../out/$d.check" 2>&1) || { cat "out/$d.check"; exit 1; }; done
+# The first time, Blood gets its package xz from the net. After that this needs no net.
+(cd src && blood pkg fetch >../out/fetch 2>&1) || true
+for d in init src pam; do (cd $d && blood check >"../out/$d.check" 2>&1) || { cat "out/$d.check"; [ $d != src ] || cat out/fetch; exit 1; }; done
 build/link.sh out/init init init.main >out/init.link 2>&1 & a=$!
 build/link.sh out/bsys src bsys.main >out/bsys.link 2>&1 || { cat out/bsys.link; exit 1; }
 (cd pam && blood build . --emit cdylib --opt z -o ../out/pam_bsys.so) >out/pam.link 2>&1 || { cat out/pam.link; exit 1; }
