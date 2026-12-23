@@ -1,0 +1,345 @@
+/// `udevadm`, as udevadm(8) describes it: ask for devices, make the kernel speak of them again, and wait.
+namespace bsys
+
+pub fn udevadm(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let a = args.filter { x => x != "-d" && x != "--debug" }
+    if a.len() == 0 { complain("udevadm: missing command"); return 1 }
+    let rest = a.slice(1, a.len())
+    match a[0] {
+        "info" => udev_info(rest)
+        "trigger" => udev_trigger(rest)
+        "settle" => udev_settle(rest)
+        "wait" => udev_wait(rest)
+        "control" => udev_control(rest)
+        "monitor" => udev_monitor(rest)
+        "test" => udev_test(rest)
+        "verify" => { let r = read_rules(); for e in r.errors { complain(e) }; say("${r.files.len()} udev rules files have been checked.\n  Success: ${r.files.len()}\n  Fail:    ${r.errors.len()}\n"); if r.errors.len() > 0 { 1 } else { 0 } }
+        "hwdb" => 0
+        "--version" | "-V" | "version" => { say("257\n"); 0 }
+        "--help" | "-h" => { say("udevadm info|trigger|settle|wait|control|monitor|test|verify\n"); 0 }
+        _ => { complain("udevadm: unknown command '${a[0]}'"); 1 }
+    }
+}
+
+/// An option with its value: `--name=x`, `--name x`, `-n x`, `-nx`.
+priv fn word_of(args: Vec<str>, mut i: u64, short: str, long: str) -> Option<str> {
+    let a = args[i].clone()
+    if after(a, "$long=") is .Some(v) { i += 1; return .Some(v) }
+    if (a == long || a == short) && i + 1 < args.len() { i += 2; return .Some(args[i - 1].clone()) }
+    if short.len() > 0 && a.len() > 2 && a.starts_with(short) && !a.starts_with("--") { i += 1; return .Some(a[2..].clone()) }
+    .None
+}
+
+/// `/dev/sda`, `sda`, `/sys/class/net/x`, `/devices/...`, `x.device`: the folder below /sys.
+pub fn device_path(name: str) -> Option<str> needs { Sys, std.os.Libc } {
+    let n = if before(name, ".device") is .Some(u) { "/${unescape_name(u)}" } else { name.clone() }
+    if n.starts_with("/sys/") { return after(real_under("", n), "/sys") }
+    for p in [n.clone(), "/dev/$n"] {
+        if !p.starts_with("/dev/") { continue }
+        if info(p) is .Some(i) && (i.mode & 0xf000 == 0x6000 || i.mode & 0xf000 == 0x2000) {
+            let st = std.sys.zero_stat()
+            if Sys.c_stat(cstr(p).view_of(), mut st) != 0 { continue }
+            let r = st.words[5].to_u64()
+            return after(real_under("", "/sys/dev/${if i.mode & 0xf000 == 0x6000 { "block" } else { "char" }}/${r >> 8 & 0xfff}:${r & 0xff | r >> 12 & 0xfff00}"), "/sys")
+        }
+    }
+    if n.starts_with("/") && exists("/sys$n/uevent") { return .Some(n) }
+    .None
+}
+
+/// A device with what is written down about it.
+priv fn known(path: str) -> Option<Dev> needs { Sys, std.os.Libc } {
+    let d = dev_at(path, "") ?? return .None
+    let r = read_db_id(d.id())
+    for i in 0..r.names.len() { d.put(r.names[i], r.values[i]) }
+    d.links = r.links.clone()
+    d.tags = r.all_tags.clone()
+    d.last = r.tags.clone()
+    d.priority = r.priority
+    d.born = r.born
+    .Some(d)
+}
+
+/// All properties, as programs get them.
+priv fn all_of(d: Dev) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..d.names.len() { out.push("${d.names[i]}=${d.values[i]}") }
+    if d.links.len() > 0 { out.push("DEVLINKS=${join(["/dev/$l" for l in d.links], " ")}") }
+    if d.tags.len() > 0 { out.push("TAGS=:${join(d.tags, ":")}:") }
+    if d.last.len() > 0 { out.push("CURRENT_TAGS=:${join(d.last, ":")}:") }
+    if d.born > 0 { out.push("USEC_INITIALIZED=${d.born}") }
+    out.sort()
+    out
+}
+
+priv fn print_device(d: Dev) -> str {
+    let t = "P: ${d.path}\nM: ${d.kernel}\n"
+    if d.subsystem.len() > 0 { t.push("U: ${d.subsystem}\n") }
+    if d.kind.len() > 0 { t.push("T: ${d.kind}\n") }
+    if d.major > 0 { t.push("D: ${if d.subsystem == "block" { "b" } else { "c" }} ${d.major}:${d.minor}\n") }
+    if d.ifindex > 0 { t.push("I: ${d.ifindex}\n") }
+    if d.node.len() > 0 { t.push("N: ${after(d.node, "/dev/") ?? d.node}\nL: ${d.priority}\n") }
+    for l in d.links { t.push("S: $l\n") }
+    for e in all_of(d) { t.push("E: $e\n") }
+    "$t\n"
+}
+
+priv fn every_device(at: str, mut out: Vec<str>) needs { Sys, std.os.Libc } {
+    if exists("/sys$at/uevent") && readlink("/sys$at/subsystem") is .Some(_) { out.push(at.clone()) }
+    for n in list("/sys$at") { if link_info("/sys$at/$n") is .Some(i) && i.is_dir() { every_device("$at/$n", mut out) } }
+}
+
+priv fn udev_info(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let query = ""
+    let who: Vec<str> = []
+    let root = false
+    let walk = false
+    let all = false
+    let export = false
+    let prefix = ""
+    let only: Vec<str> = []
+    let values = false
+    let i: u64 = 0
+    while i < args.len() {
+        if word_of(args, mut i, "-q", "--query") is .Some(v) { query = v; continue }
+        if word_of(args, mut i, "-n", "--name") is .Some(v) { who.push(if v.starts_with("/") { v } else { "/dev/$v" }); continue }
+        if word_of(args, mut i, "-p", "--path") is .Some(v) { who.push(if v.starts_with("/sys") { v } else { "/sys$v" }); continue }
+        if word_of(args, mut i, "-P", "--export-prefix") is .Some(v) { prefix = v; export = true; continue }
+        if word_of(args, mut i, "", "--property") is .Some(v) { for x in v.split(",") { only.push(x.clone()) }; continue }
+        if word_of(args, mut i, "-d", "--device-id-of-file") is .Some(v) {
+            let st = std.sys.zero_stat()
+            if Sys.c_stat(cstr(v).view_of(), mut st) != 0 { complain("udevadm: can't look at $v"); return 1 }
+            let r = st.words[0].to_u64()
+            say("${r >> 8 & 0xfff}:${r & 0xff | r >> 12 & 0xfff00}\n")
+            return 0
+        }
+        match args[i] {
+            "-r" | "--root" => root = true
+            "-a" | "--attribute-walk" => walk = true
+            "-e" | "--export-db" => all = true
+            "-x" | "--export" => export = true
+            "--value" => values = true
+            "--no-pager" | "-w" | "--wait-for-initialization" | "-t" | "--tree" => ()
+            "-c" | "--cleanup-db" => { for f in list("/run/udev/data") { if info("/run/udev/data/$f") is .Some(x) && x.mode & 512 == 0 { let _ = unlink("/run/udev/data/$f") } }; return 0 }
+            _ => who.push(args[i].clone())
+        }
+        i += 1
+    }
+    if all {
+        let l: Vec<str> = []
+        every_device("/devices", mut l)
+        for p in l { if known(p) is .Some(d) { say(print_device(d)) } }
+        return 0
+    }
+    if who.len() == 0 { complain("udevadm: a device name or path is needed"); return 1 }
+    let code: u8 = 0
+    for w in who {
+        let p = device_path(w) ?? { complain("Unknown device \"$w\": No such device"); code = 1; continue }
+        let d = known(p) ?? { complain("Unknown device \"$w\": No such device"); code = 1; continue }
+        if walk { attribute_walk(mut d); continue }
+        match query {
+            "name" => { if d.node.len() == 0 { complain("no device node found"); return 1 }; say("${if root { d.node.clone() } else { after(d.node, "/dev/") ?? "" }}\n") }
+            "symlink" => say("${join([if root { "/dev/$l" } else { l.clone() } for l in d.links], " ")}\n")
+            "path" => say("${d.path}\n")
+            "property" => { for e in all_of(d) { let q = at_byte(e, '='); if only.len() > 0 && !has(only, e[0..q]) { continue }; say(if values { "${e[q + 1..]}\n" } else if export { "$prefix${e[0..q]}='${e[q + 1..]}'\n" } else { "$e\n" }) } }
+            _ => say(print_device(d))
+        }
+    }
+    code
+}
+
+/// What rules can test, for a device and all above it.
+priv fn attribute_walk(mut d: Dev) needs { Sys, std.os.Libc } {
+    say("\nUdevadm info starts with the device specified by the devpath and then\nwalks up the chain of parent devices. It prints for every device\nfound, all possible attributes in the udev rules key format.\nA rule to match, can be composed by the attributes of the device\nand the attributes from one single parent device.\n\n")
+    for k in d.ups() {
+        let u = d.up[k].path.clone()
+        let s = if k > 0 { "S" } else { "" }
+        say("  looking at ${if k > 0 { "parent " } else { "" }}device '$u':\n    KERNEL$s==\"${d.up[k].kernel}\"\n    SUBSYSTEM$s==\"${d.up[k].subsystem}\"\n    DRIVER$s==\"${d.up[k].driver}\"\n")
+        device_files("/sys$u", "", s, 0)
+        say("\n")
+    }
+}
+
+priv fn device_files(top: str, at: str, s: str, deep: u64) needs { Sys, std.os.Libc } {
+    for n in list("$top$at") {
+        if n == "uevent" || n == "dev" { continue }
+        let p = "$at/$n"
+        let i = link_info("$top$p") ?? continue
+        if i.is_dir() { if deep < 2 && !exists("$top$p/uevent") { device_files(top, p, s, deep + 1) }; continue }
+        if i.is_link() { continue }
+        if i.mode & 0o444 == 0 { say("    ATTR$s{${p[1..]}}==\"(not readable)\"\n"); continue }
+        let t = without_end(read_text("$top$p") ?? "(not readable)")
+        let b: [u8] = t
+        let plain = true
+        for c in b { if c < 32 && c != '\t' || c == 127 { plain = false } }
+        if plain { say("    ATTR$s{${p[1..]}}==\"$t\"\n") }
+    }
+}
+
+priv fn udev_trigger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let action = "change"
+    let dry = false
+    let loud = false
+    let settle = false
+    let subs: Vec<str> = []
+    let not_subs: Vec<str> = []
+    let names: Vec<str> = []
+    let tags: Vec<str> = []
+    let props: Vec<str> = []
+    let attrs: Vec<str> = []
+    let who: Vec<str> = []
+    let parent = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if word_of(args, mut i, "-c", "--action") is .Some(v) { action = v; continue }
+        if word_of(args, mut i, "-t", "--type") is .Some(_) { continue }
+        if word_of(args, mut i, "-s", "--subsystem-match") is .Some(v) { subs.push(v); continue }
+        if word_of(args, mut i, "-S", "--subsystem-nomatch") is .Some(v) { not_subs.push(v); continue }
+        if word_of(args, mut i, "-a", "--attr-match") is .Some(v) { attrs.push(v); continue }
+        if word_of(args, mut i, "-A", "--attr-nomatch") is .Some(_) { continue }
+        if word_of(args, mut i, "-p", "--property-match") is .Some(v) { props.push(v); continue }
+        if word_of(args, mut i, "-g", "--tag-match") is .Some(v) { tags.push(v); continue }
+        if word_of(args, mut i, "-y", "--sysname-match") is .Some(v) { names.push(v); continue }
+        if word_of(args, mut i, "-b", "--parent-match") is .Some(v) { parent = device_path(v) ?? ""; continue }
+        if word_of(args, mut i, "", "--name-match") is .Some(v) { who.push(v); continue }
+        if word_of(args, mut i, "", "--prioritized-subsystem") is .Some(_) { continue }
+        match args[i] { "-n" | "--dry-run" => dry = true, "-v" | "--verbose" => loud = true, "-w" | "--settle" => settle = true, _ => if !args[i].starts_with("-") { who.push(args[i].clone()) } }
+        i += 1
+    }
+    // The daemon has only just looked at everything, all by itself.
+    let whole = who.len() + subs.len() + not_subs.len() + attrs.len() + props.len() + tags.len() + names.len() + parent.len() == 0
+    if whole && action == "add" && !dry && !loud && (info("/run/udev/cold") is .None || info("/run/udev/cold") is .Some(c) && wall() * 1000 < c.mtime_ns + 10 * NSEC) { return if settle { udev_settle([]) } else { 0 } }
+    let l: Vec<str> = []
+    if who.len() > 0 { for w in who { l.push(device_path(w) ?? { complain("Failed to open the device '$w': No such device"); return 1 }) } } else { every_device("/devices", mut l) }
+    for p in l {
+        if parent.len() > 0 && p != parent && !p.starts_with("$parent/") { continue }
+        if subs.len() + not_subs.len() > 0 {
+            let s = if readlink("/sys$p/subsystem") is .Some(x) { base_of(x) } else { "" }
+            if subs.len() > 0 && !fits_any(subs, s) || fits_any(not_subs, s) { continue }
+        }
+        if names.len() > 0 && !fits_any(names, base_of(p)) { continue }
+        if attrs.len() > 0 { let ok = false; for a in attrs { let e = at_byte(a, '='); let v = read_text("/sys$p/${a[0..e]}"); if v is .Some(x) && (e == a.len() || glob(a[e + 1..], without_end(x))) { ok = true } }; if !ok { continue } }
+        if tags.len() + props.len() > 0 {
+            let d = known(p) ?? continue
+            let ok = tags.len() == 0
+            for t in tags { if has(d.tags, t) { ok = true } }
+            let ok2 = props.len() == 0
+            for q in props { let e = at_byte(q, '='); if e < q.len() && glob(q[e + 1..], d.get(q[0..e])) && d.get(q[0..e]).len() > 0 { ok2 = true } }
+            if !ok || !ok2 { continue }
+        }
+        if loud || dry && loud { say("/sys$p\n") }
+        if !dry { let _ = poke("/sys$p/uevent", action) }
+    }
+    if settle { return udev_settle([]) }
+    0
+}
+
+priv fn fits_any(l: Vec<str>, v: str) -> bool { for p in l { if glob(p, v) { return true } }; false }
+
+/// Waits until everything that the kernel said is dealt with.
+priv fn udev_settle(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let limit: u64 = 120
+    let until = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if word_of(args, mut i, "-t", "--timeout") is .Some(v) { limit = number(v) ?? 120; continue }
+        if word_of(args, mut i, "-E", "--exit-if-exists") is .Some(v) { until = v; continue }
+        i += 1
+    }
+    let end = mono() + limit * SEC
+    let quiet: u64 = 0
+    loop {
+        if until.len() > 0 && exists(until) { return 0 }
+        // The daemon takes the file away when nothing is left, so it has to be gone twice in a row.
+        if exists("/run/udev/queue") || !exists("/run/udev/cold") { quiet = 0 } else { quiet += 1 }
+        if quiet >= 3 { return 0 }
+        if mono() >= end { return 1 }
+        sleep_ms(2)
+        continue()
+    }
+}
+
+priv fn udev_wait(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let limit: u64 = std.u64.MAX / 4 / SEC
+    let gone = false
+    let settle = false
+    let who: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if word_of(args, mut i, "-t", "--timeout") is .Some(v) { limit = number(v) ?? limit; continue }
+        match args[i] { "--removed" => gone = true, "--settle" => settle = true, "--initialized=no" | "--initialized=yes" | "--initialized" => (), _ => who.push(args[i].clone()) }
+        i += 1
+    }
+    let end = mono() + limit * SEC
+    loop {
+        let left = false
+        for w in who { let there = device_path(w) is .Some(p) && known(p) is .Some(d) && d.born > 0; if there == gone { left = true } }
+        if !left { return if settle { udev_settle([]) } else { 0 } }
+        if mono() >= end { return 1 }
+        sleep_ms(5)
+        continue()
+    }
+}
+
+/// The daemon notices changed rules itself, so most of these have nothing to do.
+priv fn udev_control(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    for a in args {
+        match a {
+            "-R" | "--reload" | "--reload-rules" | "--ping" | "-l" | "--log-level" | "--log-priority" | "-p" | "--property" | "-m" | "--children-max" | "-s" | "--stop-exec-queue" | "-S" | "--start-exec-queue" => ()
+            "-e" | "--exit" => { for p in list("/proc") { if number(p) is .Some(n) && (read_text("/proc/$p/cmdline") ?? "").starts_with("bsys-dev") { let _ = send(n.to_i32(), 15) } } }
+            _ => if a.starts_with("--") && !a.contains("=") { complain("udevadm: unrecognized option '$a'"); return 1 }
+        }
+    }
+    0
+}
+
+/// Prints events as they come, from the kernel and after the rules.
+priv fn udev_monitor(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let kernel = has(args, "-k") || has(args, "--kernel")
+    let after_ = has(args, "-u") || has(args, "--udev")
+    let props = has(args, "-p") || has(args, "--property") || has(args, "--environment")
+    if !kernel && !after_ { kernel = true; after_ = true }
+    let a = if kernel { netlink(1) } else { -1 }
+    let b = if after_ { netlink(2) } else { -1 }
+    say("monitor will print the received events for:\n${if after_ { "UDEV - the event which udev sends out after rule processing\n" } else { "" }}${if kernel { "KERNEL - the kernel uevent\n" } else { "" }}\n")
+    let buf = std.bytes.Bytes.zeroed(65536)
+    loop {
+        for fd in [a, b] {
+            if fd < 0 { continue }
+            let p: [u32; 2] = [fd.to_u32(), 1]
+            if Sys.c_poll(mut p, 1, if a >= 0 && b >= 0 { 50 } else { 1000 }) <= 0 { continue }
+            let n = read(fd, mut buf.slice_mut(0, 65536))
+            if n <= 0 { continue }
+            let t = std.text.from_utf8_lossy(buf.view_range(if fd == b && n > 40 { 40 } else { 0 }, n.to_u64()))
+            let w = t.split("\0")
+            let us = mono()
+            let frac = "${1000000 + us % SEC}"
+            say("${if fd == a { "KERNEL" } else { "UDEV  " }}[${us / SEC}.${frac[1..]}] ${pad_right(value_of(w, "ACTION"), 8)} ${value_of(w, "DEVPATH")} (${value_of(w, "SUBSYSTEM")})\n")
+            if props { for x in w { if x.contains("=") { say("$x\n") } }; say("\n") }
+        }
+        if a < 0 && b < 0 { return 1 }
+        continue()
+    }
+}
+
+priv fn pad_right(s: str, n: u64) -> str { "$s${" ".repeat(n - std.num.min(n, s.len()))}" }
+
+/// What the rules would make of a device, without doing it.
+priv fn udev_test(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let action = "add"
+    let who = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if word_of(args, mut i, "-a", "--action") is .Some(v) { action = v; continue }
+        if !args[i].starts_with("-") { who = args[i].clone() }
+        i += 1
+    }
+    let d = dev_at(device_path(who) ?? { complain("Failed to open device '$who': No such device"); return 1 }, action) ?? return 1
+    let _ = d.ups()
+    let r = read_rules()
+    for e in r.errors { complain(e) }
+    r.apply(mut d)
+    say(print_device(d))
+    for x in d.runs { say("run: '${d.subst(x.1)}'\n") }
+    0
+}

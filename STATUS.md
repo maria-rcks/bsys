@@ -58,7 +58,8 @@ Medians, slowest in brackets, interleaved on the same machine.
 - `RestrictFileSystems`, `SocketBindAllow`, `RestrictNetworkInterfaces`, `RootImage`, encrypted credentials: refused.
 - Parts of systemd that Debian ships in the same package and bsys has no answer for yet: `busctl`, `systemd-run`, `systemd-analyze`, networkd, sleep and hibernation, the EFI variables.
 - Taking over a screen and devices for desktops (`TakeControl`, `TakeDevice`).
-- udev is still systemd's.
+- **Devices:** the rules files are still those of Debian's package udev, as data. The database of hardware names (`*_FROM_DATABASE`), stable MAC addresses for virtual interfaces and alternative interface names are missing. Compared only on virtual machines so far, not on real hardware.
+- systemd's client library is still loaded by three of Debian's own programs: `dbus-daemon`, `rsyslogd` and `agetty`. The login module for PAM is systemd's too.
 - `journalctl -g` finds plain text, not patterns.
 - Path units are looked at twice a second. Automounts are skipped. Limits on slices are not set.
 - `isolate` and a real emergency mode, `edit`.
@@ -66,7 +67,7 @@ Medians, slowest in brackets, interleaved on the same machine.
 
 ## What is hard
 
-1. **Being a drop-in for logind, udev and networkd.** Debian's own programs still do this work. Desktops and `libsystemd` expect their exact D-Bus behavior.
+1. **Being a drop-in for logind and networkd.** Desktops and `libsystemd` expect their exact D-Bus behavior.
 2. **Packages.** dpkg's order of maintainer scripts, triggers, diversions and changed config files has to match exactly, also after a power cut in the middle.
 3. **Process 1 in a young language.** It is small and takes no memory after the start, but nobody has reviewed the machine code of Blood's runtime in it.
 4. **Starting faster than dinit** while making a control group for each service.
@@ -76,7 +77,7 @@ Medians, slowest in brackets, interleaved on the same machine.
 1. Packages: read Debian's signed lists, install and remove `.deb` files, dpkg's database, then `apt` and `dpkg` calls. Compare with the real ones on every package with a service, and cut the power at every step.
 2. Snapshots, undo, sync and the way back after a bad boot, with bloodos's file formats and checks. See below.
 3. The least that starting and stopping a service can cost with a control group and its own output, beside dinit.
-4. udev, network setup, names and time without systemd's programs.
+4. Network setup, names and time without systemd's programs.
 5. Service folders of OpenRC, runit, s6 and dinit, crontabs and supervisord files.
 
 ## Before bsys takes over the `bloodos` command

@@ -1,0 +1,184 @@
+/// Names of network interfaces that stay the same, from where the card sits: systemd.net-naming-scheme(7)
+/// and systemd.link(5).
+namespace bsys
+
+priv fn sys_line(path: str) -> str needs { Sys, std.os.Libc } { (read_text(path) ?? "").trim() }
+
+/// The address of the closest PCI device: domain, bus, slot, function, and its folder.
+priv struct Pci { domain: u64, bus: u64, slot: u64, func: u64, dir: str, many: bool }
+
+priv fn pci_of(path: str) -> Option<Pci> needs { Sys, std.os.Libc } {
+    let p = path.clone()
+    while p.len() > 9 {
+        if readlink("/sys$p/subsystem") is .Some(s) && s.ends_with("/pci") {
+            let f = base_of(p).replace(".", ":").split(":")
+            if f.len() == 4 {
+                let func = hex_number(f[3]) ?? 0
+                // Bit 7 of the header's type says that the card has several functions.
+                let head = read_all("/sys$p/config") ?? std.bytes.Bytes.new()
+                return .Some(Pci { domain: hex_number(f[0]) ?? 0, bus: hex_number(f[1]) ?? 0, slot: hex_number(f[2]) ?? 0, func, dir: "/sys$p", many: func > 0 || head.len() > 14 && head.byte(14) & 0x80 != 0 })
+            }
+        }
+        p = dir_of(p)
+    }
+    .None
+}
+
+/// `[ffunction][nport_name|ddev_port]`
+priv fn ports(d: Dev, p: Pci) -> str needs { Sys, std.os.Libc } {
+    let out = if p.many { "f${p.func}" } else { "" }
+    let name = sys_line("/sys${d.path}/phys_port_name")
+    let no = number(sys_line("/sys${d.path}/dev_port")) ?? 0
+    if name.len() > 0 { out.push("n$name") } else if no > 0 { out.push("d$no") }
+    out
+}
+
+pub fn net_id(mut d: Dev) -> bool needs { Sys, std.os.Libc } {
+    let sys = "/sys${d.path}"
+    let kind = sys_line("$sys/type")
+    let lead = match kind { "1" => if d.kind == "wlan" { "wl" } else if d.kind == "wwan" { "ww" } else { "en" }, "32" => "ib", "256" => "sl", _ => return false }
+    // One that lies on top of another has no place of its own.
+    if sys_line("$sys/iflink") != sys_line("$sys/ifindex") { return false }
+    d.put("ID_NET_NAMING_SCHEME", "v257")
+    if kind == "1" && sys_line("$sys/addr_assign_type") == "0" {
+        let mac = sys_line("$sys/address").replace(":", "")
+        if mac.len() == 12 && mac != "000000000000" { d.put("ID_NET_NAME_MAC", "${lead}x$mac") }
+    }
+    if d.ups().len() < 2 { return true }
+    let up = d.up[1].path.clone()
+    let p = pci_of(up) ?? return true
+    let tail = ports(d, p)
+    let domain = if p.domain > 0 { "P${p.domain}" } else { "" }
+    // A card on USB adds its chain of ports: `1-1.2:1.0` is u1u2.
+    let usb = ""
+    for k in d.ups() { if usb.len() == 0 && d.up[k].subsystem == "usb" && d.up[k].kernel.contains(":") { let n = d.up[k].kernel.clone(); let a = at_byte(n, '-'); let c = at_byte(n, ':'); if a < c { for x in n[a + 1..c].clone().split(".") { usb.push("u$x") }; let e = n[c + 1..].clone().split("."); if e.len() == 2 { if e[0] != "1" { usb.push("c${e[0]}") }; if e[1] != "0" { usb.push("i${e[1]}") } } } } }
+    let path = "$lead${domain}p${p.bus}s${p.slot}$tail$usb"
+    if path.len() <= 15 { d.put("ID_NET_NAME_PATH", path) }
+    if usb.len() == 0 {
+        for f in ["acpi_index", "index"] { if number(sys_line("${p.dir}/$f")) is .Some(n) && n <= 16383 { let name = "${lead}o$n${ports(d, Pci { domain: 0, bus: 0, slot: 0, func: 0, dir: "", many: false })}"; if name.len() <= 15 { d.put("ID_NET_NAME_ONBOARD", name) }; break } }
+        let label = sys_line("${p.dir}/label")
+        if label.len() > 0 { d.put("ID_NET_LABEL_ONBOARD", label) }
+    }
+    // The slot of the card itself, or of a bridge above it that carries nothing else.
+    let at = p.dir.clone()
+    while at.len() > 13 && base_of(at).contains(":") {
+        let mine = before(base_of(at), ".${base_of(at)[base_of(at).len() - 1..]}") ?? ""
+        for s in list("/sys/bus/pci/slots") {
+            if sys_line("/sys/bus/pci/slots/$s/address") != mine || number(s) is .None { continue }
+            if at != p.dir { let cards: u64 = 0; for x in list(at) { if x.contains(":") && exists("$at/$x/vendor") { cards += 1 } }; if cards > 1 { return true } }
+            let name = "$lead${domain}s$s$tail$usb"
+            if name.len() <= 15 { d.put("ID_NET_NAME_SLOT", name) }
+            return true
+        }
+        at = dir_of(at)
+    }
+    true
+}
+
+/// A `.link` file: whom it is for, and what it says.
+priv struct LinkFile { path: str, who: Vec<(str, str)>, what: Vec<(str, str)> }
+
+priv fn link_files() -> Vec<LinkFile> needs { Sys, std.os.Libc } {
+    let out: Vec<LinkFile> = []
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    for d in ["/etc/systemd/network", "/run/systemd/network", "/usr/local/lib/systemd/network", "/usr/lib/systemd/network"] { for n in list(d) { if n.ends_with(".link") && !has(names, n) { names.push(n.clone()); paths.push("$d/$n") } } }
+    let idx: Vec<u64> = [k for k in 0..names.len()]
+    idx.sort_by { a, b => names[a].cmp(names[b]) }
+    for k in idx {
+        let t = read_text(paths[k]) ?? continue
+        if t.len() == 0 { continue }
+        let f = LinkFile { path: paths[k].clone(), who: [], what: [] }
+        let part = ""
+        for l in t.split("\n") {
+            let s = l.trim()
+            if s.starts_with("[") { part = s; continue }
+            let e = at_byte(s, '=')
+            if s.starts_with("#") || s.starts_with(";") || e >= s.len() { continue }
+            let pair = (s[0..e].trim(), s[e + 1..].trim())
+            if part == "[Match]" { f.who.push(pair) } else if part == "[Link]" { f.what.push(pair) }
+        }
+        out.push(move f)
+    }
+    out
+}
+
+/// Several patterns, one of which has to fit. A `!` in front turns it around.
+priv fn one_fits(patterns: str, v: str) -> bool {
+    let not = patterns.starts_with("!")
+    let hit = false
+    for p in fields(after(patterns, "!") ?? patterns) { if glob(p, v) { hit = true } }
+    hit != not
+}
+
+/// `net_setup_link`: the file that fits an interface, and the name that it chooses.
+pub fn net_link(mut d: Dev) -> bool needs { Sys, std.os.Libc } {
+    if d.get("INTERFACE") == "lo" { return false }
+    let sys = "/sys${d.path}"
+    let mac = lower(sys_line("$sys/address"))
+    let kind = if d.kind.len() > 0 { d.kind.clone() } else { match sys_line("$sys/type") { "1" => "ether", "772" => "loopback", "32" => "infiniband", _ => "" } }
+    for f in link_files() {
+        // Without any test a file is for nobody.
+        if f.who.len() == 0 { continue }
+        let ok = true
+        for w in f.who {
+            let good = match w.0 {
+                "OriginalName" => one_fits(w.1, d.get("INTERFACE"))
+                "MACAddress" | "PermanentMACAddress" => { let hit = false; for m in fields(w.1) { if lower(m).replace("-", ":") == mac { hit = true } }; hit && (w.0 == "MACAddress" || sys_line("$sys/addr_assign_type") == "0") }
+                "Path" => one_fits(w.1, d.get("ID_PATH"))
+                "Driver" => one_fits(w.1, d.get("ID_NET_DRIVER"))
+                "Type" => one_fits(w.1, kind)
+                "Kind" => one_fits(w.1, d.kind)
+                "Property" => { let all = true; for p in command_words(w.1) { let e = at_byte(p, '='); if e < p.len() { if !glob(p[e + 1..], d.get(p[0..e])) { all = false } } else { all = false } }; all }
+                "KernelCommandLine" => on_command_line(w.1)
+                "Architecture" => w.1 == "x86-64"
+                "Host" => glob(w.1, sys_line("/proc/sys/kernel/hostname"))
+                "Virtualization" => { let v = virtual_kind(); w.1 == v.1 || w.1 == v.0 || yes_no(w.1) == .Some(v.0 != "none") }
+                _ => false
+            }
+            if !good { ok = false; break }
+        }
+        if !ok { continue }
+        d.put("ID_NET_LINK_FILE", f.path)
+        let name = ""
+        let fixed = on_command_line("net.ifnames=0")
+        for w in f.what {
+            if w.0 != "NamePolicy" || fixed || name.len() > 0 { continue }
+            for p in fields(w.1) {
+                match p {
+                    // 3 and 4: somebody gave it a name already.
+                    "keep" => { let t = sys_line("$sys/name_assign_type"); if t == "3" || t == "4" { d.put("ID_NET_NAME", d.get("INTERFACE")); return true } }
+                    "kernel" => if sys_line("$sys/name_assign_type") == "2" { return true }
+                    "database" => name = d.get("ID_NET_NAME_FROM_DATABASE")
+                    "onboard" => name = d.get("ID_NET_NAME_ONBOARD")
+                    "slot" => name = d.get("ID_NET_NAME_SLOT")
+                    "path" => name = d.get("ID_NET_NAME_PATH")
+                    "mac" => name = d.get("ID_NET_NAME_MAC")
+                    _ => ()
+                }
+                if name.len() > 0 { break }
+            }
+        }
+        if name.len() == 0 { for w in f.what { if w.0 == "Name" { name = w.1.clone() } } }
+        if name.len() > 0 { d.put("ID_NET_NAME", name) }
+        return true
+    }
+    false
+}
+
+/// Gives an interface another name. The kernel says so to everybody who listens.
+pub fn rename_net(from: str, to: str) -> i32 needs { Sys, std.os.Libc } {
+    let fd: i32 = try { Sys.c_socket(2, 2 | O_CLOEXEC, 0)? } catch { std.os.Errno { code } => 0 - code }
+    if fd < 0 { return fd }
+    let b = std.bytes.Bytes.zeroed(40)
+    let x: [u8] = from
+    let y: [u8] = to
+    if x.len() > 15 || y.len() > 15 { close(fd); return -22 }
+    for i in 0..x.len() { b.set(i, x[i]) }
+    for i in 0..y.len() { b.set(16 + i, y[i]) }
+    let r = Sys.c_ioctl(fd, 0x8923, Sys.c_addr(mut b.slice_mut(0, 40), b"\0", 0))
+    close(fd)
+    if b.byte(16).black_box() == 0 { return -22 }
+    r
+}
+

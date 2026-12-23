@@ -1,0 +1,262 @@
+/// The part that looks after devices, `bsys-dev`: it hears from the kernel what comes and goes, asks
+/// the rules, and tells everybody else. And `udevadm`, by which people ask it.
+namespace bsys
+
+priv struct Keeper { rules: Rules, stamps: Vec<u64>, kernel: i32, tell: i32, seq: u64, modules: Vec<str>, cold: bool, news: Vec<str>, run: str }
+
+pub fn netlink(groups: u32) -> i32 needs { Sys, std.os.Libc } {
+    let fd: i32 = try { Sys.c_socket(16, 3 | O_CLOEXEC | O_NONBLOCK, 15)? } catch { std.os.Errno { code } => 0 - code }
+    if fd < 0 { return fd }
+    let a = std.bytes.Bytes.new()
+    a.push_u16_le(16); a.push_u16_le(0); a.push_u32_le(0); a.push_u32_le(groups)
+    let ok = try { Sys.c_bind(fd, a.view_of(), 12)? == 0 } catch { std.os.Errno { .. } => false }
+    if !ok { close(fd); return -1 }
+    // Room for thousands of events, so that none is lost while modules load.
+    let room: [i32; 1] = [128 << 20]
+    let _ = Sys.c_setsockopt(fd, 1, 33, room, 4)
+    fd
+}
+
+priv fn rule_stamps() -> Vec<u64> needs { Sys } { [if info(d) is .Some(i) { i.mtime_ns } else { 0 } for d in RULE_DIRS] }
+
+/// The daemon. With `--once` it does what is there already, and ends.
+pub fn devices(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let once = has(args, "--once")
+    if has(args, "--version") || has(args, "-V") { say("257\n"); return 0 }
+    for d in ["/run/udev/data", "/run/udev/tags", "/run/udev/links"] { let _ = mkdirs(d, 493) }
+    let _ = Sys.c_umask(18)
+    let k = Keeper { rules: read_rules(), stamps: rule_stamps(), kernel: if once { -1 } else { netlink(1) }, tell: netlink(0), seq: 0, modules: [], cold: true, news: [], run: run_folder(true) }
+    for e in k.rules.errors { complain("bsys-dev: $e") }
+    if !once && k.kernel < 0 { complain("bsys-dev: can't listen to the kernel"); return 1 }
+    k.static_nodes()
+    // The start disk of a machine runs it like this, and goes on when it listens.
+    if has(args, "--daemon") || has(args, "-d") {
+        let a: [u64; 11] = [0; 11]
+        let pid: i64 = try { Sys.c_syscall(435, Sys.c_addr64(mut a, b"\0", 0), 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+        if a[0].black_box() == 0 && pid > 0 { return 0 }
+        let _ = Sys.c_setsid()
+    }
+    let _ = notify(["--ready"])
+    // First what is there already. The socket is open, so nothing that comes meanwhile is missed.
+    let _ = replace_file("/run/udev/queue", "", 420, false)
+    // Again after the start disk gave way to the real one, which has all rules, but not after a crash.
+    let root = "${if info("/") is .Some(i) { i.dev } else { 0 }}"
+    let fresh = once || (read_text("/run/udev/cold") ?? "") != root
+    if fresh { k.all_there(); k.tell_manager(); let _ = replace_file("/run/udev/cold", root, 420, false) }
+    k.cold = false
+    k.send_modules()
+    if once { let _ = unlink("/run/udev/queue"); return 0 }
+    let b = std.bytes.Bytes.zeroed(65536)
+    let busy = true
+    loop {
+        if k.kernel < 0 { return 1 }
+        // Nobody waits for the children, so they are collected here.
+        let st: i32 = 0
+        while Sys.c_waitpid(-1, mut st, 1) > 0 {}
+        let p: [u32; 2] = [k.kernel.to_u32(), 1]
+        let n = Sys.c_poll(mut p, 1, if busy { 0 } else { -1 })
+        if n <= 0 { if busy { busy = false; let _ = unlink("/run/udev/queue") }; continue() }
+        if !busy { busy = true; let _ = replace_file("/run/udev/queue", "", 420, false) }
+        let got = read(k.kernel, mut b.slice_mut(0, 65536))
+        if got <= 0 { continue() }
+        let now = rule_stamps()
+        for i in 0..now.len() { if now[i] != k.stamps[i] { k.rules = read_rules(); k.stamps = now.clone(); break } }
+        k.heard(std.text.from_utf8_lossy(b.view_range(0, got.to_u64())))
+        k.send_modules()
+        continue()
+    }
+}
+
+/// Nodes that exist before their module does get their owner and mode from rules that name them.
+priv fn Keeper.static_nodes(k: Keeper) needs { Sys, std.os.Libc } {
+    for r in k.rules.all {
+        for t in r.acts {
+            if t.key != .Options { continue }
+            for w in t.value.split(",") {
+                let node = after(w.trim(), "static_node=") ?? continue
+                let p = "/dev/$node"
+                let i = info(p) ?? continue
+                let gid = i.gid
+                let mode = i.mode & 0xfff
+                let grouped = false
+                let said = false
+                for u in r.acts { if u.key == .Group && find_group(u.value) is .Some(g) { gid = g; grouped = g > 0 }; if u.key == .Mode && octal(u.value) is .Some(m) { mode = m; said = true } }
+                if !said { mode = if grouped { 432 } else { 384 } }
+                let _ = Sys.c_chmod(cstr(p).view_of(), mode)
+                let _ = Sys.c_chown(cstr(p).view_of(), i.uid, gid)
+            }
+        }
+    }
+}
+
+/// One message of the kernel: `add@/devices/...`, then words `NAME=value`, each ended by a zero.
+priv fn Keeper.heard(mut k: Keeper, m: str) needs { Sys, std.os.Libc } {
+    let w = m.split("\0")
+    if w.len() < 2 || !w[0].contains("@") { return }
+    let d = Dev { action: value_of(w, "ACTION"), path: value_of(w, "DEVPATH"), kernel: base_of(value_of(w, "DEVPATH")).replace("!", "/"), subsystem: value_of(w, "SUBSYSTEM"), driver: "", node: "", kind: "" }
+    for x in w.slice(1, w.len()) { let e = at_byte(x, '='); if e < x.len() { d.told(x[0..e].clone(), x[e + 1..].clone()) } }
+    if d.driver.len() == 0 { d.driver = if readlink("/sys${d.path}/driver") is .Some(l) { base_of(l) } else { "" } }
+    k.handle(mut d)
+    k.seq = d.seq
+}
+
+/// Every device in /sys, parents before children.
+priv fn Keeper.all_there(mut k: Keeper) needs { Sys, std.os.Libc } {
+    // Disks, network and terminals first: others wait for them. The devices above theirs come before.
+    let done: Set<str> = Set.new()
+    for c in ["block", "net", "tty"] {
+        for n in list("/sys/class/$c") {
+            let p = after(real_under("", "/sys/class/$c/$n"), "/sys") ?? continue
+            let at = "/devices"
+            for part in (after(p, "/devices/") ?? "").split("/") {
+                at = "$at/$part"
+                if exists("/sys$at/uevent") && readlink("/sys$at/subsystem") is .Some(_) && done.insert(at.clone()) && dev_at(at, "add") is .Some(d) { k.handle(mut d) }
+            }
+        }
+        k.tell_manager()
+    }
+    k.walk("/devices", done)
+    for m in list("/sys/module") { if exists("/sys/module/$m/uevent") && dev_at("/module/$m", "add") is .Some(d) { k.handle(mut d) } }
+}
+
+priv fn Keeper.walk(mut k: Keeper, at: str, done: Set<str>) needs { Sys, std.os.Libc } {
+    if !done.contains(at) && exists("/sys$at/uevent") && readlink("/sys$at/subsystem") is .Some(_) && dev_at(at, "add") is .Some(d) { k.handle(mut d) }
+    for n in list("/sys$at") {
+        if n == "power" || n == "firmware_node" || n == "subsystem" || n == "driver" || n == "device" || n == "queues" || n == "statistics" || n == "trace" || n == "mq" || n == "integrity" || n == "queue" || n == "msi_irqs" || n == "capabilities" || n == "holders" || n == "slaves" || n == "iommu" { continue }
+        if link_info("/sys$at/$n") is .Some(i) && i.is_dir() { k.walk("$at/$n", done) }
+    }
+}
+
+/// One device from the first rule to the last word.
+priv fn Keeper.handle(mut k: Keeper, mut d: Dev) needs { Sys, std.os.Libc } {
+    if d.path.len() == 0 { return }
+    let old = read_db_id(d.id())
+    if d.action == "remove" {
+        // It is gone from /sys. What is known of it comes from the record.
+        for i in 0..old.names.len() { if d.get(old.names[i]).len() == 0 { d.put(old.names[i], old.values[i]) } }
+        d.links = old.links.clone()
+        d.tags = old.tags.clone()
+        k.rules.apply(mut d)
+        for l in old.links { claim_link(l, d.id(), d.node, 0, false) }
+        d.forget_db(old)
+        if d.major > 0 { let _ = unlink("/dev/${if d.subsystem == "block" { "block" } else { "char" }}/${d.major}:${d.minor}") }
+        d.born = old.born
+    } else {
+        let _ = d.ups()
+        k.rules.apply(mut d)
+        if d.ifindex > 0 && d.name.len() > 0 && d.name != d.get("INTERFACE") && d.action != "move" {
+            let was = d.get("INTERFACE")
+            let r = rename_net(was, d.name)
+            if r == 0 { d.put("INTERFACE_OLD", was); d.put("INTERFACE", d.name); d.path = "${dir_of(d.path)}/${d.name}"; d.put("DEVPATH", d.path); d.given.push("INTERFACE"); d.given.push("DEVPATH") } else { complain("bsys-dev: can't rename $was to ${d.name}") }
+        }
+        d.set_node()
+        for l in d.links { claim_link(l, d.id(), d.node, d.priority, true) }
+        for l in old.links { if !has(d.links, l) { claim_link(l, d.id(), d.node, 0, false) } }
+        d.write_db(old)
+    }
+    let steps: Vec<str> = []
+    for r in d.runs {
+        let line = d.subst(r.1)
+        if r.0 {
+            let w = command_words(line)
+            // Modules load beside this. One that brings new devices makes the kernel say so.
+            if w.len() > 0 && w[0] == "kmod" { let l: Vec<str> = if w.len() > 2 { w.slice(2, w.len()) } else { [d.get("MODALIAS")] }; for x in l { if x.len() > 0 { add_new(mut k.modules, x) } } } else { let _ = own_run(d, line) }
+        } else { steps.push(line) }
+    }
+    if steps.len() > 0 {
+        let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
+        let at = Sys.c_addr64(mut a, b"\0", 0)
+        let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+        if a[4].black_box() == 17 && pid == 0 { for s in steps { let _ = d.run_and_read(s) }; k.broadcast(d); Sys.c_exit(0) }
+    } else { k.broadcast(d) }
+    k.for_units(d)
+    for c in d.complaints { complain("bsys-dev: ${d.path}: $c") }
+}
+
+/// Units can wait for a device, and a device can ask for units: systemd.device(5).
+priv fn Keeper.for_units(mut k: Keeper, d: Dev) needs { Sys, std.os.Libc } {
+    if !has(d.tags, "systemd") { return }
+    let there = d.action != "remove" && d.get("SYSTEMD_READY") != "0"
+    let names: Vec<str> = ["/sys${d.path}"]
+    if d.node.len() > 0 { names.push(d.node.clone()) }
+    for l in d.links { names.push("/dev/$l") }
+    for a in command_words(d.get("SYSTEMD_ALIAS")) { names.push(a.clone()) }
+    for n in names { k.news.push("${if there { "+" } else { "-" }}${escape_name(n, true)}.device") }
+    if there && d.action != "change" { for w in command_words(d.get("SYSTEMD_WANTS")) { k.news.push("!$w") } }
+    if !k.cold { k.tell_manager() }
+}
+
+priv fn Keeper.tell_manager(mut k: Keeper) needs { Sys, std.os.Libc } {
+    if k.news.len() == 0 { return }
+    let l = std.mem.replace(mut k.news, [])
+    let _ = ask(k.run, "devices", l)
+}
+
+priv fn Keeper.send_modules(mut k: Keeper) needs { Sys, std.os.Libc } {
+    if k.modules.len() == 0 { return }
+    let l = std.mem.replace(mut k.modules, [])
+    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
+    let at = Sys.c_addr64(mut a, b"\0", 0)
+    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    if a[4].black_box() == 17 && pid == 0 { let _ = load_modules(l); Sys.c_exit(0) }
+}
+
+/// Tells the programs that listen through libudev. Its message begins with a mark, and with sums of
+/// a few words, by which the kernel can filter for each listener.
+priv fn Keeper.broadcast(k: Keeper, d: Dev) needs { Sys, std.os.Libc } {
+    if k.tell < 0 { return }
+    let p = std.bytes.Bytes.new()
+    p.push_str("ACTION=${d.action}\0")
+    for i in 0..d.names.len() { if !d.names[i].starts_with(".") && d.names[i] != "ACTION" { p.push_str("${d.names[i]}=${d.values[i]}\0") } }
+    p.push_str("SEQNUM=${d.seq}\0USEC_INITIALIZED=${d.born}\0")
+    if d.links.len() > 0 { p.push_str("DEVLINKS=${join([ "/dev/$l" for l in d.links], " ")}\0") }
+    if d.tags.len() > 0 { p.push_str("TAGS=:${join(d.tags, ":")}:\0CURRENT_TAGS=:${join(d.tags, ":")}:\0") }
+    let h = std.bytes.Bytes.new()
+    h.push_str("libudev\0")
+    push_big(mut h, 0xfeedcafe)
+    h.push_u32_le(40)
+    h.push_u32_le(40)
+    h.push_u32_le(p.len().to_u32())
+    push_big(mut h, sum_of(d.subsystem))
+    push_big(mut h, if d.kind.len() > 0 { sum_of(d.kind) } else { 0 })
+    let bloom: u64 = 0
+    for t in d.tags { bloom = bloom | bloom_of(t) }
+    push_big(mut h, (bloom >> 32).to_u32())
+    push_big(mut h, (bloom & 0xffff_ffff).to_u32())
+    h.push_bytes(p)
+    let to = std.bytes.Bytes.new()
+    to.push_u16_le(16); to.push_u16_le(0); to.push_u32_le(0); to.push_u32_le(2)
+    let len = h.len()
+    let part: [u64; 2] = [Sys.c_addr(mut h.slice_mut(0, len), b"\0", 0), len]
+    let m: [u64; 7] = [Sys.c_addr(mut to.slice_mut(0, 12), b"\0", 0), 12, Sys.c_addr64(mut part, b"\0", 0), 1, 0, 0, 0]
+    let _ = try Sys.c_sendmsg(k.tell, m, 0)
+    if part[1].black_box() == 0 || to.len() == 0 || h.len() == 0 { return }
+}
+
+priv fn push_big(mut b: std.bytes.Bytes, v: u32) { for s in [24u32, 16, 8, 0] { b.push_byte((v >> s & 255).to_u8()) } }
+
+/// MurmurHash2, by which libudev's listeners filter.
+pub fn sum_of(s: str) -> u32 {
+    let b: [u8] = s
+    let m: u32 = 0x5bd1e995
+    let h: u32 = b.len().to_u32()
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        let k = std.bytes.load_u32_le(b, i).wrapping_mul(m)
+        k = (k ^ k >> 24).wrapping_mul(m)
+        h = h.wrapping_mul(m) ^ k
+        i += 4
+    }
+    let rest = b.len() - i
+    if rest >= 3 { h = h ^ b[i + 2].to_u32() << 16 }
+    if rest >= 2 { h = h ^ b[i + 1].to_u32() << 8 }
+    if rest >= 1 { h = (h ^ b[i].to_u32()).wrapping_mul(m) }
+    h = (h ^ h >> 13).wrapping_mul(m)
+    h ^ h >> 15
+}
+
+priv fn bloom_of(t: str) -> u64 {
+    let h = sum_of(t).to_u64()
+    let one: u64 = 1
+    one << (h & 63) | one << (h >> 6 & 63) | one << (h >> 12 & 63) | one << (h >> 18 & 63)
+}

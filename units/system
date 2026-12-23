@@ -712,3 +712,40 @@ SocketMode=0666
 PassCredentials=yes
 ReceiveBuffer=8M
 Service=syslog.service
+=== systemd-udevd.service
+[Unit]
+Description=Devices
+Documentation=man:udev(7) man:udevadm(8)
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=systemd-sysusers.service
+Before=sysinit.target shutdown.target
+ConditionPathIsReadWrite=/sys
+[Service]
+Type=notify
+ExecStart=@/usr/lib/bsys/bsys bsys-dev devices
+Restart=always
+RestartSec=0
+OOMScoreAdjust=-1000
+KillMode=mixed
++++ sysinit.target.wants/systemd-udevd.service -> ../systemd-udevd.service
++++ udev.service -> systemd-udevd.service
+=== systemd-udev-trigger.service
+[Unit]
+Description=First Look at All Devices
+DefaultDependencies=no
+Wants=systemd-udevd.service
+After=systemd-udevd.service
+Before=sysinit.target
+=== systemd-udev-settle.service
+[Unit]
+Description=Wait Until All Devices Are Known
+DefaultDependencies=no
+Wants=systemd-udevd.service
+After=systemd-udevd.service
+Before=sysinit.target
+[Service]
+Type=oneshot
+TimeoutSec=180
+RemainAfterExit=yes
+ExecStart=/usr/bin/udevadm settle

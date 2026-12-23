@@ -1,0 +1,344 @@
+/// The language of the rules files that say how devices are named and who may use them, as udev(7)
+/// describes it. A line is a list of tests, and of what to do when all of them hold.
+namespace bsys
+
+@derive(Copy, Eq)
+pub enum Key {
+    Action, Devpath, Kernel, Kernels, Name, Symlink, Subsystem, Subsystems, Driver, Drivers, Attr, Attrs, Sysctl, Env, Const, Tag, Tags, Test, Program, Result
+    Owner, Group, Mode, Label, Run, RunOwn, Import, Options
+}
+
+@derive(Copy, Eq)
+pub enum Op { Is, Not, Set, Add, Take, Last }
+
+pub struct Tok { key: Key, attr: str, op: Op, value: str, any: Vec<str> }
+pub struct DevRule { tests: Vec<Tok>, acts: Vec<Tok>, jump: u64, file: u64, line: u64 }
+
+/// All rules in the order in which they count.
+pub struct Rules { all: Vec<DevRule>, files: Vec<str>, errors: Vec<str> }
+
+pub const RULE_DIRS: [str; 4] = ["/etc/udev/rules.d", "/run/udev/rules.d", "/usr/local/lib/udev/rules.d", "/usr/lib/udev/rules.d"]
+
+pub fn read_rules() -> Rules needs { Sys, std.os.Libc } {
+    let out = Rules { all: [], files: [], errors: [] }
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    for d in RULE_DIRS { for n in list(d) { if n.ends_with(".rules") && !has(names, n) { names.push(n.clone()); paths.push("$d/$n") } } }
+    let idx: Vec<u64> = [k for k in 0..names.len()]
+    idx.sort_by { a, b => names[a].cmp(names[b]) }
+    for k in idx { if read_text(paths[k]) is .Some(t) { out.files.push(paths[k].clone()); out.add(t) } }
+    out
+}
+
+/// One file. A line that ends in `\` goes on in the next one.
+pub fn Rules.add(mut r: Rules, text: str) {
+    let from = r.all.len()
+    let file = r.files.len()
+    let labels: Vec<(str, u64)> = []
+    let jumps: Vec<(u64, str)> = []
+    let whole = ""
+    let n: u64 = 0
+    for l in text.split("\n") {
+        n += 1
+        if whole.len() == 0 && l.trim_start().starts_with("#") { continue }
+        if before(l.trim_end(), "\\") is .Some(b) { whole.push(b); continue }
+        whole.push(l)
+        let line = std.mem.replace(mut whole, "")
+        if line.trim().len() == 0 { continue }
+        let rule = DevRule { tests: [], acts: [], jump: 0, file, line: n }
+        let toks = tokens(line) ?? { r.errors.push("${if file > 0 { r.files[file - 1].clone() } else { "" }}:$n: can't be read"); continue }
+        let bad = false
+        for t in toks {
+            match t.0 {
+                "LABEL" => labels.push((t.3.clone(), r.all.len()))
+                "GOTO" => jumps.push((r.all.len(), t.3.clone()))
+                _ => {
+                    let k = key_of(t.0, t.1, t.2) ?? { bad = true; continue }
+                    let any: Vec<str> = if t.3.contains("|") { t.3.split("|") } else { [t.3.clone()] }
+                    let attr = t.1.clone()
+                    let tok = Tok { key: k, attr, op: t.2, value: t.3.clone(), any: move any }
+                    if is_test(k, t.2) { rule.tests.push(move tok) } else { rule.acts.push(move tok) }
+                }
+            }
+        }
+        if bad { r.errors.push("${if file > 0 { r.files[file - 1].clone() } else { "" }}:$n: has a key that doesn't exist, or that can't be used this way"); continue }
+        r.all.push(move rule)
+    }
+    for j in jumps {
+        let to: u64 = 0
+        for l in labels { if l.0 == j.1 && l.1 > j.0 && to == 0 { to = l.1 } }
+        if to == 0 { to = r.all.len() }
+        if j.0 < r.all.len() { r.all[j.0].jump = to }
+    }
+    let _ = from
+}
+
+priv fn key_of(k: str, attr: str, op: Op) -> Option<Key> {
+    let asks = op == .Is || op == .Not
+    match k {
+        "ACTION" => if asks { .Some(.Action) } else { .None }
+        "DEVPATH" => if asks { .Some(.Devpath) } else { .None }
+        "KERNEL" => if asks { .Some(.Kernel) } else { .None }
+        "KERNELS" => if asks { .Some(.Kernels) } else { .None }
+        "SUBSYSTEM" => if asks { .Some(.Subsystem) } else { .None }
+        "SUBSYSTEMS" => if asks { .Some(.Subsystems) } else { .None }
+        "DRIVER" => if asks { .Some(.Driver) } else { .None }
+        "DRIVERS" => if asks { .Some(.Drivers) } else { .None }
+        "ATTRS" => if asks && attr.len() > 0 { .Some(.Attrs) } else { .None }
+        "TAGS" => if asks { .Some(.Tags) } else { .None }
+        "CONST" => if asks { .Some(.Const) } else { .None }
+        "RESULT" => if asks { .Some(.Result) } else { .None }
+        "TEST" => if asks { .Some(.Test) } else { .None }
+        "NAME" => .Some(.Name)
+        "SYMLINK" => .Some(.Symlink)
+        "ATTR" => if attr.len() > 0 { .Some(.Attr) } else { .None }
+        "SYSCTL" => if attr.len() > 0 { .Some(.Sysctl) } else { .None }
+        "ENV" => if attr.len() > 0 { .Some(.Env) } else { .None }
+        "TAG" => .Some(.Tag)
+        "PROGRAM" => .Some(.Program)
+        "IMPORT" => .Some(.Import)
+        "OWNER" => if !asks { .Some(.Owner) } else { .None }
+        "GROUP" => if !asks { .Some(.Group) } else { .None }
+        "MODE" => if !asks { .Some(.Mode) } else { .None }
+        "SECLABEL" => if !asks { .Some(.Label) } else { .None }
+        "RUN" => if !asks { .Some(if attr == "builtin" { .RunOwn } else { .Run }) } else { .None }
+        "OPTIONS" => if !asks { .Some(.Options) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn is_test(k: Key, op: Op) -> bool { op == .Is || op == .Not || k == .Program || k == .Import }
+
+/// Splits a line into key, `{attribute}`, operator and value.
+priv fn tokens(line: str) -> Option<Vec<(str, str, Op, str)>> {
+    let b: [u8] = line
+    let out: Vec<(str, str, Op, str)> = []
+    let i: u64 = 0
+    loop {
+        while i < b.len() && (is_blank(b[i]) || b[i] == ',' || b[i] == '\r') { i += 1 }
+        if i >= b.len() { return .Some(out) }
+        if b[i] == '#' { return .Some(out) }
+        let from = i
+        while i < b.len() && (b[i] >= 'A' && b[i] <= 'Z') { i += 1 }
+        let key = line[from..i].clone()
+        let attr = ""
+        if i < b.len() && b[i] == '{' {
+            let e = std.bytes.find_byte(b, i, b.len(), '}')
+            if e == b.len() { return .None }
+            attr = line[i + 1..e].clone()
+            i = e + 1
+        }
+        while i < b.len() && is_blank(b[i]) { i += 1 }
+        if key.len() == 0 || i + 1 >= b.len() { return .None }
+        let two = line[i..i + 2].clone()
+        let op: Op = match two { "==" => .Is, "!=" => .Not, "+=" => .Add, "-=" => .Take, ":=" => .Last, _ => if b[i] == '=' { .Set } else { return .None } }
+        i += if op == .Set { 1 } else { 2 }
+        while i < b.len() && is_blank(b[i]) { i += 1 }
+        // `e"..."` has escapes as in C.
+        let c = i < b.len() && b[i] == 'e'
+        if c { i += 1 }
+        if i >= b.len() || b[i] != '"' { return .None }
+        i += 1
+        let v = std.bytes.Bytes.new()
+        while i < b.len() && b[i] != '"' {
+            if b[i] == '\\' && i + 1 < b.len() {
+                if b[i + 1] == '"' { v.push_byte('"'); i += 2; continue }
+                if c { v.push_byte(match b[i + 1] { 'n' => '\n', 't' => '\t', 'r' => '\r', 'a' => 7, _ => b[i + 1] }); i += 2; continue }
+            }
+            v.push_byte(b[i])
+            i += 1
+        }
+        if i >= b.len() { return .None }
+        i += 1
+        out.push((key, attr, op, std.text.from_utf8_lossy(v)))
+        continue()
+    }
+}
+
+/// Whether one of the alternatives fits.
+pub fn Tok.fits(t: Tok, v: str) -> bool { for p in t.any { if if is_glob(p) || p.contains("\\") { glob(p, v) } else { p == v } { return true } }; false }
+
+priv fn Tok.answer(t: Tok, v: str) -> bool { t.fits(v) == (t.op == .Is) }
+
+/// Goes through all rules for one device.
+pub fn Rules.apply(r: Rules, mut d: Dev) needs { Sys, std.os.Libc } {
+    let i: u64 = 0
+    while i < r.all.len() {
+        let rule: view DevRule = r.all[i]
+        i += 1
+        d.at = 0
+        if !holds(rule, mut d) { continue }
+        // How text is made safe counts for the whole line.
+        d.escape = ""
+        for t in rule.acts { if t.key == .Options { act(t, mut d) } }
+        for t in rule.acts { if t.key != .Options { act(t, mut d) } }
+        if rule.jump > 0 { i = rule.jump }
+    }
+}
+
+priv fn holds(r: DevRule, mut d: Dev) -> bool needs { Sys, std.os.Libc } {
+    let up_done = false
+    for t in r.tests {
+        let ok = match t.key {
+            .Action => t.answer(d.action)
+            .Devpath => t.answer(d.path)
+            .Kernel => t.answer(d.kernel)
+            .Subsystem => t.answer(d.subsystem)
+            .Driver => t.answer(d.driver)
+            .Env => t.answer(d.get(t.attr))
+            .Name => t.answer(d.name)
+            .Symlink => d.links.find_index({ l => t.fits(l) }).is_some() == (t.op == .Is)
+            .Tag => d.tags.find_index({ l => t.fits(l) }).is_some() == (t.op == .Is)
+            .Attr => attr_test(t, d, 0)
+            .Sysctl => t.answer((read_text("/proc/sys/${d.subst(t.attr).replace(".", "/")}") ?? "").trim())
+            .Const => t.answer(match t.attr { "arch" => "x86-64", "virt" => virtual_kind().1, _ => return false })
+            .Result => t.answer(d.result)
+            .Test => {
+                let p = d.subst(t.value)
+                let q = if p.starts_with("/") { p.clone() } else if p.starts_with("[") { attr_path(d, p, 0) } else { "/sys${d.path}/$p" }
+                let hit = if is_glob(q) { any_file(q) } else { info(q) is .Some(x) && (t.attr.len() == 0 || x.mode & (octal(t.attr) ?? 0) != 0) }
+                hit == (t.op != .Not)
+            }
+            .Program => {
+                let said = d.run_and_read(d.subst(t.value))
+                if said is .Some(s) { d.result = s.trim_end() }
+                said.is_some() == (t.op != .Not)
+            }
+            .Import => d.import(t.attr, d.subst(t.value)) == (t.op != .Not)
+            .Kernels | .Subsystems | .Drivers | .Attrs | .Tags => {
+                // All of these in one line have to hold at the same device, this one or one above.
+                if up_done { continue }
+                up_done = true
+                let found = false
+                for k in 0..d.ups().len() {
+                    let all = true
+                    for u in r.tests {
+                        let good = match u.key {
+                            .Kernels => u.answer(d.up[k].kernel)
+                            .Subsystems => u.answer(d.up[k].subsystem)
+                            .Drivers => u.answer(d.up[k].driver)
+                            .Attrs => attr_test(u, d, k)
+                            .Tags => (if k == 0 { d.tags.clone() } else { read_db(d.up[k].path).tags }).find_index({ l => u.fits(l) }).is_some() == (u.op == .Is)
+                            _ => true
+                        }
+                        if !good { all = false; break }
+                    }
+                    if all { found = true; d.at = k; break }
+                }
+                found
+            }
+            _ => true
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Blanks at the end of a value count only when the rule has some there itself.
+priv fn attr_test(t: Tok, d: Dev, k: u64) -> bool needs { Sys, std.os.Libc } {
+    let .Some(v) = d.attr(t.attr, k) else { return t.op == .Not }
+    if t.value.ends_with(" ") || t.value.ends_with("\t") { t.answer(v) } else { t.answer(v.trim_end()) }
+}
+
+priv fn any_file(p: str) -> bool needs { Sys, std.os.Libc } { spread(before_glob(p), p[before_glob(p).len() + 1..]).len() > 0 }
+
+/// The folder of a pattern up to its first `*`.
+priv fn before_glob(p: str) -> str {
+    let b: [u8] = p
+    let last: u64 = 0
+    for i in 0..b.len() { if b[i] == '*' || b[i] == '?' || b[i] == '[' { break }; if b[i] == '/' { last = i } }
+    p[0..last].clone()
+}
+
+priv fn act(t: Tok, mut d: Dev) needs { Sys, std.os.Libc } {
+    match t.key {
+        .Env => {
+            let v = d.subst(t.value)
+            if d.escape == "replace" { v = safe_name(v, "") }
+            if t.op == .Add { let old = d.get(t.attr); if old.len() > 0 { if v.len() > 0 { d.put(t.attr, "$old $v") }; return } }
+            d.put(t.attr, v)
+        }
+        .Tag => {
+            let v = d.subst(t.value)
+            match t.op {
+                .Take => d.tags.retain { x => x != v }
+                .Add => add_new(mut d.tags, v)
+                _ => { d.tags.clear(); add_new(mut d.tags, v) }
+            }
+        }
+        .Symlink => {
+            if d.locked("SYMLINK", t.op) { return }
+            // A blank in the rule parts two names. One in what it fills in doesn't.
+            d.tight = d.escape != "none"
+            let v = d.subst(t.value)
+            d.tight = false
+            if d.escape != "none" { v = safe_name(v, " /") }
+            if t.op != .Add && t.op != .Take { d.links.clear() }
+            for w in fields(v) { let q = after(w, "/dev/") ?? w; if t.op == .Take { d.links.retain { x => x != q } } else { add_new(mut d.links, q) } }
+        }
+        .Name => {
+            if d.locked("NAME", t.op) || d.ifindex == 0 { return }
+            let v = d.subst(t.value)
+            d.name = if d.escape != "none" { safe_name(v, "") } else { v }
+        }
+        .Owner => if !d.locked("OWNER", t.op) { d.owner = d.subst(t.value) }
+        .Group => if !d.locked("GROUP", t.op) { d.group = d.subst(t.value) }
+        .Mode => if !d.locked("MODE", t.op) { d.mode = octal(d.subst(t.value)) }
+        .Label => if !d.locked("SECLABEL", t.op) { d.labels.push((t.attr.clone(), d.subst(t.value))) }
+        .Attr => {
+            let v = d.subst(t.value)
+            let r = poke(attr_path(d, t.attr, 0), v)
+            if r != 0 { d.complaints.push("can't write '$v' into ${t.attr} (error ${0 - r})") }
+        }
+        .Sysctl => { let _ = poke("/proc/sys/${d.subst(t.attr).replace(".", "/")}", d.subst(t.value)) }
+        .Run | .RunOwn => {
+            if d.locked("RUN", t.op) { return }
+            if t.op != .Add { d.runs.clear() }
+            // Its words are filled in at the end, when all other rules had their say.
+            d.runs.push((t.key == .RunOwn, t.value.clone()))
+        }
+        .Options => {
+            for w in t.value.split(",") {
+                let o = w.trim()
+                match o {
+                    "watch" => d.watch = true
+                    "nowatch" => d.watch = false
+                    "db_persist" => d.sticky = true
+                    _ => if after(o, "link_priority=") is .Some(n) { d.priority = plus_minus(n) } else if after(o, "string_escape=") is .Some(e) { d.escape = e }
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+pub fn plus_minus(s: str) -> i64 { if after(s, "-") is .Some(n) { 0 - (number(n) ?? 0).to_i64() } else { (number(after(s, "+") ?? s) ?? 0).to_i64() } }
+
+/// What may not be part of a name becomes `_`. `also` may stay.
+pub fn safe_name(s: str, also: str) -> str {
+    let b: [u8] = s
+    let extra: [u8] = also
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let plain = c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '#' || c == '+' || c == '-' || c == '.' || c == ':' || c == '=' || c == '@' || c == '_' || c == '/' || c >= 0x80
+        let other = false
+        for e in extra { if e == c { other = true } }
+        // `\x20` is how a byte is written that a name can't have.
+        if c == '\\' && i + 3 < b.len() && b[i + 1] == 'x' { out.push_bytes(b[i..i + 4]); i += 4; continue }
+        out.push_byte(if plain || other { c } else { '_' })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "rules are read" {
+    let r = Rules { all: [], files: [], errors: [] }
+    r.add("# no\nACTION==\"remove\", GOTO=\"end\"\nKERNEL==\"sd*|vd?\", ATTRS{a b}!=\"x\\\"y\", \\\n  SYMLINK+=\"disk/%k\", ENV{A}=e\"1\\n\"\nLABEL=\"end\"\n")
+    assert r.errors.len() == 0 && r.all.len() == 3
+    assert r.all[0].jump == 2 && r.all[1].tests.len() == 2 && r.all[1].acts.len() == 2
+    assert r.all[1].tests[0].fits("vda") && r.all[1].tests[0].fits("sda1") && !r.all[1].tests[0].fits("vda1")
+    assert r.all[1].tests[1].value == "x\"y" && r.all[1].acts[1].value == "1\n"
+    assert safe_name("a b/c\\x20*", " ") == "a b/c\\x20_"
+}

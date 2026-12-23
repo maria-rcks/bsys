@@ -1,0 +1,277 @@
+/// What rules ask for with `IMPORT{builtin}` and `RUN{builtin}`: facts about a device that take more
+/// than reading one file.
+namespace bsys
+
+pub fn own_import(mut d: Dev, line: str) -> bool needs { Sys, std.os.Libc } {
+    let w = command_words(line)
+    if w.len() == 0 { return false }
+    match w[0] {
+        "path_id" => path_id(mut d)
+        "usb_id" => usb_id(mut d)
+        "input_id" => input_id(mut d)
+        "blkid" => disk_id(mut d, w)
+        "net_id" => net_id(mut d)
+        "net_driver" => net_driver(mut d)
+        "net_setup_link" => net_link(mut d)
+        "btrfs" => { if w.len() > 2 && w[1] == "ready" { d.put("ID_BTRFS_READY", if btrfs_ready(w[2]) { "1" } else { "0" }); true } else { false } }
+        "kmod" => { let _ = own_run(d, line); true }
+        // The database of names for hardware is only for people to read. It may be missing.
+        _ => false
+    }
+}
+
+/// `RUN{builtin}`: after the rules, when the device is written down.
+pub fn own_run(d: Dev, line: str) -> bool needs { Sys, std.os.Libc } {
+    let w = command_words(line)
+    if w.len() == 0 { return false }
+    match w[0] {
+        "kmod" => {
+            // `kmod load` alone means the module that fits the device.
+            let l: Vec<str> = if w.len() > 2 { w.slice(2, w.len()) } else { let m = d.get("MODALIAS"); if m.len() > 0 { [m] } else { [] } }
+            load_modules(l)
+        }
+        "uaccess" => true
+        _ => false
+    }
+}
+
+/// `modprobe` finds by the alias what belongs to a device, and knows what is loaded.
+pub fn load_modules(names: Vec<str>) -> bool needs { Sys, std.os.Libc } {
+    if names.len() == 0 { return true }
+    let a: Vec<str> = ["modprobe", "-b", "-a", "-q", "--"]
+    for n in names { a.push(n.clone()) }
+    run_program(a) == 0
+}
+
+/// Letters, digits and `_`, for tags.
+priv fn tag_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for c in b {
+        if c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '-' { out.push_byte(c) }
+        else if out.len() > 0 && out.byte(out.len() - 1) != '_' { out.push_byte('_') }
+    }
+    let t = std.text.from_utf8_lossy(out)
+    before(t, "_") ?? t
+}
+
+/// How a device hangs on the machine, from the outside in: `pci-0000:00:04.0-usb-0:1:1.0-scsi-0:0:0:0`.
+priv fn path_id(mut d: Dev) -> bool needs { Sys, std.os.Libc } {
+    let parts: Vec<str> = []
+    let ups = d.ups()
+    let known = false
+    let good = false
+    let last = ""
+    for k in ups {
+        let s = d.up[k].subsystem.clone()
+        let n = d.up[k].kernel.clone()
+        // Only the closest of a chain of the same kind says where it is.
+        if s == last && (s == "pci" || s == "usb" || s == "platform" || s == "acpi" || s == "virtio" || s == "scsi") { continue }
+        let kind = value_of((read_text("/sys${d.up[k].path}/uevent") ?? "").split("\n"), "DEVTYPE")
+        match s {
+            "scsi" => {
+                if kind != "scsi_device" { continue }
+                let p = n.split(":")
+                if p.len() != 4 { continue }
+                let port = ata_port(d.up[k].path)
+                if port.len() > 0 { parts.push("ata-$port.${p[2]}"); known = true; good = true } else {
+                    // Host numbers change with each start, so they count from the first of this controller.
+                    let host = number(p[0]) ?? 0
+                    let first = first_host(d.up[k].path) ?? host
+                    parts.push("scsi-${host - std.num.min(first, host)}:${p[1]}:${p[2]}:${p[3]}")
+                    known = true
+                    good = true
+                }
+            }
+            "nvme" => { let ns = (read_text("/sys${d.path}/nsid") ?? "").trim(); if ns.len() > 0 { parts.push("nvme-$ns"); good = true }; known = true }
+            "serio" => { let b: [u8] = n; let e = b.len(); while e > 0 && b[e - 1] >= '0' && b[e - 1] <= '9' { e -= 1 }; parts.push("serio-${n[e..]}"); known = true }
+            "usb" => { if kind == "usb_interface" || kind == "usb_device" { let q = at_byte(n, '-'); if q < n.len() { parts.push("usb-0:${n[q + 1..]}"); known = true; good = true } } }
+            "pci" => { parts.push("pci-$n"); known = true; good = true }
+            "platform" => { parts.push("platform-$n"); known = true; good = true }
+            "acpi" => { parts.push("acpi-$n"); known = true; good = true }
+            "xen" => { parts.push("xen-$n"); known = true; good = true }
+            "virtio" => { known = true; good = true }
+            "scm" => { parts.push("scm-$n"); known = true; good = true }
+            _ => continue
+        }
+        last = s
+    }
+    if !known || parts.len() == 0 || d.subsystem == "block" && !good { return false }
+    parts.reverse()
+    let p = join(parts, "-")
+    d.put("ID_PATH", p)
+    d.put("ID_PATH_TAG", tag_text(p))
+    true
+}
+
+/// `/devices/pci.../ata1/host0/...`: the port of a SATA disk.
+priv fn ata_port(path: str) -> str needs { Sys, std.os.Libc } {
+    for p in path.split("/") { if after(p, "ata") is .Some(n) && number(n) is .Some(_) { return (read_text("/sys${path[0..find_text(path, "/$p/")]}/$p/ata_port/$p/port_no") ?? n).trim() } }
+    ""
+}
+
+pub fn find_text(s: str, what: str) -> u64 {
+    let a: [u8] = s
+    let b: [u8] = what
+    let i: u64 = 0
+    while i + b.len() <= a.len() { if s[i..i + b.len()] == what { return i }; i += 1 }
+    a.len()
+}
+
+priv fn first_host(path: str) -> Option<u64> needs { Sys, std.os.Libc } {
+    for p in path.split("/") {
+        if after(p, "host") is .Some(n) && number(n) is .Some(_) {
+            let up = "/sys${path[0..find_text(path, "/$p/")]}"
+            let least: Option<u64> = .None
+            for q in list(up) { if after(q, "host") is .Some(m) && number(m) is .Some(v) && (least is .None || v < (least ?? 0)) { least = .Some(v) } }
+            return least
+        }
+    }
+    .None
+}
+
+/// Text from hardware: blanks become one `_`, what is odd becomes `_`.
+pub fn tidy(s: str) -> str {
+    let out = ""
+    for w in fields(s) { if out.len() > 0 { out.push("_") }; out.push(w) }
+    safe_name(out, "")
+}
+
+/// The same with everything odd as `\x20`.
+pub fn encoded(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for c in b {
+        if c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '#' || c == '+' || c == '-' || c == '.' || c == ':' || c == '=' || c == '@' || c == '_' || c >= 0x80 { out.push_byte(c) } else { out.push_str("\\x"); out.push_hex(c.to_u64(), 2, std.enc.Case.Lower) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn sys_text(path: str) -> str needs { Sys, std.os.Libc } { without_end(read_text("/sys$path") ?? "") }
+
+priv fn usb_id(mut d: Dev) -> bool needs { Sys, std.os.Libc } {
+    let inside = d.above("usb", "usb_interface")
+    let dev = if d.kind == "usb_device" { d.path.clone() } else { d.above("usb", "usb_device") ?? return false }
+    let number_ = ""
+    let driver = ""
+    let kind = "generic"
+    if inside is .Some(i) {
+        number_ = sys_text("$i/bInterfaceNumber")
+        driver = end_of_link("/sys$i/driver")
+        kind = match sys_text("$i/bInterfaceClass") { "01" => "audio", "03" => "hid", "07" => "printer", "08" => match sys_text("$i/bInterfaceSubClass") { "02" => "cd", "03" => "tape", "04" => "floppy", _ => "disk" }, "09" => "hub", "0e" => "video", "ff" => "generic", _ => "generic" }
+    }
+    let vendor_id = sys_text("$dev/idVendor")
+    let model_id = sys_text("$dev/idProduct")
+    if vendor_id.len() == 0 { return false }
+    let vendor = sys_text("$dev/manufacturer")
+    let model = sys_text("$dev/product")
+    let revision = sys_text("$dev/bcdDevice")
+    let serial = sys_text("$dev/serial")
+    let instance = ""
+    // Disks and drives say who made them once more, and that is what people know them by.
+    if (kind == "disk" || kind == "cd") && d.above("scsi", "scsi_device") is .Some(s) {
+        vendor = sys_text("$s/vendor").trim(); model = sys_text("$s/model").trim(); revision = sys_text("$s/rev").trim()
+        let p = base_of(s).split(":")
+        if p.len() == 4 { instance = "${p[2]}:${p[3]}" }
+        kind = match sys_text("$s/type") { "5" => "cd", "7" => "optical", "1" => "tape", _ => "disk" }
+    }
+    let v = tidy(vendor)
+    let m = tidy(model)
+    if v.len() == 0 { v = vendor_id.clone(); vendor = vendor_id.clone() }
+    if m.len() == 0 { m = model_id.clone(); model = model_id.clone() }
+    let s = tidy(serial)
+    let whole = "${v}_$m${if s.len() > 0 { "_$s" } else { "" }}${if instance.len() > 0 { "-$instance" } else { "" }}"
+    let pairs: Vec<(str, str)> = [("VENDOR", v), ("VENDOR_ENC", encoded(vendor)), ("VENDOR_ID", vendor_id), ("MODEL", m), ("MODEL_ENC", encoded(model)), ("MODEL_ID", model_id), ("REVISION", tidy(revision)), ("SERIAL", whole), ("SERIAL_SHORT", s), ("TYPE", kind), ("INSTANCE", instance)]
+    // Another program may have said more already. The names of USB itself are always there.
+    let first = d.get("ID_BUS").len() == 0
+    for p in pairs { if first { d.put("ID_${p.0}", p.1) }; d.put("ID_USB_${p.0}", p.1) }
+    let faces = ":"
+    for n in list("/sys$dev") { if n.contains(":") && exists("/sys$dev/$n/bInterfaceClass") { let c = "${sys_text("$dev/$n/bInterfaceClass")}${sys_text("$dev/$n/bInterfaceSubClass")}${sys_text("$dev/$n/bInterfaceProtocol")}"; if !faces.contains(":$c:") { faces.push("$c:") } } }
+    if faces.len() > 1 { d.put("ID_USB_INTERFACES", faces) }
+    if number_.len() > 0 { d.put("ID_USB_INTERFACE_NUM", number_) }
+    if driver.len() > 0 { d.put("ID_USB_DRIVER", driver) }
+    if first { d.put("ID_BUS", "usb") }
+    true
+}
+
+/// Bits of a capability file: hexadecimal words, the highest first.
+priv fn bits(path: str) -> Vec<u64> needs { Sys, std.os.Libc } {
+    let out: Vec<u64> = []
+    for w in fields(sys_text(path)) { out.push(hex_number(w) ?? 0) }
+    out.reverse()
+    out
+}
+priv fn bit(l: Vec<u64>, n: u64) -> bool { let one: u64 = 1; n / 64 < l.len() && l[n / 64] & one << (n % 64) != 0 }
+
+pub fn hex_number(s: str) -> Option<u64> {
+    let v: u64 = 0
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 16 { return .None }
+    for c in b { let x: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() } else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u64() } else { return .None }; v = v << 4 | x }
+    .Some(v)
+}
+
+/// What kind of input a device is, from the events that it can send.
+priv fn input_id(mut d: Dev) -> bool needs { Sys, std.os.Libc } {
+    let at = d.path.clone()
+    if !exists("/sys$at/capabilities/ev") { for k in d.ups() { if k > 0 && d.up[k].subsystem == "input" && exists("/sys${d.up[k].path}/capabilities/ev") { at = d.up[k].path.clone(); break } } }
+    if !exists("/sys$at/capabilities/ev") { return false }
+    let ev = bits("$at/capabilities/ev")
+    let keys = bits("$at/capabilities/key")
+    let rel = bits("$at/capabilities/rel")
+    let abs = bits("$at/capabilities/abs")
+    let props = bits("$at/properties")
+    d.put("ID_INPUT", "1")
+    let has_abs = bit(ev, 3) && bit(abs, 0) && bit(abs, 1)
+    let has_rel = bit(ev, 2) && bit(rel, 0) && bit(rel, 1)
+    let left = bit(keys, 0x110)
+    let touch = bit(keys, 0x14a)
+    let finger = bit(keys, 0x145)
+    let pen = bit(keys, 0x140) || bit(keys, 0x14b)
+    let any_key = false
+    for i in 1..256 { if bit(keys, i) { any_key = true } }
+    let joy = false
+    for i in 0x120..0x140 { if bit(keys, i) { joy = true } }
+    let motion = bit(props, 6)
+    if motion { d.put("ID_INPUT_ACCELEROMETER", "1") }
+    else if has_abs {
+        if pen { d.put("ID_INPUT_TABLET", "1") }
+        else if finger && !pen { d.put("ID_INPUT_TOUCHPAD", "1") }
+        else if left { d.put("ID_INPUT_MOUSE", "1") }
+        else if touch || bit(props, 1) { d.put("ID_INPUT_TOUCHSCREEN", "1") }
+        else if joy { d.put("ID_INPUT_JOYSTICK", "1") }
+    } else if joy && !any_key { d.put("ID_INPUT_JOYSTICK", "1") }
+    if has_rel && left { d.put("ID_INPUT_MOUSE", "1") }
+    if bit(props, 5) { d.put("ID_INPUT_POINTINGSTICK", "1") }
+    if bit(ev, 1) {
+        // The first row of letters and digits makes it a keyboard for typing.
+        let all = true
+        for i in 1..32 { if !bit(keys, i) { all = false } }
+        let special = any_key
+        for i in 0x160..0x2ff { if bit(keys, i) { special = true } }
+        if special { d.put("ID_INPUT_KEY", "1") }
+        if all { d.put("ID_INPUT_KEYBOARD", "1") }
+    }
+    if bit(ev, 5) { d.put("ID_INPUT_SWITCH", "1") }
+    true
+}
+
+priv fn net_driver(mut d: Dev) -> bool needs { Sys, std.os.Libc } {
+    let n = if d.ups().len() > 1 { end_of_link("/sys${d.path}/device/driver") } else { "" }
+    if n.len() == 0 { return false }
+    d.put("ID_NET_DRIVER", n)
+    true
+}
+
+/// All disks of a btrfs that spans several have to be there first.
+priv fn btrfs_ready(node: str) -> bool needs { Sys, std.os.Libc } {
+    let fd = open("/dev/btrfs-control", O_RDWR, 0)
+    if fd < 0 { return true }
+    // A number and the name in 4096 bytes. The kernel answers 1 while one is missing.
+    let b = std.bytes.Bytes.zeroed(4096)
+    let n: [u8] = node
+    for i in 0..n.len() { b.set(8 + i, n[i]) }
+    let r = Sys.c_ioctl(fd, 0x90009427u32.to_i32(), Sys.c_addr(mut b.slice_mut(0, 4096), b"\0", 0))
+    close(fd)
+    r == 0 && b.byte(8).black_box() == '/'
+}

@@ -11,6 +11,9 @@ install -m 755 out/init out/bsys "$r/usr/lib/bsys/"
 for n in systemctl journalctl loginctl hostnamectl timedatectl localectl systemd-{tmpfiles,sysusers,escape,notify,detect-virt,machine-id-setup,cat}; do ln -s ../lib/bsys/bsys "$r/usr/bin/$n"; done
 for n in sysctl modules-load binfmt random-seed remount-fs user-sessions fsck user-runtime-dir; do ln -s ../bsys/bsys "$sys/systemd-$n"; done
 ln -s ../bsys/init "$sys/systemd"
+# These take the place of files of Debian's package udev, whose rules stay in use.
+ln -s ../bsys/bsys "$sys/systemd-udevd"; ln -s ../lib/bsys/bsys "$r/usr/bin/udevadm"
+udev="/usr/lib/systemd/systemd-udevd /usr/bin/udevadm $(for n in systemd-udevd.service systemd-udev-trigger.service systemd-udev-settle.service udev.service sysinit.target.wants/systemd-udevd.service; do printf '/usr/lib/systemd/system/%s ' $n; done)"
 ln -s ../lib/bsys/init "$r/usr/sbin/init"
 for n in reboot poweroff halt shutdown telinit runlevel; do ln -s ../lib/bsys/bsys "$r/usr/sbin/$n"; done
 for kind in system user; do
@@ -64,7 +67,21 @@ if [ "$1" = configure ]; then
     if [ -d /run/bsys ]; then systemctl daemon-reload || true; fi
 fi
 X
-chmod 755 "$w/c/postinst"
+cat > "$w/c/preinst" <<X
+#!/bin/sh
+set -e
+if [ "\$1" = install ] || [ "\$1" = upgrade ]; then
+    for f in $udev; do dpkg-divert --quiet --package bsys --divert "\$f.udev" --rename --add "\$f"; done
+fi
+X
+cat > "$w/c/postrm" <<X
+#!/bin/sh
+set -e
+if [ "\$1" = remove ] || [ "\$1" = abort-install ]; then
+    for f in $udev; do dpkg-divert --quiet --package bsys --divert "\$f.udev" --rename --remove "\$f"; done
+fi
+X
+chmod 755 "$w"/c/p*
 (cd "$r" && find . -type f -printf '%P\0' | sort -z | xargs -0 md5sum) > "$w/c/md5sums"
 echo 2.0 > "$w/debian-binary"
 tar -C "$w/c" --owner=0 --group=0 --sort=name -cJf "$w/control.tar.xz" .; tar -C "$r" --owner=0 --group=0 --sort=name -cJf "$w/data.tar.xz" .

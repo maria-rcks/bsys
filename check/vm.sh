@@ -1,6 +1,7 @@
 #!/bin/bash
 # Boot one image, run a script in it, and show the console.
 # usage: check/vm.sh IMAGES debian|bsys SCRIPT [SECONDS] [KERNEL WORDS] [FOLDER]      FOLDER goes along, at /run/t
+# VM_MORE holds more words for qemu, such as other disks.
 # With VM_OUT=FILE the machine has another disk, /dev/vdc, and FILE holds what the script wrote on it.
 set -eu
 dir=$1; which=$2; script=$3; limit=${4:-60}; words=${5:-}; more=${6:-}
@@ -11,4 +12,4 @@ back=(); [ -z "${VM_OUT:-}" ] || { truncate -s 0 "$VM_OUT"; truncate -s 16M "$VM
 timeout --foreground "$limit" qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot -nodefaults -serial stdio \
   -kernel "$dir/vmlinuz" -initrd "$dir/initrd" -append "root=/dev/vda ro console=ttyS0 net.ifnames=1 panic=1 $words" \
   -drive file="$w/disk.qcow2",if=virtio,cache=unsafe -drive file="$w/t.img",if=virtio,format=raw,readonly=on "${back[@]}" \
-  -netdev user,id=n -device virtio-net-pci,netdev=n,addr=3 </dev/null || [ $? = 124 ] && echo "[vm ended: $?]"
+  -netdev user,id=n -device virtio-net-pci,netdev=n,addr=3 ${VM_MORE:-} </dev/null || [ $? = 124 ] && echo "[vm ended: $?]"

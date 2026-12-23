@@ -1,0 +1,428 @@
+/// Devices: what the kernel tells about them, what the rules make of it, and where both are written
+/// down for others: /run/udev/data, /run/udev/tags, and the links in /dev.
+namespace bsys
+
+/// A device above in the tree, or the device itself at place 0.
+pub struct Up { path: str, kernel: str, subsystem: str, driver: str }
+
+pub struct Dev {
+    action: str, path: str, kernel: str, subsystem: str, driver: str, node: str, kind: str
+    major: u32 = 0, minor: u32 = 0, ifindex: u64 = 0, seq: u64 = 0
+    /// Names keep their order, as others print them.
+    names: Vec<str> = [], values: Vec<str> = []
+    /// Those that the kernel says anew each time. They are not written down.
+    given: Vec<str> = []
+    tags: Vec<str> = [], links: Vec<str> = [], priority: i64 = 0
+    owner: str = "", group: str = "", mode: Option<u32> = .None, labels: Vec<(str, str)> = []
+    name: str = "", runs: Vec<(bool, str)> = [], result: str = "", escape: str = "", tight: bool = false, watch: bool = false, sticky: bool = false
+    up: Vec<Up> = [], upped: bool = false
+    /// The device where the tests of this line that look upwards held.
+    at: u64 = 0
+    last: Vec<str> = [], complaints: Vec<str> = []
+    born: u64 = 0
+}
+
+pub fn Dev.get(d: Dev, name: str) -> str { for i in 0..d.names.len() { if d.names[i] == name { return d.values[i].clone() } }; "" }
+
+/// Sets a property. An empty value takes it away.
+pub fn Dev.put(mut d: Dev, name: str, value: str) {
+    if has(d.given, name) { d.given.retain { n => n != name } }
+    for i in 0..d.names.len() {
+        if d.names[i] != name { continue }
+        if value.len() > 0 { d.values[i] = value.clone() } else { let _ = try d.names.remove(i); let _ = try d.values.remove(i) }
+        return
+    }
+    if value.len() > 0 { d.names.push(name.clone()); d.values.push(value.clone()) }
+}
+
+/// `:=` keeps later lines from changing a key.
+pub fn Dev.locked(mut d: Dev, key: str, op: Op) -> bool {
+    if has(d.last, key) { return true }
+    if op == .Last { d.last.push(key.clone()) }
+    false
+}
+
+priv fn end_of_link(p: str) -> str needs { Sys } { if readlink(p) is .Some(l) { base_of(l) } else { "" } }
+
+/// Reads a device from /sys. `None` when it is gone.
+pub fn dev_at(path: str, action: str) -> Option<Dev> needs { Sys, std.os.Libc } {
+    let sys = "/sys$path"
+    // Those of modules can only be written.
+    let t = read_text("$sys/uevent") ?? (if exists("$sys/uevent") { "" } else { return .None })
+    let sub = end_of_link("$sys/subsystem")
+    if sub.len() == 0 {
+        // Folders of /sys/module, /sys/bus/X and /sys/bus/X/drivers/Y are devices of a kind too.
+        sub = if path.starts_with("/module/") { "module" } else if path.contains("/drivers/") { "drivers" } else if path.starts_with("/bus/") || path.starts_with("/class/") { "subsystem" } else { "" }
+    }
+    let d = Dev { action: action.clone(), path: path.clone(), kernel: base_of(path).replace("!", "/"), subsystem: sub, driver: end_of_link("$sys/driver"), node: "", kind: "" }
+    for l in t.split("\n") { let e = at_byte(l, '='); if e < l.len() { d.told(l[0..e].clone(), l[e + 1..].clone()) } }
+    // The kernel's own message has these too.
+    d.told("DEVPATH", path.clone())
+    if d.subsystem.len() > 0 { let s = d.subsystem.clone(); d.told("SUBSYSTEM", s) }
+    .Some(d)
+}
+
+/// One `NAME=value` from the kernel.
+pub fn Dev.told(mut d: Dev, k: str, v: str) {
+    match k {
+        "ACTION" | "SEQNUM" | "SYNTH_UUID" => { if k == "SEQNUM" { d.seq = number(v) ?? 0 }; return }
+        "MAJOR" => d.major = (number(v) ?? 0).to_u32()
+        "MINOR" => d.minor = (number(v) ?? 0).to_u32()
+        "DEVNAME" => { d.node = if v.starts_with("/") { v.clone() } else { "/dev/$v" }; let n = d.node.clone(); d.put("DEVNAME", n); d.given.push("DEVNAME"); return }
+        "DEVTYPE" => d.kind = v.clone()
+        "DRIVER" => d.driver = v.clone()
+        "IFINDEX" => d.ifindex = number(v) ?? 0
+        "SUBSYSTEM" => d.subsystem = v.clone()
+        _ => ()
+    }
+    d.put(k, v)
+    if v.len() > 0 { d.given.push(k.clone()) }
+}
+
+/// How a device is called in the folder of data.
+pub fn Dev.id(d: Dev) -> str {
+    if d.major > 0 { return "${if d.subsystem == "block" { "b" } else { "c" }}${d.major}:${d.minor}" }
+    if d.ifindex > 0 { return "n${d.ifindex}" }
+    if d.subsystem == "drivers" { return "+drivers:${base_of(dir_of(dir_of(d.path)))}:${base_of(d.path)}" }
+    "+${d.subsystem}:${base_of(d.path)}"
+}
+
+/// This device and all above it.
+pub fn Dev.ups(mut d: Dev) -> Vec<u64> needs { Sys, std.os.Libc } {
+    if !d.upped {
+        d.upped = true
+        d.up = [Up { path: d.path.clone(), kernel: d.kernel.clone(), subsystem: d.subsystem.clone(), driver: d.driver.clone() }]
+        let p = dir_of(d.path)
+        while p.len() > 9 && p.starts_with("/devices/") || p.len() > 1 && !p.starts_with("/devices") && p.contains("/") {
+            if exists("/sys$p/uevent") { d.up.push(Up { path: p.clone(), kernel: base_of(p).replace("!", "/"), subsystem: end_of_link("/sys$p/subsystem"), driver: end_of_link("/sys$p/driver") }) }
+            p = dir_of(p)
+        }
+    }
+    [k for k in 0..d.up.len()]
+}
+
+/// The first device above of a kind.
+pub fn Dev.above(mut d: Dev, subsystem: str, kind: str) -> Option<str> needs { Sys, std.os.Libc } {
+    for k in d.ups() {
+        if k == 0 || d.up[k].subsystem != subsystem { continue }
+        if kind.len() == 0 || (read_text("/sys${d.up[k].path}/uevent") ?? "").contains("DEVTYPE=$kind\n") { return .Some(d.up[k].path.clone()) }
+    }
+    .None
+}
+
+/// `[subsystem/name]file` names a file of another device.
+pub fn attr_path(d: Dev, name: str, k: u64) -> str needs { Sys } {
+    if name.starts_with("[") {
+        let e = at_byte(name, ']')
+        let who = name[1..e].clone()
+        let s = at_byte(who, '/')
+        let sub = who[0..s].clone()
+        let dev = if s < who.len() { who[s + 1..].clone() } else { "" }
+        let rest = if e + 1 < name.len() { after(name[e + 1..].clone(), "/") ?? name[e + 1..].clone() } else { "" }
+        for p in ["/sys/bus/$sub/devices/$dev", "/sys/class/$sub/$dev", "/sys/$sub/$dev"] { if exists(p) { return "$p/$rest" } }
+        return "/nothing"
+    }
+    "/sys${if k < d.up.len() { d.up[k].path.clone() } else { d.path.clone() }}/$name"
+}
+
+/// What a file of a device says, without the last line end. A link says the last part of where it leads.
+pub fn Dev.attr(d: Dev, name: str, k: u64) -> Option<str> needs { Sys, std.os.Libc } {
+    let p = attr_path(d, if name.starts_with("[") { d.subst(name) } else { name }, k)
+    let .Some(i) = link_info(p) else { return .None }
+    if i.is_link() { let l = base_of(p); if l == "driver" || l == "subsystem" || l == "module" { return .Some(end_of_link(p)) }; let .Some(j) = info(p) else { return .None }; if j.is_dir() { return .None } }
+    if i.is_dir() { return .None }
+    let t = read_text(p) ?? return .None
+    .Some(without_end(t))
+}
+
+/// Without the line ends at the end.
+pub fn without_end(t: str) -> str { let b: [u8] = t; let e = b.len(); while e > 0 && b[e - 1] == '\n' { e -= 1 }; t[0..e].clone() }
+
+/// Fills in `$kernel`, `%k` and the others.
+pub fn Dev.subst(d: Dev, s: str) -> str needs { Sys, std.os.Libc } {
+    let b: [u8] = s
+    if !s.contains("$$") && !s.contains("%") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < b.len() {
+        if b[i] != '$' && b[i] != '%' { i += 1; continue }
+        out.push(s[from..i])
+        let word = ""
+        let j = i + 1
+        if j < b.len() && b[j] == b[i] { out.push(s[i..j]); i = j + 1; from = i; continue }
+        if b[i] == '%' {
+            if j < b.len() { word = match b[j] { 'k' => "kernel", 'n' => "number", 'p' => "devpath", 'b' => "id", 's' => "attr", 'E' => "env", 'M' => "major", 'm' => "minor", 'c' => "result", 'P' => "parent", 'r' => "root", 'S' => "sys", 'N' => "devnode", _ => "" }; j += 1 }
+        } else {
+            for w in ["devpath", "devnode", "driver", "kernel", "number", "result", "parent", "major", "minor", "links", "attr", "name", "root", "env", "sys", "id"] { if s[j..].starts_with(w) { word = w.clone(); j += w.len(); break } }
+        }
+        if word.len() == 0 { out.push(s[i..i + 1]); i += 1; from = i; continue }
+        let arg = ""
+        if j < b.len() && b[j] == '{' { let e = std.bytes.find_byte(b, j, b.len(), '}'); if e < b.len() { arg = s[j + 1..e].clone(); j = e + 1 } }
+        let v: str = match word {
+            "kernel" => d.kernel.clone()
+            "number" => { let k: [u8] = d.kernel; let e = k.len(); while e > 0 && k[e - 1] >= '0' && k[e - 1] <= '9' { e -= 1 }; d.kernel[e..].clone() }
+            "devpath" => d.path.clone()
+            "id" => if d.at < d.up.len() { d.up[d.at].kernel.clone() } else { d.kernel.clone() }
+            "driver" => if d.at < d.up.len() { d.up[d.at].driver.clone() } else { d.driver.clone() }
+            "attr" => {
+                // From this device, or else from the one above where the tests held.
+                let v = d.attr(arg, 0) ?? (if d.at > 0 { d.attr(arg, d.at) ?? "" } else { "" })
+                safe_name(v.trim(), " $$%?,")
+            }
+            "env" => d.get(arg)
+            "major" => "${d.major}"
+            "minor" => "${d.minor}"
+            "result" => {
+                if arg.len() == 0 { d.result.clone() } else {
+                    let f = fields(d.result)
+                    let n = number(before(arg, "+") ?? arg) ?? 1
+                    if n == 0 || n > f.len() { "" } else if arg.ends_with("+") { join(f.slice(n - 1, f.len()), " ") } else { f[n - 1].clone() }
+                }
+            }
+            "parent" => { let v = ""; for u in d.up { if u.path != d.path && v.len() == 0 { for l in (read_text("/sys${u.path}/uevent") ?? "").split("\n") { if after(l, "DEVNAME=") is .Some(x) { v = x } } } }; v }
+            "name" => if d.name.len() > 0 { d.name.clone() } else { d.kernel.clone() }
+            "links" => join(d.links, " ")
+            "root" => "/dev"
+            "sys" => "/sys"
+            _ => d.node.clone()
+        }
+        out.push(if d.tight && word != "links" { v.trim().replace(" ", "_") } else { v })
+        i = j
+        from = i
+    }
+    out.push(s[std.num.min(from, s.len())..])
+    out
+}
+
+// Programs and imports
+
+/// Splits a command. Single quotes keep blanks together.
+pub fn command_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && is_blank(b[i]) { i += 1 }
+        if i >= b.len() { break }
+        let q: u8 = if b[i] == '\'' || b[i] == '"' { b[i] } else { ' ' }
+        if q != ' ' { i += 1 }
+        let from = i
+        while i < b.len() && (if q == ' ' { !is_blank(b[i]) } else { b[i] != q }) { i += 1 }
+        out.push(s[from..i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Runs a program with the properties in its environment. Its output, if it ends well in time.
+pub fn Dev.run_and_read(d: Dev, line: str) -> Option<str> needs { Sys, std.os.Libc } {
+    let w = command_words(line)
+    if w.len() == 0 { return .None }
+    let path = if w[0].starts_with("/") { w[0].clone() } else { "/usr/lib/udev/${w[0]}" }
+    if !exists(path) { return .None }
+    let ends: [i32; 2] = [-1, -1]
+    if Sys.c_pipe2(mut ends, O_CLOEXEC) != 0 { return .None }
+    let args = CWords.new(w)
+    let vars: Vec<str> = ["PATH=/usr/sbin:/usr/bin:/sbin:/bin"]
+    for i in 0..d.names.len() { if !d.names[i].starts_with(".") { vars.push("${d.names[i]}=${d.values[i]}") } }
+    vars.push("ACTION=${d.action}")
+    let env_ = CWords.new(vars)
+    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
+    let at = Sys.c_addr64(mut a, b"\0", 0)
+    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    if pid == 0 {
+        let _ = Sys.c_setsid()
+        let none: [u64; 16] = [0; 16]
+        let _ = Sys.c_sigprocmask(2, none, 0)
+        let _ = Sys.c_dup2(ends[1], 1)
+        let _ = Sys.c_dup2(open("/dev/null", O_RDONLY, 0), 0)
+        let _ = try Sys.c_execve(cstr(path).view_of(), args.at.view_of(), env_.at.view_of())
+        if args.alive() && env_.alive() { Sys.c_exit(127) }
+    }
+    close(ends[1])
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.zeroed(4096)
+    let end = mono() + 60 * SEC
+    let slow = false
+    loop {
+        let p: [u32; 2] = [ends[0].to_u32(), 1]
+        if Sys.c_poll(mut p, 1, 1000) <= 0 { if mono() > end { slow = true; break }; continue() }
+        let n = read(ends[0], mut b.slice_mut(0, 4096))
+        if n <= 0 { break }
+        if out.len() < 1 << 20 { out.push_bytes(b.view_range(0, n.to_u64())) }
+        continue()
+    }
+    close(ends[0])
+    if slow { let _ = try Sys.c_kill(pid.to_i32(), 9) }
+    let st: i32 = 0
+    while pid > 0 && Sys.c_waitpid(pid.to_i32(), mut st, 0) < 0 { sleep_ms(1) }
+    if pid < 0 || slow || st != 0 || a[4].black_box() != 17 { return .None }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// `IMPORT{type}="value"`: properties from somewhere else.
+pub fn Dev.import(mut d: Dev, from: str, v: str) -> bool needs { Sys, std.os.Libc } {
+    match from {
+        "builtin" => own_import(mut d, v)
+        "program" | "" => {
+            let t = d.run_and_read(v) ?? return false
+            d.take_lines(t)
+            true
+        }
+        "file" => { let t = read_text(v) ?? return false; d.take_lines(t); true }
+        "db" => {
+            let r = read_db_id(d.id())
+            let i = r.names.find_index({ n => n == v }) ?? return false
+            d.put(v, r.values[i])
+            true
+        }
+        "cmdline" => {
+            for w in fields(read_text("/proc/cmdline") ?? "") {
+                if w == v { d.put(v, "1"); return true }
+                if after(w, "$v=") is .Some(x) { d.put(v, x); return true }
+            }
+            false
+        }
+        "parent" => {
+            if d.ups().len() < 2 { return false }
+            let r = read_db(d.up[1].path)
+            for i in 0..r.names.len() { if glob(v, r.names[i]) { d.put(r.names[i], r.values[i]) } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Lines `NAME=value`, with quotes around the value or not.
+priv fn Dev.take_lines(mut d: Dev, t: str) {
+    for l in t.split("\n") {
+        let e = at_byte(l, '=')
+        if e == 0 || e >= l.len() || l.starts_with("#") { continue }
+        let v = l[e + 1..].trim()
+        if v.len() >= 2 && (v.starts_with("\"") && v.ends_with("\"") || v.starts_with("'") && v.ends_with("'")) { v = v[1..v.len() - 1].clone() }
+        d.put(l[0..e].trim(), v)
+    }
+}
+
+// What is written down
+
+/// The record of a device from an earlier event.
+pub struct Record { names: Vec<str>, values: Vec<str>, tags: Vec<str>, all_tags: Vec<str>, links: Vec<str>, priority: i64, born: u64, there: bool }
+
+pub fn read_db_id(id: str) -> Record needs { Sys, std.os.Libc } {
+    let r = Record { names: [], values: [], tags: [], all_tags: [], links: [], priority: 0, born: 0, there: false }
+    let t = read_text("/run/udev/data/$id") ?? return r
+    r.there = true
+    for l in t.split("\n") {
+        if l.len() < 2 { continue }
+        let v = l[2..].clone()
+        match l[0..2].clone() {
+            "E:" => { let e = at_byte(v, '='); if e < v.len() { r.names.push(v[0..e].clone()); r.values.push(v[e + 1..].clone()) } }
+            "G:" => r.all_tags.push(v)
+            "Q:" => r.tags.push(v)
+            "S:" => r.links.push(v)
+            "L:" => r.priority = plus_minus(v)
+            "I:" => r.born = number(v) ?? 0
+            _ => ()
+        }
+    }
+    r
+}
+
+pub fn value_in(r: Record, name: str) -> str { for i in 0..r.names.len() { if r.names[i] == name { return r.values[i].clone() } }; "" }
+
+pub fn read_db(path: str) -> Record needs { Sys, std.os.Libc } { if dev_at(path, "") is .Some(d) { read_db_id(d.id()) } else { read_db_id("") } }
+
+pub fn Dev.write_db(mut d: Dev, before_: Record) needs { Sys, std.os.Libc } {
+    let id = d.id()
+    let path = "/run/udev/data/$id"
+    d.born = if before_.born > 0 { before_.born } else { mono() }
+    let own = false
+    for n in d.names { if !n.starts_with(".") && !has(d.given, n) { own = true } }
+    // Nothing to say about it that the kernel doesn't say.
+    if !own && d.links.len() + d.tags.len() + before_.all_tags.len() == 0 && d.major == 0 && d.ifindex == 0 { let _ = unlink(path); return }
+    let b = std.bytes.Bytes.new()
+    for l in d.links { b.push_str("S:$l\n") }
+    if d.priority != 0 { b.push_str("L:${d.priority}\n") }
+    b.push_str("I:${d.born}\n")
+    for i in 0..d.names.len() { if !d.names[i].starts_with(".") && !has(d.given, d.names[i]) { b.push_str("E:${d.names[i]}=${d.values[i]}\n") } }
+    // A tag that a device once had stays known, so that those who follow it see it leave.
+    let all = d.tags.clone()
+    for t in before_.all_tags { add_new(mut all, t) }
+    for t in all { b.push_str("G:$t\n") }
+    for t in d.tags { b.push_str("Q:$t\n") }
+    if own || d.links.len() + all.len() > 0 { b.push_str("V:1\n") }
+    let _ = replace_file(path, b, if d.sticky { 420 | 512 } else { 420 }, false)
+    for t in all { let _ = mkdirs("/run/udev/tags/$t", 493); close(open("/run/udev/tags/$t/$id", O_WRONLY | O_CREAT, 420)) }
+}
+
+pub fn Dev.forget_db(d: Dev, before_: Record) needs { Sys, std.os.Libc } {
+    let id = d.id()
+    let _ = unlink("/run/udev/data/$id")
+    for t in before_.all_tags { let _ = unlink("/run/udev/tags/$t/$id") }
+}
+
+// Nodes and links
+
+/// Owner, group and mode of the node, as the rules say.
+pub fn Dev.set_node(d: Dev) needs { Sys, std.os.Libc } {
+    if d.node.len() == 0 { return }
+    let .Some(i) = info(d.node) else { return }
+    let uid: u32 = if d.owner.len() > 0 && find_user(d.owner) is .Some(u) { u.uid } else { 0 }
+    let gid: u32 = if d.group.len() > 0 { find_group(d.group) ?? 0 } else { 0 }
+    if d.mode is .None && d.owner.len() + d.group.len() == 0 && d.action != "add" { return }
+    // Without a word from the rules the kernel's own mode stays, but a group may write too.
+    let mode = d.mode ?? (if gid > 0 { 432 } else if d.action == "add" { i.mode & 0xfff } else { i.mode & 0xfff })
+    if i.mode & 0xfff != mode { let _ = Sys.c_chmod(cstr(d.node).view_of(), mode) }
+    if i.uid != uid || i.gid != gid { let _ = Sys.c_chown(cstr(d.node).view_of(), uid, gid) }
+    // By number, for those who know no name.
+    if d.major > 0 { let p = "/dev/${if d.subsystem == "block" { "block" } else { "char" }}/${d.major}:${d.minor}"; if readlink(p) is .None { let _ = mkdirs(dir_of(p), 493); let _ = symlink("../${after(d.node, "/dev/") ?? ""}", p) } }
+}
+
+/// Several devices may ask for the same name. Each says so in a folder for the name, and the one
+/// with the highest priority gets it.
+pub fn claim_link(name: str, id: str, node: str, priority: i64, on: bool) needs { Sys, std.os.Libc } {
+    let dir = "/run/udev/links/${name.replace("\\", "\\x5c").replace("/", "\\x2f")}"
+    if on {
+        let _ = mkdirs(dir, 493)
+        let want = "$priority:$node"
+        if (readlink("$dir/$id") ?? "") != want { let _ = unlink("$dir/$id"); let _ = symlink(want, "$dir/$id") }
+    } else { let _ = unlink("$dir/$id") }
+    let best = ""
+    let most: i64 = 0
+    for n in list(dir) {
+        let v = readlink("$dir/$n") ?? continue
+        let c = at_byte(v, ':')
+        if c >= v.len() { continue }
+        let p = plus_minus(v[0..c])
+        if best.len() == 0 || p > most || p == most && on && n == id { best = v[c + 1..].clone(); most = p }
+    }
+    let at = "/dev/$name"
+    if best.len() == 0 {
+        if link_info(at) is .Some(i) && i.is_link() { let _ = unlink(at) }
+        let up = dir_of(at)
+        while up.len() > 4 && up.starts_with("/dev/") && Sys.c_rmdir(cstr(up).view_of()) == 0 { up = dir_of(up) }
+        let _ = Sys.c_rmdir(cstr(dir).view_of())
+        return
+    }
+    let to = relative(at, best)
+    if (readlink(at) ?? "") == to { return }
+    if link_info(at) is .Some(i) && !i.is_link() { return }
+    let _ = mkdirs(dir_of(at), 493)
+    let tmp = "$at.tmp-$id"
+    let _ = unlink(tmp)
+    if symlink(to, tmp) == 0 { if rename_path(tmp, at) != 0 { let _ = unlink(tmp) } }
+}
+
+/// From a link in /dev to a node in /dev.
+priv fn relative(from: str, to: str) -> str {
+    let a = dir_of(from).split("/")
+    let b = to.split("/")
+    let k: u64 = 0
+    while k < a.len() && k + 1 < b.len() && a[k] == b[k] { k += 1 }
+    let out = ""
+    for _ in k..a.len() { out.push("../") }
+    out.push(join(b.slice(k, b.len()), "/"))
+    out
+}

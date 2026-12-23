@@ -494,6 +494,14 @@ fn Server.change(mut s: Server, k: u64, verb: str, args: Vec<str>) needs { Sys, 
             s.callers[k].out = "0\n"
             return
         }
+        "devices" => {
+            for a in args {
+                let name = a[1..].clone()
+                if a.starts_with("!") { if good_name(name) { let i = s.e.id(name); let why = s.e.want_start(i); if why.len() > 0 { s.e.log_line(4, "A device asks for $name: $why") } } } else { s.e.device_news(name, a.starts_with("+")) }
+            }
+            s.callers[k].out = "0\n"
+            return
+        }
         "bus-name" => { if args.len() > 0 { s.e.bus_name(args[0]) }; s.callers[k].out = "0\n"; return }
         "daemon-reload" => { s.e.reload(); s.callers[k].out = "0\n"; return }
         "exit" | "poweroff" | "reboot" | "halt" | "kexec" => {

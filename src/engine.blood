@@ -637,11 +637,37 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
     }
 }
 
+priv fn known_ready(path: str) -> bool needs { Sys, std.os.Libc } {
+    let p = device_path(path) ?? return false
+    let r = read_db(p)
+    has(r.tags, "systemd") && value_in(r, "SYSTEMD_READY") != "0"
+}
+
+/// What the part for devices says about one. Only those that somebody waits for or uses are units.
+pub fn Engine.device_news(mut e: Engine, name: str, there: bool) needs { Sys, std.os.Libc } {
+    let i = e.ids.lookup(name) ?? return
+    if there {
+        if e.active(i) == .Active { return }
+        e.u[i].load = .Loaded
+        e.r[i].deadline = 0
+        e.r[i].due = 0
+        e.set(i, .Live)
+        e.finish(i, .Done)
+        return
+    }
+    if e.active(i) != .Active { return }
+    e.set(i, .Dead)
+    // What is bound to it can't go on.
+    for n in e.r[i].bound.clone() { let a = e.active(n); if a == .Active || a == .Activating { e.want_stop(n, .Stop) } }
+}
+
 /// A device unit is up as soon as its file is there.
 fn Engine.device(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
     if e.r[i].sub != .Start { return }
     let path = "/${unescape_name(stem_of(e.u[i].name))}"
-    if exists(path) {
+    // With the part for devices it also has to be known, and ready as the rules see it.
+    let ready = exists(path) && (!exists("/run/udev/cold") || known_ready(path))
+    if ready {
         e.u[i].load = .Loaded
         e.r[i].deadline = 0
         e.r[i].due = 0

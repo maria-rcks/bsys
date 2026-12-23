@@ -1,0 +1,255 @@
+/// What is on a disk: file systems, encrypted volumes, tables of partitions. Only the few bytes that
+/// each format puts at its fixed place are read.
+namespace bsys
+
+pub struct Disk { fd: i32, size: u64 }
+
+priv fn Disk.at(k: Disk, from: u64, n: u64) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.zeroed(n)
+    let got: i64 = if from + n <= k.size { try { Sys.c_pread(k.fd, mut b.slice_mut(0, n), from.to_i64())? } catch { std.os.Errno { .. } => -1 } } else { -1 }
+    if got < n.to_i64() { b.truncate(0); b.resize(n, 0) }
+    b
+}
+
+priv fn text_at(b: std.bytes.Bytes, from: u64, n: u64) -> str { let v: [u8] = b.view_range(from, from + n); std.text.from_utf8_lossy(v[0..std.bytes.find_byte(v, 0, v.len(), 0)]) }
+priv fn is_at(b: std.bytes.Bytes, from: u64, what: [u8]) -> bool { for i in 0..what.len() { if b.byte(from + i) != what[i] { return false } }; true }
+priv fn u16_at(b: std.bytes.Bytes, i: u64) -> u64 { b.byte(i).to_u64() | b.byte(i + 1).to_u64() << 8 }
+priv fn u32_at(b: std.bytes.Bytes, i: u64) -> u64 { u16_at(b, i) | u16_at(b, i + 2) << 16 }
+priv fn u64_at(b: std.bytes.Bytes, i: u64) -> u64 { u32_at(b, i) | u32_at(b, i + 4) << 32 }
+priv fn big32(b: std.bytes.Bytes, i: u64) -> u64 { b.byte(i).to_u64() << 24 | b.byte(i + 1).to_u64() << 16 | b.byte(i + 2).to_u64() << 8 | b.byte(i + 3).to_u64() }
+priv fn big64(b: std.bytes.Bytes, i: u64) -> u64 { big32(b, i) << 32 | big32(b, i + 4) }
+
+/// 16 bytes as `8-4-4-4-12`.
+priv fn uuid_at(b: std.bytes.Bytes, i: u64) -> str {
+    let o = std.bytes.Bytes.new()
+    for k in 0..16 { if k == 4 || k == 6 || k == 8 || k == 10 { o.push_byte('-') }; o.push_hex(b.byte(i + k).to_u64(), 2, std.enc.Case.Lower) }
+    let t = std.text.from_utf8_lossy(o)
+    if t == "00000000-0000-0000-0000-000000000000" { "" } else { t }
+}
+/// The same as Microsoft writes it: the first three parts are numbers with their low byte first.
+priv fn guid_at(b: std.bytes.Bytes, i: u64) -> str {
+    let o = std.bytes.Bytes.new()
+    for k in [3u64, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15] { o.push_hex(b.byte(i + k).to_u64(), 2, std.enc.Case.Lower) }
+    let t = std.text.from_utf8_lossy(o)
+    "${t[0..8]}-${t[8..12]}-${t[12..16]}-${t[16..20]}-${t[20..32]}"
+}
+
+/// What was found: the names end in what `ID_FS_` and the like begin.
+priv struct Found { kind: str, usage: str, version: str, uuid: str, label: str, sub: str, size: u64, block: u64, last: u64 }
+priv fn found(kind: str, usage: str) -> Found { Found { kind: kind.clone(), usage: usage.clone(), version: "", uuid: "", label: "", sub: "", size: 0, block: 0, last: 0 } }
+
+priv fn file_system(k: Disk) -> Option<Found> needs { Sys, std.os.Libc } {
+    let b = k.at(0, 4096)
+    if is_at(b, 0, b"LUKS\xba\xbe") {
+        let f = found("crypto_LUKS", "crypto")
+        let v = b.byte(6).to_u64() << 8 | b.byte(7).to_u64()
+        f.version = "$v"
+        f.uuid = text_at(b, 168, 40)
+        if v == 2 { f.label = text_at(b, 24, 48) }
+        return .Some(f)
+    }
+    for s in 0..4 {
+        if is_at(b, s * 512, b"LABELONE") && is_at(b, s * 512 + 24, b"LVM2 001") {
+            let f = found("LVM2_member", "raid")
+            f.version = "LVM2 001"
+            let u = text_at(b, s * 512 + u32_at(b, s * 512 + 20), 32)
+            if u.len() == 32 { f.uuid = "${u[0..6]}-${u[6..10]}-${u[10..14]}-${u[14..18]}-${u[18..22]}-${u[22..26]}-${u[26..32]}" }
+            return .Some(f)
+        }
+    }
+    // A member of a RAID keeps its mark 4 KB or 0 KB from the start, or near the end.
+    for at in [4096u64, 0, if k.size > 16384 { (k.size / 512 - 16) / 8 * 8 * 512 } else { 0 }] {
+        let r = k.at(at, 256)
+        if u32_at(r, 0) == 0xa92b4efc && u32_at(r, 4) == 1 {
+            let f = found("linux_raid_member", "raid")
+            f.version = if at == 4096 { "1.2" } else if at == 0 { "1.1" } else { "1.0" }
+            f.uuid = uuid_at(r, 16)
+            f.sub = uuid_at(r, 168)
+            f.label = text_at(r, 32, 32)
+            return .Some(f)
+        }
+    }
+    if is_at(b, 0, b"XFSB") {
+        let f = found("xfs", "filesystem")
+        f.uuid = uuid_at(b, 32)
+        f.label = text_at(b, 108, 12)
+        f.block = big32(b, 4)
+        // The log counts as taken.
+        f.size = (big64(b, 8) - std.num.min(big64(b, 8), if big64(b, 48) > 0 { big32(b, 96) } else { 0 })) * f.block
+        f.last = big64(b, 8)
+        return .Some(f)
+    }
+    if is_at(b, 0, b"hsqs") { let f = found("squashfs", "filesystem"); f.version = "${u16_at(b, 28)}.${u16_at(b, 30)}"; f.block = u32_at(b, 12); f.size = u64_at(b, 40); f.last = f.size / std.num.max(f.block, 1); return .Some(f) }
+    // The pages of a swap area are 4 KB here.
+    if is_at(b, 4086, b"SWAPSPACE2") {
+        let f = found("swap", "other")
+        f.version = "1"
+        f.uuid = uuid_at(b, 1036)
+        f.label = text_at(b, 1052, 16)
+        f.block = 4096
+        f.last = u32_at(b, 1028) + 1
+        f.size = u32_at(b, 1028) * 4096
+        return .Some(f)
+    }
+    if u16_at(b, 1024 + 56) == 0xef53 {
+        let journal = u32_at(b, 1024 + 92) & 4 != 0
+        let must = u32_at(b, 1024 + 96)
+        let may = u32_at(b, 1024 + 100)
+        if must & 8 != 0 { let f = found("jbd", "other"); f.uuid = uuid_at(b, 1024 + 104); return .Some(f) }
+        let f = found(if must & ~0x16u64 != 0 || may & ~7u64 != 0 { "ext4" } else if journal { "ext3" } else { "ext2" }, "filesystem")
+        f.version = "${u32_at(b, 1024 + 76)}.${u16_at(b, 1024 + 62)}"
+        f.uuid = uuid_at(b, 1024 + 104)
+        f.label = text_at(b, 1024 + 120, 16)
+        f.block = 1024u64 << std.num.min(u32_at(b, 1024 + 24), 6)
+        let blocks = u32_at(b, 1024 + 4) | (if must & 0x80 != 0 { u32_at(b, 1024 + 336) << 32 } else { 0 })
+        f.last = blocks
+        // What the file system needs for itself doesn't count.
+        let groups = if u32_at(b, 1024 + 32) > 0 { (blocks - u32_at(b, 1024 + 20) + u32_at(b, 1024 + 32) - 1) / u32_at(b, 1024 + 32) } else { 0 }
+        f.size = blocks * f.block
+        let _ = groups
+        return .Some(f)
+    }
+    if is_at(b, 1024, b"\xe2\xe1\xf5\xe0") { let f = found("erofs", "filesystem"); f.uuid = uuid_at(b, 1024 + 48); f.label = text_at(b, 1024 + 64, 16); f.block = 1u64 << std.num.min(b.byte(1024 + 12).to_u64(), 16); return .Some(f) }
+    if u32_at(b, 1024) == 0xf2f52010 {
+        let f = found("f2fs", "filesystem")
+        f.version = "${u16_at(b, 1028)}.${u16_at(b, 1030)}"
+        f.uuid = uuid_at(b, 1024 + 108)
+        let l = std.bytes.Bytes.new()
+        for i in 0..128 { let c = u16_at(b, 1024 + 124 + i * 2); if c == 0 { break }; if c < 128 { l.push_byte(c.to_u8()) } }
+        f.label = std.text.from_utf8_lossy(l)
+        f.block = 4096
+        return .Some(f)
+    }
+    if is_at(b, 3, b"NTFS    ") { let f = found("ntfs", "filesystem"); let o = std.bytes.Bytes.new(); o.push_hex(u64_at(b, 72), 16, std.enc.Case.Upper); f.uuid = std.text.from_utf8_lossy(o); f.block = u16_at(b, 11); return .Some(f) }
+    if is_at(b, 3, b"EXFAT   ") { let f = found("exfat", "filesystem"); f.uuid = short_id(u32_at(b, 100)); f.version = "${b.byte(105)}.${b.byte(104)}"; f.block = 1u64 << std.num.min(b.byte(108).to_u64(), 16); return .Some(f) }
+    if u16_at(b, 510) == 0xaa55 && (is_at(b, 82, b"FAT32   ") || is_at(b, 54, b"FAT16   ") || is_at(b, 54, b"FAT12   ")) {
+        let big = is_at(b, 82, b"FAT32   ")
+        let f = found("vfat", "filesystem")
+        f.version = if big { "FAT32" } else if is_at(b, 54, b"FAT16   ") { "FAT16" } else { "FAT12" }
+        f.uuid = short_id(u32_at(b, if big { 67 } else { 39 }))
+        f.label = text_at(b, if big { 71 } else { 43 }, 11).trim_end()
+        if f.label == "NO NAME" { f.label = "" }
+        let sectors = if u16_at(b, 19) > 0 { u16_at(b, 19) } else { u32_at(b, 32) }
+        f.size = sectors * u16_at(b, 11)
+        f.block = u16_at(b, 11) * b.byte(13).to_u64()
+        return .Some(f)
+    }
+    let c = k.at(65536, 1024)
+    if is_at(c, 64, b"_BHRfS_M") {
+        let f = found("btrfs", "filesystem")
+        f.uuid = uuid_at(c, 32)
+        f.sub = uuid_at(c, 201 + 66)
+        f.label = text_at(c, 299, 256)
+        f.block = u32_at(c, 144)
+        f.size = u64_at(c, 112)
+        f.last = u64_at(c, 112) / std.num.max(f.block, 1)
+        return .Some(f)
+    }
+    let i = k.at(32768, 2048)
+    if is_at(i, 1, b"CD001") {
+        let f = found("iso9660", "filesystem")
+        let t = text_at(i, 813, 16)
+        if t.len() < 16 || t.starts_with("0000") { t = text_at(i, 830, 16) }
+        if t.len() == 16 { f.uuid = "${t[0..4]}-${t[4..6]}-${t[6..8]}-${t[8..10]}-${t[10..12]}-${t[12..14]}-${t[14..16]}" }
+        f.label = text_at(i, 40, 32).trim_end()
+        f.version = "Joliet Extension"
+        f.block = 2048
+        return .Some(f)
+    }
+    .None
+}
+
+priv fn short_id(n: u64) -> str { let o = std.bytes.Bytes.new(); o.push_hex(n >> 16 & 0xffff, 4, std.enc.Case.Upper); o.push_byte('-'); o.push_hex(n & 0xffff, 4, std.enc.Case.Upper); std.text.from_utf8_lossy(o) }
+
+/// A table of partitions: its kind, its id, and where the entries of a GPT are.
+priv fn part_table(k: Disk, sector: u64) -> Option<(str, str)> needs { Sys, std.os.Libc } {
+    let g = k.at(sector, 512)
+    if is_at(g, 0, b"EFI PART") { return .Some(("gpt", guid_at(g, 56))) }
+    let b = k.at(0, 512)
+    if u16_at(b, 510) != 0xaa55 { return .None }
+    // The boot sector of a file system ends in the same two bytes. A table has sensible entries.
+    let any = false
+    for e in 0..4 { let f = b.byte(446 + e * 16); if f != 0 && f != 0x80 { return .None }; if b.byte(446 + e * 16 + 4) != 0 && u32_at(b, 446 + e * 16 + 12) > 0 { any = true } }
+    if !any || is_at(b, 82, b"FAT32   ") || is_at(b, 54, b"FAT1") { return .None }
+    let o = std.bytes.Bytes.new()
+    o.push_hex(u32_at(b, 440), 8, std.enc.Case.Lower)
+    .Some(("dos", std.text.from_utf8_lossy(o)))
+}
+
+/// `blkid [--noraid] [--offset=N] [--hint=...]` for a disk or a partition.
+pub fn disk_id(mut d: Dev, words: Vec<str>) -> bool needs { Sys, std.os.Libc } {
+    let _ = words
+    let fd = open(d.node, O_RDONLY | O_NONBLOCK, 0)
+    if fd < 0 { return false }
+    let sectors = number((read_text("/sys${d.path}/size") ?? "").trim()) ?? 0
+    let k = Disk { fd, size: sectors * 512 }
+    let any = false
+    if d.kind != "partition" && part_table(k, number((read_text("/sys${d.path}/queue/logical_block_size") ?? "").trim()) ?? 512) is .Some(t) {
+        any = true
+        d.put("ID_PART_TABLE_TYPE", t.0)
+        d.put("ID_PART_TABLE_UUID", t.1)
+    } else if file_system(k) is .Some(f) {
+        any = true
+        d.put("ID_FS_TYPE", f.kind)
+        d.put("ID_FS_USAGE", f.usage)
+        if f.version.len() > 0 { d.put("ID_FS_VERSION", encoded(f.version).replace("\\x20", " ")) }
+        if f.uuid.len() > 0 { d.put("ID_FS_UUID", tidy(f.uuid)); d.put("ID_FS_UUID_ENC", encoded(f.uuid)) }
+        if f.sub.len() > 0 { d.put("ID_FS_UUID_SUB", tidy(f.sub)); d.put("ID_FS_UUID_SUB_ENC", encoded(f.sub)) }
+        if f.label.len() > 0 { d.put("ID_FS_LABEL", tidy(f.label)); d.put("ID_FS_LABEL_ENC", encoded(f.label)) }
+        if f.size > 0 { d.put("ID_FS_SIZE", "${f.size}") }
+        if f.last > 0 { d.put("ID_FS_LASTBLOCK", "${f.last}") }
+        if f.block > 0 { d.put("ID_FS_BLOCKSIZE", "${f.block}") }
+    }
+    close(fd)
+    if d.kind == "partition" && partition(mut d) { any = true }
+    any
+}
+
+/// The entry of a partition in the table of its disk.
+priv fn partition(mut d: Dev) -> bool needs { Sys, std.os.Libc } {
+    let up = dir_of(d.path)
+    let whole = dev_at(up, "") ?? return false
+    let no = number((read_text("/sys${d.path}/partition") ?? "").trim()) ?? return false
+    let fd = open(whole.node, O_RDONLY | O_NONBLOCK, 0)
+    if fd < 0 { return false }
+    let k = Disk { fd, size: (number((read_text("/sys$up/size") ?? "").trim()) ?? 0) * 512 }
+    let sector = number((read_text("/sys$up/queue/logical_block_size") ?? "").trim()) ?? 512
+    let t = part_table(k, sector)
+    if t is .Some(p) {
+        d.put("ID_PART_ENTRY_SCHEME", p.0)
+        if p.0 == "gpt" {
+            let g = k.at(sector, 512)
+            let size = std.num.min(std.num.max(u32_at(g, 84), 128), 4096)
+            let e = k.at(u64_at(g, 72) * sector + (no - 1) * size, 128)
+            let name = std.bytes.Bytes.new()
+            for i in 0..36 { let c = u16_at(e, 56 + i * 2); if c == 0 { break }; name.push_byte(if c < 128 { c.to_u8() } else { '?' }) }
+            let n = std.text.from_utf8_lossy(name)
+            if n.len() > 0 { d.put("ID_PART_ENTRY_NAME", encoded(n)) }
+            d.put("ID_PART_ENTRY_UUID", guid_at(e, 16))
+            d.put("ID_PART_ENTRY_TYPE", guid_at(e, 0))
+            let fl = u64_at(e, 48)
+            if fl != 0 { let o = std.bytes.Bytes.new(); hex_into(mut o, fl); d.put("ID_PART_ENTRY_FLAGS", "0x${std.text.from_utf8_lossy(o)}") }
+        } else {
+            let o = std.bytes.Bytes.new()
+            o.push_hex(no, 2, std.enc.Case.Lower)
+            d.put("ID_PART_ENTRY_UUID", "${p.1}-${std.text.from_utf8_lossy(o)}")
+            if no <= 4 {
+                let b = k.at(0, 512)
+                let y = std.bytes.Bytes.new()
+                hex_into(mut y, b.byte(446 + (no - 1) * 16 + 4).to_u64())
+                d.put("ID_PART_ENTRY_TYPE", "0x${std.text.from_utf8_lossy(y)}")
+                if b.byte(446 + (no - 1) * 16) == 0x80 { d.put("ID_PART_ENTRY_FLAGS", "0x80") }
+            }
+        }
+        d.put("ID_PART_ENTRY_NUMBER", "$no")
+        d.put("ID_PART_ENTRY_OFFSET", (read_text("/sys${d.path}/start") ?? "").trim())
+        // The kernel calls a partition that holds others two sectors long.
+        let b = k.at(0, 512)
+        d.put("ID_PART_ENTRY_SIZE", if p.0 == "dos" && no <= 4 { "${u32_at(b, 446 + (no - 1) * 16 + 12)}" } else { (read_text("/sys${d.path}/size") ?? "").trim() })
+        d.put("ID_PART_ENTRY_DISK", "${whole.major}:${whole.minor}")
+    }
+    close(fd)
+    t is .Some(_)
+}
+
+priv fn hex_into(mut o: std.bytes.Bytes, v: u64) { if v >= 16 { hex_into(mut o, v / 16) }; let c = (v % 16).to_u8(); o.push_byte(if c < 10 { '0' + c } else { 'a' + c - 10 }) }
