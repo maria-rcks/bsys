@@ -26,6 +26,7 @@ Each one is process 1 of the same virtual machine and starts the same services: 
 - **Waiting is a choice.** After a crash bsys and systemd wait 100 ms before they start a service again, because unit files say so by default. dinit and runit don't. s6 and busybox wait a second. At the end of a machine s6 waits 3 s, busybox 2 s, dinit and runit 1 s for processes that may be left. bsys waits until none is left.
 - **bsys learns.** From the second start on it asks the disk early for what the last start read. The very first start does without that.
 - The size on disk is today's. All other numbers are from the version before it, whose program was 1,060 KB larger and needed 600 KB more memory in a whole Debian.
+- **The rows with a hanging service** are from before a fix that brought SSH there from 166 to about 60 ms after the kernel ([climb.md](climb.md)).
 - "never" means that the machine was still on after 90 s.
 
 ## Results

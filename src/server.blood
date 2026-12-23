@@ -338,7 +338,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         let now = mono()
         if s.e.sockets_changed && s.keep_at == 0 { s.keep_at = now + 50_000 }
         if s.keep_at > 0 && s.keep_at <= now { s.keep_sockets() }
-        if s.e.g.unsettled && now >= s.settle_at && (s.e.idle() || now >= s.settle_at + 30 * SEC) {
+        if s.e.g.unsettled && now >= s.settle_at && (s.e.idle() || now >= s.settle_at + 2 * SEC && s.e.all_began() || now >= s.settle_at + 30 * SEC) {
             // The start is over. What is left to do is for later, and for the next start.
             s.e.g.settle()
             let _ = replace_file("${s.e.run}/settled", "", 420, false)

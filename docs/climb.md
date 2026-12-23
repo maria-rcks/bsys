@@ -37,6 +37,7 @@ Median of 3 boots, ms from the kernel's start, before any change:
 | memory | the same | the same | whole Debian 4,092 to 3,547 KB. SSH the same: 0.93 and 0.88 s, 10 starts each in random order. Log searches, devices and short calls the same |
 | logins | `pam_systemd.so` (587 KB) needs D-Bus and speaks to it for each login | a module of our own (107 KB) with a door of its own | a login has its session without D-Bus too |
 | slow disk | less code has to come from the disk | the same | last service 136 to 107, better in 11 of 12 rounds. SSH 510 to 493, in 12 of 12. 20 and 200 services on a fast disk: no difference in 12 rounds |
+| SSH beside a service that hangs in its start | a start counted as over only when every service was up, or after 33 s. Until then nothing was learned for the next start, so that one had no read-ahead | it is over too when no service waits for its turn anymore, 5 s after the start at the earliest | SSH 166 to 66 and 57 in two series of 6 rounds, better in 12 of 12 (busybox 109). The last service 84 and 73 to 50 and 42, in 10 of 12. One round of each series was slow, with SSH after 180 and 196 |
 
 ## Tried and undone, or not worth it
 
@@ -57,5 +58,4 @@ Median of 3 boots, ms from the kernel's start, before any change:
 2. The last service on a slow disk: 107 to 140 ms after the kernel against 54 of busybox.
 3. Starting and stopping all of 200 services: 72 and 13 ms against 41 and 9 of dinit.
 4. Stopping one: 3.4 to 4.4 ms against 2.3 to 2.9 of runit.
-5. SSH while another service hangs: 144 ms after the kernel against 85 of busybox.
-6. The second set of inputs that is never looked at while tuning: Debian's own services with their real unit files.
+5. The second set of inputs that is never looked at while tuning: Debian's own services with their real unit files.

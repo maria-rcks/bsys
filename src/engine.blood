@@ -408,6 +408,13 @@ pub fn Engine.want_stop(mut e: Engine, root: u64, job: Job) needs { Sys, std.os.
 /// Whether no job is left.
 pub fn Engine.idle(e: Engine) -> bool { for r in e.r { if r.job != .Idle { return false } }; true }
 
+/// Whatever isn't up yet is in the middle of its own start: nothing else waits for its turn, but
+/// targets that wait for just those.
+pub fn Engine.all_began(e: Engine) -> bool {
+    for i in 0..e.r.len() { if e.r[i].job != .Idle && !e.r[i].began && e.u[i].kind != .Target { return false } }
+    true
+}
+
 pub fn Engine.want_reload(mut e: Engine, i: u64) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     if e.r[i].sub != .Running || e.u[i].reload.len() == 0 && e.u[i].how != .NotifyReload { return false }
     e.r[i].job = .Reload
