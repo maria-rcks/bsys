@@ -31,7 +31,7 @@ pub fn bus(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         // Each session holds the other end of a pipe, and each lock against a shutdown one more.
         for f in b.l.ends() { set.push(f.to_u32()); set.push(0) }
         let count = set.len() / 2
-        let _ = Sys.c_poll(mut set.view_of_mut(), count, b.l.wait_ms())
+        let _ = rested(Sys.c_poll(mut set.view_of_mut(), count, b.l.wait_ms()))
         if set[1] >> 16 != 0 {
             if !b.fetch() { b.leave() }
         }

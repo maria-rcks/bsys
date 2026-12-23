@@ -38,6 +38,8 @@ look() { # NAME : what must be the same everywhere
   is "$1: and the log says why, or the console where there is no log" "$( (inside "$r" /usr/lib/bsys/bsys journalctl --no-pager; cat "$r/console") | grep -c 'Not started: Unit nowhere.service not found')" 1
   is "$1: also when asked for by name" "$(ctl "$r" start lost.service | grep -c 'nowhere.service not found')" 1
 }
+spent() { awk '/^usage_usec/ {print $2}' /sys/fs/cgroup/bsys-without-"$1"/cpu.stat; }
+quiet() { local a b; a=$(spent "$1"); sleep 2; b=$(spent "$1"); is "$1: at rest it takes next to no time ($(((b - a) / 2000)) ms in a second)" "$([ $((b - a)) -lt 40000 ] && echo yes)" yes; }
 start() { # NAME WORDS... : runs WORDS as process 1 of new namespaces, in a group of its own
   local r=$w/$1 g=/sys/fs/cgroup/bsys-without-$1; shift
   mkdir "$g"; mount --bind "$r" "$r"
@@ -71,10 +73,27 @@ three() { # as on a young kernel: no /sys, control groups, inotify or named pipe
   look little
   is "little: it says once what is missing" "$(grep -c 'goes without /sys .*control groups .*inotify .*named pipes ' "$r/console")" 1
   is "little: and nothing on the console but that and two services" "$(grep -vcE 'goes without|lost.service: Not started' "$r/console")" 0
-  is "little: no part of it works without a pause" "$(a=$(awk '{print $14 + $15}' /proc/"$(cat "$r/pid")"/stat); sleep 1; b=$(awk '{print $14 + $15}' /proc/"$(cat "$r/pid")"/stat); [ $((b - a)) -lt 5 ] && echo yes)" yes
+  quiet little
   end little
 }
-for t in one two three; do ($t > "$w/$t.out" 2>&1 || echo "BAD  $t ended early" >> "$w/$t.out") & done; wait
-cat "$w"/one.out "$w"/two.out "$w"/three.out
-for n in own-groups no-inotify little; do echo "-- console of $n"; head -c 1200 "$w/$n/console" 2>/dev/null; done
+four() { # no way to hear signals: rt_sigtimedwait, signalfd and signalfd4
+  root no-signals; local r=$w/no-signals
+  start no-signals chroot "$r" /bin/without 128,282,289 /usr/lib/bsys/init
+  look no-signals
+  is "no-signals: all of the output is kept" "$(inside "$r" /usr/lib/bsys/bsys journalctl -u much --no-pager -o cat | grep -c 'says a lot')" 3000
+  is "no-signals: each part says it once" "$(grep -c 'no rt_sigtimedwait\|goes without signalfd' "$r/console")" 2
+  quiet no-signals
+  end no-signals
+}
+five() { # no epoll, and no way to go on
+  root no-epoll; local r=$w/no-epoll
+  start no-epoll chroot "$r" /bin/without 213,291 /usr/lib/bsys/init
+  is "no-epoll: it says so once and stops trying" "$(grep -c 'has no epoll' "$r/console") $(grep -c 'nothing is started' "$r/console") $(wc -l < "$r/console")" "1 1 2"
+  is "no-epoll: process 1 stays" "$(kill -0 "$(cat "$r/pid")" 2>&1 && echo yes)" yes
+  quiet no-epoll
+  end no-epoll
+}
+for t in one two three four five; do ($t > "$w/$t.out" 2>&1 || echo "BAD  $t ended early" >> "$w/$t.out") & done; wait
+cat "$w"/{one,two,three,four,five}.out
+for n in own-groups no-inotify little no-signals no-epoll; do echo "-- console of $n"; head -c 1200 "$w/$n/console" 2>/dev/null; done
 ! grep -q '^BAD' "$w"/*.out

@@ -27,7 +27,7 @@ priv struct Log {
 pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     if args.len() < 3 { return 2 }
     let pipes_dir = args[0].clone()
-    let ep = Sys.c_epoll_create(O_CLOEXEC)
+    let ep = new_epoll()
     let ino = Sys.c_inotify(O_CLOEXEC | O_NONBLOCK)
     // Without news about files, it looks for new pipes twice a second: a full one would stop its service.
     let blind = ino < 0 || Sys.c_inotify_add(ino, cstr(pipes_dir).view_of(), 0x100) < 0
@@ -39,6 +39,13 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = Sys.c_sigprocmask(0, set, 0)
     let sig = Sys.c_signalfd(-1, set, O_CLOEXEC | O_NONBLOCK)
     watch(ep, sig, 3, 0)
+    if sig < 0 {
+        // Nobody can say that the disk is ready, so it looks for itself. An end comes without a word.
+        blind = true
+        let end: [u64; 16] = [0; 16]
+        let _ = Sys.c_sigaddset(mut end, 15)
+        let _ = Sys.c_sigprocmask(1, end, 0)
+    }
     let keep = size(env("BSYS_LOG_MAX") ?? "2G", 0) ?? 1 << 31
     let machine = args.len() > 3
     let run = dir_of(pipes_dir)
@@ -72,8 +79,11 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let sync_at: u64 = 0
     loop {
         let ms: i32 = if ending { 0 } else if blind { 500 } else if g.dirty { 1000 } else { -1 }
-        let n = Sys.c_epoll_wait(ep, mut ev, 64, ms)
-        if blind { find_pipes(pipes_dir, ep, mut pipes) }
+        let n = rested(Sys.c_epoll_wait(ep, mut ev, 64, ms))
+        if blind {
+            find_pipes(pipes_dir, ep, mut pipes)
+            if sig < 0 && early && exists("$run/disk") { early = false; g.move_to(args[1]) }
+        }
         let time_ = wall()
         let when = stamp(time_)
         for k in 0..std.num.max(n, 0).to_u64() {

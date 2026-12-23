@@ -72,7 +72,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     // Services inherit what each other signal does, so it has to be the usual.
     for sig in 1i32..32 { if sig != 13 && sig != 9 && sig != 19 { let _ = Sys.c_signal(sig, 0) } }
     let _ = Sys.c_umask(0)
-    let ep = Sys.c_epoll_create(O_CLOEXEC)
+    let ep = new_epoll()
     let f = facts(system, run)
     let paths = unit_paths(system, f)
     if fresh { run_generators(); units_from_scripts("/run/systemd/generator.late", read_index(paths)) }
@@ -93,7 +93,8 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     for sig in [1i32, 2, 10, 12, 15, 30] { let _ = Sys.c_sigaddset(mut set, sig) }
     for sig in 34i32..64 { let _ = Sys.c_sigaddset(mut set, sig) }
     let _ = Sys.c_sigprocmask(0, set, 0)
-    watch(ep, Sys.c_signalfd(-1, set, O_CLOEXEC | O_NONBLOCK), SIGNALS, 0)
+    let signals = Sys.c_signalfd(-1, set, O_CLOEXEC | O_NONBLOCK)
+    watch(ep, signals, SIGNALS, 0)
 
     let back = s.restore()
     if s.door < 0 { s.door = door("$run/control", 1, 438) }
@@ -109,6 +110,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         if !exists("/sys/kernel") { lacks.push("/sys (devices are not looked at)") }
         if s.e.g.root.len() == 0 { lacks.push("control groups (no limits, and a stop reaches only a service's own process)") }
         if s.e.ino < 0 { lacks.push("inotify (the log looks for new services twice a second)") }
+        if signals < 0 { lacks.push("signalfd (signals to the manager do nothing)") }
         if s.e.log < 0 { lacks.push("named pipes (what services print is not kept)") }
         if lacks.len() > 0 && boot {
             let line = "This system goes without ${join(lacks, ", ")}."
@@ -375,7 +377,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             for l in std.mem.replace(mut s.e.news, []) { if s.listener >= 0 && write(s.listener, l) != 0 { close(s.listener); s.listener = -1 } }
         }
         if !s.told && s.boot && s.e.prepare() { ms = 0 }
-        let n = Sys.c_epoll_wait(s.e.ep, mut ev, 64, ms)
+        let n = rested(Sys.c_epoll_wait(s.e.ep, mut ev, 64, ms))
         for k in 0..std.num.max(n, 0).to_u64() {
             if k >= 64 { break }
             s.event(ev[k * 3 + 2], ev[k * 3 + 1].to_u64())

@@ -57,7 +57,7 @@ pub shareable extern service Sys {
     fn c_sigprocmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "sigprocmask";
     fn c_signal(sig: i32, handler: u64) -> u64 = "signal";
     fn c_signalfd(fd: i32, @ptr set: [u64], flags: i32) -> i32 = "signalfd";
-    fn c_epoll_create(flags: i32) -> i32 = "epoll_create1";
+    fn c_epoll_create(flags: i32) -> i32 fails { std.os.Errno } = "epoll_create1";
     fn c_epoll_ctl(ep: i32, op: i32, fd: i32, @ptr ev: [u32]) -> i32 = "epoll_ctl";
     fn c_epoll_wait(ep: i32, @ptr mut ev: [u32], max: i32, ms: i32) -> i32 = "epoll_wait";
     fn c_inotify(flags: i32) -> i32 = "inotify_init1";
@@ -430,6 +430,19 @@ pub fn send_file(fd: i32, text: std.bytes.Bytes, file: i32) -> bool needs { Sys,
     if n < 0 { return false }
     n.to_u64() == len || write(fd, text.view_range(n.to_u64(), len)) == 0
 }
+
+/// A file to wait on, or the end of this program: nothing here works without one.
+pub fn new_epoll() -> i32 needs { Sys, std.os.Libc } {
+    try { Sys.c_epoll_create(O_CLOEXEC)? } catch { std.os.Errno { code } => {
+        complain("bsys: ${if code == 38 { "this kernel has no epoll" } else { "epoll can't be had (error $code)" }}, and nothing works without it")
+        Sys.c_exit(if code == 38 { 78 } else { 1 })
+        -1
+    } }
+}
+
+/// Passes on what a call that waits has answered. After an error it rests a moment: on a kernel
+/// that doesn't know the call, the next one would fail at once too, and so on without a pause.
+pub fn rested(n: i32) -> i32 needs { Sys, std.os.Libc } { if n < 0 { sleep_ms(20) }; n }
 
 pub fn say(text: str) needs { Sys, std.os.Libc } { let _ = write(1, text) }
 pub fn complain(text: str) needs { Sys, std.os.Libc } {

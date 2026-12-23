@@ -28,7 +28,8 @@ pub extern service Sys {
     fn exit(code: i32) = "_exit";
     fn sigfillset(@ptr mut set: [u64]) -> i32 = "sigfillset";
     fn sigprocmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "sigprocmask";
-    fn sigtimedwait(@ptr set: [u64], info: u64, @ptr limit: [i64]) -> i32 = "sigtimedwait";
+    fn sigtimedwait(@ptr set: [u64], info: u64, @ptr limit: [i64]) -> i32 fails { std.os.Errno } = "sigtimedwait";
+    fn sleep(@ptr time: [i64], left: u64) -> i32 = "nanosleep";
     fn kill(pid: i32, sig: i32) -> i32 = "kill";
     fn prctl(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
     fn clock(id: i32, @ptr mut t: [i64]) -> i32 = "clock_gettime";
@@ -128,14 +129,28 @@ priv fn run() -> u8 needs { Sys, std.sys.Env } {
     let born = now()
     let quick: i64 = 0
     let again: i64 = 0
+    // On a kernel without `rt_sigtimedwait` it waits for the end of a process and for nothing else.
+    let deaf = false
+    // The manager said that it can't work on this kernel. There is no use in starting it again.
+    let useless = false
     loop {
         // Collect everything that ended.
+        let flags: i32 = if deaf && (manager > 0 || useless) { 0 } else { 1 }
+        let any = false
         loop {
             let status: i32 = 0
-            let pid = Sys.waitpid(-1, mut status, 1)
+            let pid = Sys.waitpid(-1, mut status, flags)
             if pid <= 0 { break }
+            flags = 1
+            any = true
             if pid == manager {
                 manager = -1
+                if status == 78 << 8 {
+                    useless = true
+                    let _ = Sys.say(2, "init: the manager can't work on this kernel, so nothing is started\n")
+                    if !first { return 78 }
+                    continue()
+                }
                 // Beside another process 1, a manager that ends on purpose ends this too.
                 if !first && (status == 0 || quick >= 20) { return if status == 0 { 0 } else { 1 } }
                 // At once the first times, then every second, so one that can't even start doesn't
@@ -148,13 +163,19 @@ priv fn run() -> u8 needs { Sys, std.sys.Env } {
             }
             continue()
         }
-        if manager <= 0 && now() >= again {
+        if manager <= 0 && !useless && now() >= again {
             manager = start(path, argv, envp, ends, none)
             born = now()
             if manager <= 0 { again = now().wrapping_add(1000) }
         }
-        let limit: [i64; 2] = if manager > 0 { [3600, 0] } else { [0, 200_000_000] }
-        let sig = Sys.sigtimedwait(all, 0, limit)
+        let limit: [i64; 2] = if manager > 0 || useless { [3600, 0] } else { [0, 200_000_000] }
+        if deaf {
+            let nap: [i64; 2] = [0, 200_000_000]
+            if !any { let _ = Sys.sleep(nap, 0) }
+            continue()
+        }
+        let sig: i32 = try { Sys.sigtimedwait(all, 0, limit)? } catch { std.os.Errno { code } => { if code == 38 { deaf = true }; -1 } }
+        if deaf { let _ = Sys.say(2, "init: this kernel has no rt_sigtimedwait, so signals to process 1 do nothing\n") }
         // Everything that isn't about a child is a request to the manager.
         if sig > 0 && sig != SIGCHLD && manager > 0 { let _ = Sys.kill(manager, sig) }
         continue()

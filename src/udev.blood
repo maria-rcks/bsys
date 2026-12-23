@@ -63,7 +63,7 @@ pub fn devices(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         let child = Sys.c_waitpid(-1, mut st, 1)
         while child > 0 { child = Sys.c_waitpid(-1, mut st, 1) }
         let p: [u32; 2] = [k.kernel.to_u32(), 1]
-        let n = Sys.c_poll(mut p, 1, if child == 0 { 2 } else if busy { 0 } else { -1 })
+        let n = rested(Sys.c_poll(mut p, 1, if child == 0 { 2 } else if busy { 0 } else { -1 }))
         if n <= 0 { if busy && child != 0 { busy = false; let _ = unlink("/run/udev/queue") }; continue() }
         if !busy { busy = true; let _ = replace_file("/run/udev/queue", "", 420, false) }
         let got = read(k.kernel, mut b.slice_mut(0, 65536))

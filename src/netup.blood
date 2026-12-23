@@ -225,7 +225,7 @@ priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
         let now = mono()
         let ms: i32 = if next <= now { 0 } else { std.num.min((next - now) / 1000 + 1, 86_400_000).to_i32() }
         let len = p.len()
-        let _ = Sys.c_poll(mut p.slice_mut(0, len), len / 2, ms)
+        let _ = rested(Sys.c_poll(mut p.slice_mut(0, len), len / 2, ms))
         if p[1] >> 16 != 0 {
             // A cable was plugged in, or a card is gone.
             let b = std.bytes.Bytes.zeroed(8192)

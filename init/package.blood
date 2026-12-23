@@ -3,6 +3,6 @@ Package {
     name: "init"
     entry: "init.main"
     ffi: Ffi {
-        symbols: ["getpid", "waitpid", "write", "pipe2", "fcntl", "fork", "execve", "_exit", "sigfillset", "sigprocmask", "sigtimedwait", "kill", "prctl", "clock_gettime", "dup2", "close", "__errno_location", "memmove"]
+        symbols: ["getpid", "waitpid", "write", "pipe2", "fcntl", "fork", "execve", "_exit", "sigfillset", "sigprocmask", "sigtimedwait", "kill", "prctl", "clock_gettime", "nanosleep", "dup2", "close", "__errno_location", "memmove"]
     }
 }
