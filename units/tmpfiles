@@ -1,0 +1,29 @@
+# Folders and files that programs expect after a start.
+d /run/lock 1777 root root -
+d /run/user 0755 root root -
+d /run/log 0755 root root -
+d /run/systemd/sessions 0755 root root -
+d /run/systemd/users 0755 root root -
+d /run/systemd/seats 0755 root root -
+d /run/systemd/inhibit 0755 root root -
+d /run/systemd/machines 0755 root root -
+d /run/systemd/shutdown 0755 root root -
+d /run/systemd/ask-password 0755 root root -
+d /var/log 0755 root root -
+d /var/log/bsys 0755 root adm -
+f /var/log/wtmp 0664 root utmp -
+f /var/log/btmp 0660 root utmp -
+f /var/log/lastlog 0664 root utmp -
+d /var/cache 0755 root root -
+d /var/lib 0755 root root -
+d /var/lib/systemd 0755 root root -
+d /var/spool 0755 root root -
+q /tmp 1777 root root 10d
+q /var/tmp 1777 root root 30d
+D! /tmp/.X11-unix 1777 root root 10d
+D! /tmp/.ICE-unix 1777 root root 10d
+r! /forcefsck
+r! /fastboot
+x /tmp/bsys-private-*
+x /var/tmp/bsys-private-*
+L+ /etc/mtab - - - - ../proc/self/mounts

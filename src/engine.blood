@@ -55,9 +55,11 @@ pub struct Engine {
     /// What a unit's SuccessAction= or FailureAction= asked for: "poweroff", "reboot" and so on.
     wish: str, unsaved: Vec<u64>, looked: u64
     /// Units of connections that are over.
-    spares: Vec<u64>, ino: i32
+    spares: Vec<u64>, gone_scopes: Vec<u64>, ino: i32
     /// Whether the part that listens on D-Bus runs, and can tell when a name appears.
     on_bus: bool, news: Vec<str>
+    /// What every new process gets into its environment, by `set-environment`.
+    vars: Vec<str>
 }
 
 pub fn Active.word(a: Active) -> str {
@@ -389,6 +391,9 @@ pub fn Engine.want_stop(mut e: Engine, root: u64, job: Job) needs { Sys, std.os.
     }
 }
 
+/// Whether no job is left.
+pub fn Engine.idle(e: Engine) -> bool { for r in e.r { if r.job != .Idle { return false } }; true }
+
 pub fn Engine.want_reload(mut e: Engine, i: u64) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     if e.r[i].sub != .Running || e.u[i].reload.len() == 0 && e.u[i].how != .NotifyReload { return false }
     e.r[i].job = .Reload
@@ -602,6 +607,7 @@ fn Engine.device(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
     if e.r[i].sub != .Start { return }
     let path = "/${unescape_name(stem_of(e.u[i].name))}"
     if exists(path) {
+        e.u[i].load = .Loaded
         e.r[i].deadline = 0
         e.r[i].due = 0
         e.set(i, .Live)
@@ -677,7 +683,7 @@ fn Engine.run_next(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env 
 
 fn Engine.start_facts(e: Engine, i: u64, sub: Sub) -> Start needs { Sys, std.os.Libc } {
     let _ = try Sys.c_mkfifo(cstr("${e.run}/log/${e.u[i].name}").view_of(), 384)
-    let vars: Vec<str> = []
+    let vars = e.vars.clone()
     if e.r[i].main > 0 { vars.push("MAINPID=${e.r[i].main}") }
     if sub == .Stop || sub == .StopPost {
         vars.push("SERVICE_RESULT=${e.r[i].result.word()}")
@@ -846,6 +852,19 @@ fn Engine.dead(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
     if e.f.system && e.u[i].locks.remove_ipc && e.u[i].user.len() > 0 && find_user(e.u[i].user) is .Some(w) && w.uid != 0 { remove_queues(w.uid) }
     if e.u[i].dynamic_user { let again = !e.r[i].asked_stop && !e.stopping && e.wants_again(i); if !again { forget_user(e.u[i].user) } }
     if e.u[i].private_tmp && e.f.system { for t in ["/tmp", "/var/tmp"] { remove_tree(private_folder(t, e.u[i].name, "${e.f.boot}${e.run}")) } }
+    if e.u[i].kind == .Scope {
+        // Nothing on the disk speaks of it, so nothing is left of it: its place serves the next one.
+        e.note(i, 6, "Ended ${e.u[i].description}.")
+        e.set(i, .Dead)
+        let job = e.r[i].job
+        if job != .Idle { e.finish(i, .Done) }
+        let _ = e.ids.remove(e.u[i].name)
+        e.write_state(i)
+        e.u[i].name = ""
+        e.r[i].loaded = false
+        e.gone_scopes.push(i)
+        return
+    }
     if e.r[i].from_link {
         // The log closes and removes the pipe when it has read up to here.
         let fd = open("${e.run}/log/${e.u[i].name}", O_RDWR | O_NONBLOCK, 0)
@@ -1005,6 +1024,14 @@ pub fn Engine.empty_ones(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } 
 /// Puts processes that run already into a unit of their own. Answers why not, or "".
 pub fn Engine.scope(mut e: Engine, args: Vec<str>) -> str needs { Sys, std.os.Libc } {
     if args.len() < 5 || kind_of(args[0]) != .Scope || !good_name(args[0]) { return "A scope needs a name, a slice, a description and processes." }
+    if e.ids.lookup(args[0]) is .None && e.gone_scopes.len() > 0 {
+        let k = e.gone_scopes[e.gone_scopes.len() - 1]
+        e.gone_scopes.truncate(e.gone_scopes.len() - 1)
+        e.u[k] = Unit { name: args[0].clone(), kind: .Scope }
+        let slot = e.r[k].slot
+        e.r[k] = Run { slot }
+        e.ids.insert(args[0].clone(), k)
+    }
     let i = e.id(args[0])
     if e.active(i) == .Active || e.active(i) == .Deactivating { return "Unit ${args[0]} is there already." }
     e.r[i].loaded = true

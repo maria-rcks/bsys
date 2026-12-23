@@ -962,7 +962,7 @@ test "a service file becomes a unit" {
 
 /// Parts of systemd that bsys does itself. Their units exist, so that others can wait for them, but
 /// start nothing.
-const OWN_PARTS: [str; 9] = ["systemd-journald.service", "systemd-journald.socket", "systemd-journald-dev-log.socket", "systemd-journald-audit.socket", "systemd-journal-flush.service", "systemd-journal-catalog-update.service", "syslog.socket", "systemd-journald@.service", "systemd-update-done.service"]
+const OWN_PARTS: [str; 12] = ["systemd-logind.service", "systemd-hostnamed.service", "systemd-timedated.service", "systemd-localed.service", "systemd-journald.service", "systemd-journald.socket", "systemd-journald-dev-log.socket", "systemd-journald-audit.socket", "systemd-journal-flush.service", "systemd-journal-catalog-update.service", "systemd-journald@.service", "systemd-update-done.service"]
 
 pub fn is_own_part(name: str) -> bool {
     for n in OWN_PARTS { if n == name { return true } }

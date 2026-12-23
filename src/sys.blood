@@ -68,6 +68,7 @@ pub shareable extern service Sys {
     fn c_setsockopt(fd: i32, level: i32, opt: i32, @ptr v: [i32], n: u32) -> i32 = "setsockopt";
     fn c_getsockopt(fd: i32, level: i32, opt: i32, @ptr mut v: [i32], @ptr mut n: [u32]) -> i32 = "getsockopt";
     fn c_recvmsg(fd: i32, @ptr mut m: [u64], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    fn c_sendmsg(fd: i32, @ptr m: [u64], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
     fn c_clock(id: i32, @ptr mut t: [i64]) -> i32 = "clock_gettime";
     fn c_nanosleep(@ptr t: [i64], left: u64) -> i32 = "nanosleep";
     fn c_poll(@ptr mut fds: [u32], n: u64, ms: i32) -> i32 = "poll";
@@ -175,7 +176,9 @@ pub fn poke(path: str, text: str) -> i32 needs { Sys, std.os.Libc } {
 /// Writes a new file beside `path` and renames it over it, so that a reader sees the old text or
 /// the new one, never a part. With `sync` that also holds after a power cut.
 pub fn replace_file(path: str, text: [u8], mode: u32, sync: bool) -> i32 needs { Sys, std.os.Libc } {
-    let tmp = "$path.new~"
+    // Hidden, so that nobody who lists the folder in this moment takes it for a file of its own.
+    let up = dir_of(path)
+    let tmp = "${if up == "/" { "/" } else if up.len() > 0 { "$up/" } else { "" }}.#${base_of(path)}.new"
     let fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode)
     if fd < 0 { return fd }
     let r = write(fd, text)
@@ -378,6 +381,19 @@ pub fn receive(fd: i32, mut text: std.bytes.Bytes) -> Option<Letter> needs { Sys
         at += (len + 7) / 8 * 8
     }
     .Some(l)
+}
+
+/// Sends bytes together with one open file.
+pub fn send_file(fd: i32, text: std.bytes.Bytes, file: i32) -> bool needs { Sys, std.os.Libc } {
+    let t = text.clone()
+    let len = t.len()
+    let extra: [u64; 3] = [20, 1 | 1 << 32, file.to_u64() & 0xffff_ffff]
+    let part: [u64; 2] = [Sys.c_addr(mut t.slice_mut(0, len), b"\0", 0), len]
+    let m: [u64; 7] = [0, 0, Sys.c_addr64(mut part, b"\0", 0), 1, Sys.c_addr64(mut extra, b"\0", 0), 24, 0]
+    let n: i64 = try { Sys.c_sendmsg(fd, m, 0)? } catch { std.os.Errno { .. } => -1 }
+    if extra[0].black_box() != 20 || part[1].black_box() != len || t.byte(0).black_box() == 0 { return false }
+    if n < 0 { return false }
+    n.to_u64() == len || write(fd, text.view_range(n.to_u64(), len)) == 0
 }
 
 pub fn say(text: str) needs { Sys, std.os.Libc } { let _ = write(1, text) }

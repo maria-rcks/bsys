@@ -1,0 +1,701 @@
+# The units of a machine that bsys runs. "=== NAME" begins a file; "+++ PATH -> TARGET" makes a link.
+# Names and order are those that other packages count on (see bootup(7) and systemd.special(7)).
+=== sysinit.target
+[Unit]
+Description=System Initialization
+Wants=local-fs.target swap.target
+After=local-fs.target swap.target emergency.service emergency.target
+Conflicts=emergency.service emergency.target
+=== basic.target
+[Unit]
+Description=Basic System
+Requires=sysinit.target
+Wants=sockets.target timers.target paths.target slices.target tmp.mount
+After=sysinit.target sockets.target paths.target slices.target tmp.mount
+=== multi-user.target
+[Unit]
+Description=Multi-User System
+Requires=basic.target
+Conflicts=rescue.service rescue.target
+After=basic.target rescue.service rescue.target
+AllowIsolate=yes
+=== graphical.target
+[Unit]
+Description=Graphical Interface
+Requires=multi-user.target
+Wants=display-manager.service
+Conflicts=rescue.service rescue.target
+After=multi-user.target rescue.service rescue.target display-manager.service
+AllowIsolate=yes
++++ default.target -> graphical.target
+=== local-fs-pre.target
+[Unit]
+Description=Preparation for Local File Systems
+RefuseManualStart=yes
+=== local-fs.target
+[Unit]
+Description=Local File Systems
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=local-fs-pre.target
+OnFailure=emergency.target
+OnFailureJobMode=replace-irreversibly
+=== remote-fs-pre.target
+[Unit]
+Description=Preparation for Remote File Systems
+RefuseManualStart=yes
+=== remote-fs.target
+[Unit]
+Description=Remote File Systems
+After=remote-fs-pre.target
+DefaultDependencies=no
+Conflicts=shutdown.target
+[Install]
+WantedBy=multi-user.target
+=== swap.target
+[Unit]
+Description=Swaps
+DefaultDependencies=no
+Conflicts=shutdown.target
+=== sockets.target
+[Unit]
+Description=Socket Units
+=== timers.target
+[Unit]
+Description=Timer Units
+DefaultDependencies=no
+Conflicts=shutdown.target
+=== paths.target
+[Unit]
+Description=Path Units
+=== slices.target
+[Unit]
+Description=Slice Units
+Wants=system.slice
+After=system.slice
+=== user.slice
+[Unit]
+Description=User and Session Slice
+Before=slices.target
+=== machine.slice
+[Unit]
+Description=Virtual Machine and Container Slice
+Before=slices.target
+=== network-pre.target
+[Unit]
+Description=Preparation for Network
+RefuseManualStart=yes
+=== network.target
+[Unit]
+Description=Network
+After=network-pre.target
+RefuseManualStart=yes
+=== network-online.target
+[Unit]
+Description=Network is Online
+After=network.target
+=== nss-lookup.target
+[Unit]
+Description=Host and Network Name Lookups
+RefuseManualStart=yes
+=== nss-user-lookup.target
+[Unit]
+Description=User and Group Name Lookups
+RefuseManualStart=yes
+=== rpcbind.target
+[Unit]
+Description=RPC Port Mapper
+RefuseManualStart=yes
+=== time-set.target
+[Unit]
+Description=System Time Set
+RefuseManualStart=yes
+=== time-sync.target
+[Unit]
+Description=System Time Synchronized
+After=time-set.target
+Wants=time-set.target
+RefuseManualStart=yes
+=== getty-pre.target
+[Unit]
+Description=Preparation for Logins
+RefuseManualStart=yes
+=== getty.target
+[Unit]
+Description=Login Prompts
+=== first-boot-complete.target
+[Unit]
+Description=First Boot Complete
+RefuseManualStart=yes
+=== cryptsetup.target
+[Unit]
+Description=Local Encrypted Volumes
+=== remote-cryptsetup.target
+[Unit]
+Description=Remote Encrypted Volumes
+DefaultDependencies=no
+Conflicts=shutdown.target
+=== bluetooth.target
+[Unit]
+Description=Bluetooth Support
+=== printer.target
+[Unit]
+Description=Printer Support
+=== sound.target
+[Unit]
+Description=Sound Card
+=== smartcard.target
+[Unit]
+Description=Smart Card
+=== sleep.target
+[Unit]
+Description=Sleep
+DefaultDependencies=no
+RefuseManualStart=yes
+=== suspend.target
+[Unit]
+Description=Suspend
+DefaultDependencies=no
+=== hibernate.target
+[Unit]
+Description=Hibernation
+DefaultDependencies=no
+=== umount.target
+[Unit]
+Description=Unmount All Filesystems
+DefaultDependencies=no
+RefuseManualStart=yes
+=== shutdown.target
+[Unit]
+Description=System Shutdown
+DefaultDependencies=no
+RefuseManualStart=yes
+=== final.target
+[Unit]
+Description=Late Shutdown Services
+DefaultDependencies=no
+RefuseManualStart=yes
+After=shutdown.target umount.target
+=== poweroff.target
+[Unit]
+Description=System Power Off
+DefaultDependencies=no
+SuccessAction=poweroff
+=== reboot.target
+[Unit]
+Description=System Reboot
+DefaultDependencies=no
+SuccessAction=reboot
++++ ctrl-alt-del.target -> reboot.target
+=== halt.target
+[Unit]
+Description=System Halt
+DefaultDependencies=no
+SuccessAction=halt
+=== rescue.target
+[Unit]
+Description=Rescue Mode
+Requires=sysinit.target rescue.service
+After=sysinit.target rescue.service
+AllowIsolate=yes
+=== rescue.service
+[Unit]
+Description=Rescue Shell
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=sysinit.target
+Before=shutdown.target
+[Service]
+Environment=HOME=/root
+WorkingDirectory=-/root
+ExecStart=-/usr/sbin/sulogin
+Type=idle
+StandardInput=tty-force
+StandardOutput=inherit
+StandardError=inherit
+KillMode=process
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+=== emergency.target
+[Unit]
+Description=Emergency Mode
+Requires=emergency.service
+After=emergency.service
+AllowIsolate=yes
+=== emergency.service
+[Unit]
+Description=Emergency Shell
+DefaultDependencies=no
+Conflicts=shutdown.target rescue.service
+Before=shutdown.target rescue.service
+[Service]
+Environment=HOME=/root
+WorkingDirectory=-/root
+ExecStart=-/usr/sbin/sulogin
+Type=idle
+StandardInput=tty-force
+StandardOutput=inherit
+StandardError=inherit
+KillMode=process
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+=== systemd-remount-fs.service
+[Unit]
+Description=Options of the Root File System
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=systemd-fsck-root.service
+Before=local-fs-pre.target local-fs.target shutdown.target
+Wants=local-fs-pre.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/systemd/systemd-remount-fs
++++ local-fs.target.wants/systemd-remount-fs.service -> ../systemd-remount-fs.service
+=== systemd-fsck-root.service
+[Unit]
+Description=File System Check on Root Device
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=local-fs.target shutdown.target
+ConditionPathIsReadWrite=!/
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/systemd/systemd-fsck
+TimeoutSec=infinity
+=== systemd-fsck@.service
+[Unit]
+Description=File System Check on %f
+DefaultDependencies=no
+BindsTo=%i.device
+Conflicts=shutdown.target
+After=%i.device systemd-fsck-root.service local-fs-pre.target
+Before=shutdown.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/systemd/systemd-fsck %f
+TimeoutSec=infinity
+=== kmod-static-nodes.service
+[Unit]
+Description=Device Nodes of Modules
+DefaultDependencies=no
+Before=sysinit.target systemd-tmpfiles-setup-dev.service
+ConditionFileNotEmpty=/lib/modules/%v/modules.devname
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/usr/bin/mkdir -p /run/tmpfiles.d
+ExecStart=/usr/bin/kmod static-nodes --format=tmpfiles --output=/run/tmpfiles.d/static-nodes.conf
++++ sysinit.target.wants/kmod-static-nodes.service -> ../kmod-static-nodes.service
+=== systemd-sysusers.service
+[Unit]
+Description=Users of the System
+DefaultDependencies=no
+Conflicts=shutdown.target initrd-switch-root.target
+After=systemd-remount-fs.service
+Before=sysinit.target shutdown.target
+ConditionNeedsUpdate=/etc
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-sysusers
++++ sysinit.target.wants/systemd-sysusers.service -> ../systemd-sysusers.service
+=== systemd-tmpfiles-setup-dev.service
+[Unit]
+Description=Device Files
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=systemd-sysusers.service kmod-static-nodes.service
+Before=sysinit.target local-fs-pre.target systemd-udevd.service shutdown.target
+Wants=local-fs-pre.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-tmpfiles --prefix=/dev --create --boot
+SuccessExitStatus=DATAERR CANTCREAT 65 73
++++ sysinit.target.wants/systemd-tmpfiles-setup-dev.service -> ../systemd-tmpfiles-setup-dev.service
+=== systemd-tmpfiles-setup.service
+[Unit]
+Description=Files and Folders of the System
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=local-fs.target systemd-sysusers.service
+Before=sysinit.target shutdown.target
+RefuseManualStop=yes
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-tmpfiles --create --remove --boot --exclude-prefix=/dev
+SuccessExitStatus=DATAERR CANTCREAT 65 73
++++ sysinit.target.wants/systemd-tmpfiles-setup.service -> ../systemd-tmpfiles-setup.service
+=== systemd-tmpfiles-clean.service
+[Unit]
+Description=Cleanup of Temporary Folders
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=local-fs.target time-set.target
+Before=shutdown.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemd-tmpfiles --clean
+SuccessExitStatus=DATAERR CANTCREAT 65 73
+IOSchedulingClass=idle
+=== systemd-tmpfiles-clean.timer
+[Unit]
+Description=Daily Cleanup of Temporary Folders
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=1d
++++ timers.target.wants/systemd-tmpfiles-clean.timer -> ../systemd-tmpfiles-clean.timer
+=== systemd-modules-load.service
+[Unit]
+Description=Kernel Modules
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=sysinit.target shutdown.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/systemd/systemd-modules-load
++++ sysinit.target.wants/systemd-modules-load.service -> ../systemd-modules-load.service
++++ kmod.service -> systemd-modules-load.service
+=== systemd-sysctl.service
+[Unit]
+Description=Kernel Settings
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=systemd-modules-load.service
+Before=sysinit.target shutdown.target
+ConditionPathIsReadWrite=/proc/sys/net/
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/systemd/systemd-sysctl
++++ sysinit.target.wants/systemd-sysctl.service -> ../systemd-sysctl.service
++++ procps.service -> systemd-sysctl.service
+=== systemd-binfmt.service
+[Unit]
+Description=Other Kinds of Programs
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=proc-sys-fs-binfmt_misc.mount local-fs.target
+Wants=proc-sys-fs-binfmt_misc.mount
+Before=sysinit.target shutdown.target
+ConditionPathIsReadWrite=/proc/sys/
+ConditionDirectoryNotEmpty=|/usr/lib/binfmt.d
+ConditionDirectoryNotEmpty=|/etc/binfmt.d
+ConditionDirectoryNotEmpty=|/run/binfmt.d
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/systemd/systemd-binfmt
+ExecStop=/usr/lib/systemd/systemd-binfmt --unregister
++++ sysinit.target.wants/systemd-binfmt.service -> ../systemd-binfmt.service
+=== proc-sys-fs-binfmt_misc.mount
+[Unit]
+Description=Other Kinds of Programs File System
+DefaultDependencies=no
+ConditionPathIsReadWrite=/proc/sys/
+[Mount]
+What=binfmt_misc
+Where=/proc/sys/fs/binfmt_misc
+Type=binfmt_misc
+Options=nosuid,nodev,noexec
+=== systemd-random-seed.service
+[Unit]
+Description=Seed of the Random Numbers
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/systemd/random-seed
+Conflicts=shutdown.target
+After=systemd-remount-fs.service local-fs.target
+Before=sysinit.target shutdown.target
+ConditionVirtualization=!container
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/systemd/systemd-random-seed load
+ExecStop=/usr/lib/systemd/systemd-random-seed save
++++ sysinit.target.wants/systemd-random-seed.service -> ../systemd-random-seed.service
+=== systemd-machine-id-commit.service
+[Unit]
+Description=Name of the Machine Goes to the Disk
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=local-fs.target
+Before=sysinit.target shutdown.target
+ConditionPathIsMountPoint=/etc/machine-id
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-machine-id-setup --commit
++++ sysinit.target.wants/systemd-machine-id-commit.service -> ../systemd-machine-id-commit.service
+=== systemd-update-done.service
+[Unit]
+Description=Update is Completed
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=local-fs.target
+Before=sysinit.target shutdown.target
+ConditionNeedsUpdate=|/etc
+ConditionNeedsUpdate=|/var
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/touch -r /usr /etc/.updated /var/.updated
++++ sysinit.target.wants/systemd-update-done.service -> ../systemd-update-done.service
+=== systemd-user-sessions.service
+[Unit]
+Description=Permit User Sessions
+After=remote-fs.target nss-user-lookup.target network.target home.mount
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/systemd/systemd-user-sessions start
+ExecStop=/usr/lib/systemd/systemd-user-sessions stop
++++ multi-user.target.wants/systemd-user-sessions.service -> ../systemd-user-sessions.service
++++ multi-user.target.wants/getty.target -> ../getty.target
+=== user-runtime-dir@.service
+[Unit]
+Description=Folder in Memory for User %i
+After=dbus.service
+StopWhenUnneeded=yes
+IgnoreOnIsolate=yes
+[Service]
+ExecStart=/usr/lib/systemd/systemd-user-runtime-dir start %i
+ExecStop=/usr/lib/systemd/systemd-user-runtime-dir stop %i
+Type=oneshot
+RemainAfterExit=yes
+Slice=user-%i.slice
+=== user@.service
+[Unit]
+Description=Services of User %i
+After=user-runtime-dir@%i.service dbus.service
+Requires=user-runtime-dir@%i.service
+IgnoreOnIsolate=yes
+[Service]
+User=%i
+PAMName=systemd-user
+Type=notify
+NotifyAccess=all
+ExecStart=/usr/lib/bsys/init /usr/lib/bsys/bsys manager --user
+Slice=user-%i.slice
+KillMode=mixed
+Delegate=pids memory cpu
+TasksMax=infinity
+TimeoutStopSec=120s
+=== getty@.service
+[Unit]
+Description=Getty on %I
+After=systemd-user-sessions.service getty-pre.target rc-local.service
+Before=getty.target
+IgnoreOnIsolate=yes
+Conflicts=rescue.service
+Before=rescue.service
+ConditionPathExists=/dev/tty0
+[Service]
+ExecStart=-/sbin/agetty -o '-- \\u' --noreset --noclear - $TERM
+Type=idle
+Restart=always
+RestartSec=0
+UtmpIdentifier=%I
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/%I
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+UnsetEnvironment=LANG LANGUAGE LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT LC_IDENTIFICATION
+Environment=TERM=linux
+[Install]
+WantedBy=getty.target
+DefaultInstance=tty1
++++ autovt@.service -> getty@.service
++++ getty.target.wants/getty@tty1.service -> ../getty@.service
+=== serial-getty@.service
+[Unit]
+Description=Serial Getty on %I
+BindsTo=dev-%i.device
+After=dev-%i.device systemd-user-sessions.service getty-pre.target rc-local.service
+Before=getty.target
+IgnoreOnIsolate=yes
+Conflicts=rescue.service
+Before=rescue.service
+[Service]
+ExecStart=-/sbin/agetty -o '-- \\u' --noreset --noclear --keep-baud 115200,57600,38400,9600 - $TERM
+Type=idle
+Restart=always
+UtmpIdentifier=%I
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/%I
+TTYReset=yes
+TTYVHangup=yes
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+Environment=TERM=vt220
+[Install]
+WantedBy=getty.target
+=== console-getty.service
+[Unit]
+Description=Console Getty
+After=systemd-user-sessions.service getty-pre.target rc-local.service
+Before=getty.target
+ConditionPathExists=/dev/console
+[Service]
+ExecStart=-/sbin/agetty -o '-- \\u' --noreset --noclear --keep-baud 115200,57600,38400,9600 - $TERM
+Type=idle
+Restart=always
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/console
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+Environment=TERM=vt220
+[Install]
+WantedBy=getty.target
+=== modprobe@.service
+[Unit]
+Description=Kernel Module %i
+DefaultDependencies=no
+Before=sysinit.target
+ConditionCapability=CAP_SYS_MODULE
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+ExecStart=-/sbin/modprobe -abq %i
+=== rc-local.service
+[Unit]
+Description=/etc/rc.local
+ConditionFileIsExecutable=/etc/rc.local
+Wants=network-online.target
+After=network.target network-online.target
+[Service]
+Type=forking
+ExecStart=/etc/rc.local start
+TimeoutSec=infinity
+RemainAfterExit=yes
+GuessMainPID=no
+=== tmp.mount
+[Unit]
+Description=Temporary Folder /tmp
+ConditionPathIsSymbolicLink=!/tmp
+DefaultDependencies=no
+Conflicts=umount.target
+Before=local-fs.target umount.target
+After=swap.target
+[Mount]
+What=tmpfs
+Where=/tmp
+Type=tmpfs
+Options=mode=1777,strictatime,nosuid,nodev,size=50%%,nr_inodes=1m
++++ local-fs.target.wants/tmp.mount -> ../tmp.mount
+=== run-lock.mount
+[Unit]
+Description=Locks in /run/lock
+DefaultDependencies=no
+Before=local-fs.target umount.target
+Conflicts=umount.target
+[Mount]
+What=tmpfs
+Where=/run/lock
+Type=tmpfs
+Options=mode=1777,nosuid,nodev,noexec,size=5242880
++++ local-fs.target.wants/run-lock.mount -> ../run-lock.mount
+=== dev-hugepages.mount
+[Unit]
+Description=Huge Pages File System
+DefaultDependencies=no
+Before=sysinit.target
+ConditionPathExists=/sys/kernel/mm/hugepages
+ConditionCapability=CAP_SYS_ADMIN
+[Mount]
+What=hugetlbfs
+Where=/dev/hugepages
+Type=hugetlbfs
+Options=nosuid,nodev
++++ sysinit.target.wants/dev-hugepages.mount -> ../dev-hugepages.mount
+=== dev-mqueue.mount
+[Unit]
+Description=Message Queue File System
+DefaultDependencies=no
+Before=sysinit.target
+ConditionPathExists=/proc/sys/fs/mqueue
+ConditionCapability=CAP_SYS_ADMIN
+[Mount]
+What=mqueue
+Where=/dev/mqueue
+Type=mqueue
+Options=nosuid,nodev,noexec
++++ sysinit.target.wants/dev-mqueue.mount -> ../dev-mqueue.mount
+=== sys-kernel-debug.mount
+[Unit]
+Description=Kernel Debug File System
+DefaultDependencies=no
+Before=sysinit.target
+ConditionPathExists=/sys/kernel/debug
+ConditionCapability=CAP_SYS_RAWIO
+[Mount]
+What=debugfs
+Where=/sys/kernel/debug
+Type=debugfs
+Options=nosuid,nodev,noexec
++++ sysinit.target.wants/sys-kernel-debug.mount -> ../sys-kernel-debug.mount
+=== sys-kernel-tracing.mount
+[Unit]
+Description=Kernel Trace File System
+DefaultDependencies=no
+Before=sysinit.target
+ConditionPathExists=/sys/kernel/tracing
+ConditionCapability=CAP_SYS_RAWIO
+[Mount]
+What=tracefs
+Where=/sys/kernel/tracing
+Type=tracefs
+Options=nosuid,nodev,noexec
++++ sysinit.target.wants/sys-kernel-tracing.mount -> ../sys-kernel-tracing.mount
+=== sys-kernel-config.mount
+[Unit]
+Description=Kernel Configuration File System
+DefaultDependencies=no
+Before=sysinit.target
+After=modprobe@configfs.service
+Wants=modprobe@configfs.service
+ConditionPathExists=/sys/kernel/config
+ConditionCapability=CAP_SYS_RAWIO
+[Mount]
+What=configfs
+Where=/sys/kernel/config
+Type=configfs
+Options=nosuid,nodev,noexec
++++ sysinit.target.wants/sys-kernel-config.mount -> ../sys-kernel-config.mount
+=== sys-fs-fuse-connections.mount
+[Unit]
+Description=FUSE Control File System
+DefaultDependencies=no
+Before=sysinit.target
+After=modprobe@fuse.service
+Wants=modprobe@fuse.service
+ConditionPathExists=/sys/fs/fuse/connections
+ConditionCapability=CAP_SYS_ADMIN
+[Mount]
+What=fusectl
+Where=/sys/fs/fuse/connections
+Type=fusectl
+Options=nosuid,nodev,noexec
++++ sysinit.target.wants/sys-fs-fuse-connections.mount -> ../sys-fs-fuse-connections.mount
+=== syslog.socket
+[Unit]
+Description=Messages for a Syslog Program
+DefaultDependencies=no
+Before=sockets.target shutdown.target
+Conflicts=shutdown.target
+[Socket]
+ListenDatagram=/run/systemd/journal/syslog
+SocketMode=0666
+PassCredentials=yes
+ReceiveBuffer=8M
+Service=syslog.service

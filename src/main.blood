@@ -18,7 +18,7 @@ priv fn words_given() -> Call needs { std.sys.Env } {
     while std.os.arg_bytes(args.len()) is .Some(w) { args.push(std.text.from_utf8_lossy(w)) }
     let me = if std.os.argv0_bytes() is .Some(w) { base_of(std.text.from_utf8_lossy(w)) } else { "bsys" }
     // Names under which other programs know its parts.
-    if me != "bsys" && me != "init" && (me == "systemctl" || me == "journalctl" || me.starts_with("systemd-")) { return Call { verb: me, args } }
+    if me != "bsys" && me != "init" && (me.ends_with("ctl") || me.starts_with("systemd-") || has(["reboot", "poweroff", "halt", "shutdown", "telinit", "runlevel"], me)) { return Call { verb: me, args } }
     if args.len() == 0 { return Call { verb: "--help", args } }
     let verb = args[0].clone()
     Call { verb, args: args.slice(1, args.len()) }
@@ -29,6 +29,7 @@ priv fn run(c: Call) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         "manager" => manager(c.args)
         "log" => logger(c.args)
         "keep" => keep()
+        "reboot" | "poweroff" | "halt" | "shutdown" | "telinit" | "runlevel" => turn_off(c.verb, c.args)
         "bus" => bus(c.args)
         "tmpfiles" | "systemd-tmpfiles" => tmpfiles(c.args)
         "sysusers" | "systemd-sysusers" => sysusers(c.args)
@@ -42,6 +43,12 @@ priv fn run(c: Call) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         "systemd-machine-id-setup" => machine_id_setup(c.args)
         "systemd-detect-virt" => detect_virt(c.args)
         "systemd-escape" => escape_words(c.args)
+        "systemd-user-runtime-dir" => user_folder(c.args)
+        "loginctl" => loginctl(c.args)
+        "hostnamectl" => hostnamectl(c.args)
+        "timedatectl" => timedatectl(c.args)
+        "localectl" => localectl(c.args)
+        "systemd-cat" => cat_to_log(c.args)
         "systemd-notify" => notify(c.args)
         "--help" | "-h" | "help" => { say(HELP); 0 }
         _ => { complain("bsys: there is no `${c.verb}`. See `bsys --help`."); 2 }

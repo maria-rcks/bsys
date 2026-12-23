@@ -1,0 +1,4 @@
+# Groups that own what the manager makes, or that packages name.
+g systemd-journal - -
+g adm 4 -
+g utmp 43 -

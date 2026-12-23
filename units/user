@@ -1,0 +1,57 @@
+# The units of a user's own manager.
+=== basic.target
+[Unit]
+Description=Basic System
+Wants=sockets.target timers.target paths.target
+After=sockets.target timers.target paths.target
+=== default.target
+[Unit]
+Description=Main User Target
+Requires=basic.target
+After=basic.target
+AllowIsolate=yes
+=== sockets.target
+[Unit]
+Description=Sockets
+=== timers.target
+[Unit]
+Description=Timers
+=== paths.target
+[Unit]
+Description=Paths
+=== shutdown.target
+[Unit]
+Description=Shutdown
+DefaultDependencies=no
+RefuseManualStart=yes
+=== graphical-session-pre.target
+[Unit]
+Description=Session services which should run early before the graphical session is brought up
+RefuseManualStart=yes
+StopWhenUnneeded=yes
+=== graphical-session.target
+[Unit]
+Description=Current graphical user session
+Requires=basic.target
+RefuseManualStart=yes
+StopWhenUnneeded=yes
+=== app.slice
+[Unit]
+Description=User Application Slice
+=== background.slice
+[Unit]
+Description=User Background Tasks Slice
+=== session.slice
+[Unit]
+Description=User Core Session Slice
+=== systemd-tmpfiles-setup.service
+[Unit]
+Description=Files and Folders of the User
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=basic.target shutdown.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-tmpfiles --user --create --remove --boot
+SuccessExitStatus=65 73

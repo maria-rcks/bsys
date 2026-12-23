@@ -14,7 +14,7 @@ const GROUPS: u32 = 8
 /// Somebody who asked for something and waits for the answer.
 pub struct Caller { fd: i32, text: std.bytes.Bytes, open: Vec<u64>, out: str, bad: bool, asked: bool }
 
-pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, listener: i32 }
+pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, listener: i32, held: str, held_until: u64, told: bool }
 
 pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.Env } {
     let uid = Sys.c_getuid()
@@ -73,9 +73,9 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
     let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
-    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, news: [] }
+    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, news: [], vars: [] }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
-    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, listener: -1 }
+    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, listener: -1, held: "", held_until: 0, told: false }
 
     watch(ep, s.e.ino, GROUPS, 0)
     let _ = Sys.c_fcntl(3, 2, 1)
@@ -199,6 +199,7 @@ fn Server.restore(mut s: Server) -> bool needs { Sys, std.os.Libc, std.sys.Env }
         let sub = Sub.read(l[1]) ?? continue
         let i = s.e.id(l[0])
         s.e.ensure(i)
+        if s.e.u[i].kind == .Scope && sub == .Dead { let _ = s.e.ids.remove(l[0]); s.e.u[i].name = ""; s.e.r[i].loaded = false; s.e.r[i].slot = k; s.e.slots = k + 1; s.e.gone_scopes.push(i); continue }
         if s.e.u[i].kind == .Scope { s.e.u[i].load = .Loaded; if sub == .Running { let _ = Sys.c_inotify_add(s.e.ino, cstr("${l[7]}/cgroup.events").view_of(), 2) } }
         let n = numbers(l[3])
         let t = numbers(l[4])
@@ -301,13 +302,19 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             if s.logger > 0 { let _ = send(s.logger, 12) }
         }
         if s.boot && s.bus < 0 && !s.e.stopping && mono() >= s.bus_at && s.e.ids.lookup("dbus.service") is .Some(i) && s.e.active(i) == .Active { s.start_bus() }
+        if s.held.len() > 0 && s.ending.len() == 0 && (mono() >= s.held_until || s.waited_for() == 0) { let h = s.held.clone(); s.end_all(h) }
+        if !s.told && s.e.idle() {
+            // A user's manager says so when everything that was asked for at first is up.
+            s.told = true
+            if !s.e.f.system { let _ = notify(["--ready", "--status=Ready."]) }
+        }
         if s.e.wish.len() > 0 && s.ending.len() == 0 { let w = s.e.wish.clone(); s.end_all(w) }
         if s.ending.len() > 0 && s.finished() { return 0 }
         let now = mono()
         if s.e.sockets_changed && s.keep_at == 0 { s.keep_at = now + 50_000 }
         if s.keep_at > 0 && s.keep_at <= now { s.keep_sockets() }
         let next = s.e.next_deadline()
-        for t in [s.keep_at, s.end_by, if s.bus < 0 { s.bus_at } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
+        for t in [s.keep_at, s.end_by, if s.bus < 0 { s.bus_at } else { 0 }, if s.held.len() > 0 && s.ending.len() == 0 { now + 50_000 } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
         // A stop is over when a group is empty. Its last process may belong to somebody else.
         if s.e.killing.len() > 0 && (next == 0 || next > now + 20_000) { next = now + 20_000 }
         let ms: i32 = if next == 0 { -1 } else if next <= now { 0 } else { (std.num.min(next - now, 3600 * SEC) / 1000 + 1).to_i32() }
@@ -464,7 +471,22 @@ fn Server.change(mut s: Server, k: u64, verb: str, args: Vec<str>) needs { Sys, 
         }
         "bus-name" => { if args.len() > 0 { s.e.bus_name(args[0]) }; s.callers[k].out = "0\n"; return }
         "daemon-reload" => { s.e.reload(); s.callers[k].out = "0\n"; return }
-        "exit" | "poweroff" | "reboot" | "halt" | "kexec" => { s.callers[k].out = "0\n"; s.end_all(verb); return }
+        "exit" | "poweroff" | "reboot" | "halt" | "kexec" => {
+            s.callers[k].out = "0\n"
+            // Programs that hold a delay lock get up to five seconds to finish what they do.
+            if s.boot && s.held.len() == 0 && s.ending.len() == 0 && s.waited_for() > 0 {
+                s.held = verb.clone()
+                s.held_until = mono() + 5 * SEC
+                s.e.news.push("stopping now\n")
+            } else if s.held.len() == 0 { s.end_all(verb) }
+            return
+        }
+        "set-environment" | "unset-environment" => {
+            for a in args { if verb == "set-environment" { put(mut s.e.vars, a) } else { drop_var(mut s.e.vars, a) } }
+            s.callers[k].out = "0\n"
+            return
+        }
+        "show-environment" => { let t = "0\n"; for v in s.e.vars { t.push("$v\n") }; s.callers[k].out = t; return }
         "reset-failed" => {
             for i in 0..s.e.u.len() {
                 if args.len() > 0 && !has(args, s.e.u[i].name) { continue }
@@ -517,6 +539,9 @@ fn Server.change(mut s: Server, k: u64, verb: str, args: Vec<str>) needs { Sys, 
     }
 }
 
+/// How many programs want a moment before the machine goes down.
+fn Server.waited_for(s: Server) -> u64 needs { Sys, std.os.Libc } { number((read_text("${s.e.run}/delay") ?? "").trim()) ?? 0 }
+
 /// Tells callers what became of their jobs and lets those go whose jobs are all done.
 fn Server.answer(mut s: Server) needs { Sys, std.os.Libc } {
     let done = std.mem.replace(mut s.e.done, [])
@@ -557,8 +582,18 @@ fn Server.jobs(s: Server) -> str {
 fn Server.show(mut s: Server, args: Vec<str>) -> str needs { Sys, std.os.Libc } {
     let list: Vec<u64> = []
     if args.len() == 0 { for i in 0..s.e.u.len() { if s.e.r[i].loaded { list.push(i) } } }
-    for a in args { if good_name(a) { let i = s.e.id(a); s.e.ensure(i); list.push(i) } }
-    let b = std.bytes.Bytes.with_capacity(list.len() * 1500 + 16)
+    let b = std.bytes.Bytes.with_capacity(args.len() * 1500 + 16)
+    for a in args {
+        if !good_name(a) { continue }
+        // A question about something that doesn't exist leaves nothing behind.
+        if s.e.ids.lookup(a) is .None && !s.e.x.files.contains(a) && !(template_of(a) is .Some(t) && s.e.x.files.contains(t)) && kind_of(a) != .Device && kind_of(a) != .Slice {
+            b.push_str("Id=$a\nNames=$a\nDescription=$a\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\n\n")
+            continue
+        }
+        let i = s.e.id(a)
+        s.e.ensure(i)
+        list.push(i)
+    }
     for i in list {
         let u: view Unit = s.e.u[i]
         let r: view Run = s.e.r[i]
@@ -646,3 +681,5 @@ pub fn keep() -> u8 needs { Sys } {
         continue()
     }
 }
+
+priv fn drop_var(mut vars: Vec<str>, name: str) { vars.retain { v => v != name && !v.starts_with("$name=") } }

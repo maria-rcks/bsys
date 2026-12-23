@@ -7,9 +7,9 @@ const MANAGER: str = "org.freedesktop.systemd1.Manager"
 const TOP: str = "/org/freedesktop/systemd1"
 
 /// A request to the manager that isn't answered yet.
-priv struct Waiting { fd: i32, job: u32, unit: str, got: std.bytes.Bytes }
+pub struct Waiting { fd: i32, job: u32, unit: str, got: std.bytes.Bytes }
 
-priv struct Bus { fd: i32, run: str, serial: u32, job: u32, waits: Vec<Waiting>, file: i32, input: std.bytes.Bytes, later: Vec<Msg>, events: i32, heard: std.bytes.Bytes }
+pub struct Bus { fd: i32, run: str, serial: u32, job: u32, waits: Vec<Waiting>, file: i32, input: std.bytes.Bytes, later: Vec<Msg>, events: i32, heard: std.bytes.Bytes, l: Logins }
 
 pub fn bus(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let run = if args.len() > 0 { args[0].clone() } else { "/run/bsys" }
@@ -20,12 +20,15 @@ pub fn bus(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     for c in std.bytes.of_str("${Sys.c_getuid()}") { digits.push_hex(c.to_u64(), 2, std.enc.Case.Lower) }
     if write(fd, "\0AUTH EXTERNAL ${std.text.from_utf8_lossy(digits)}\r\n") != 0 || !bus_line(fd).starts_with("OK") { return 1 }
     if write(fd, "NEGOTIATE_UNIX_FD\r\n") != 0 || bus_line(fd).len() == 0 || write(fd, "BEGIN\r\n") != 0 { return 1 }
-    let b = Bus { fd, run, serial: 0, job: 1000, waits: [], file: -1, input: std.bytes.Bytes.new(), later: [], events: -1, heard: std.bytes.Bytes.new() }
+    let b = Bus { fd, run, serial: 0, job: 1000, waits: [], file: -1, input: std.bytes.Bytes.new(), later: [], events: -1, heard: std.bytes.Bytes.new(), l: Logins {} }
     b.call("Hello", "", [])
-    let o = Out.new()
-    o.text(NAME)
-    o.u32(4)
-    b.call("RequestName", "su", o.b)
+    b.load_logins()
+    for n in [NAME, "org.freedesktop.login1", "org.freedesktop.hostname1", "org.freedesktop.timedate1", "org.freedesktop.locale1"] {
+        let o = Out.new()
+        o.text(n)
+        o.u32(4)
+        b.call("RequestName", "su", o.b)
+    }
     let m = Out.new()
     m.text("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged'")
     b.call("AddMatch", "s", m.b)
@@ -38,18 +41,21 @@ pub fn bus(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         set.push(b.events.to_u32())
         set.push(1)
         for w in b.waits { set.push(w.fd.to_u32()); set.push(1) }
+        // Each session holds the other end of a pipe, and each lock against a shutdown one more.
+        for f in b.l.ends() { set.push(f.to_u32()); set.push(0) }
         let count = set.len() / 2
-        let _ = Sys.c_poll(mut set.view_of_mut(), count, -1)
+        let _ = Sys.c_poll(mut set.view_of_mut(), count, b.l.wait_ms())
         if set[1] >> 16 != 0 {
             if !b.fetch() { return 1 }
         }
         if b.events < 0 || set[3] >> 16 != 0 { b.changes() }
         b.look_at_waits()
+        b.look_at_logins()
         continue()
     }
 }
 
-priv fn bus_line(fd: i32) -> str needs { Sys, std.os.Libc } {
+pub fn bus_line(fd: i32) -> str needs { Sys, std.os.Libc } {
     let out = std.bytes.Bytes.new()
     let one: [u8; 1] = [0]
     while out.len() < 400 && read(fd, mut one) == 1 { if one[0] == '\n' { return std.text.from_utf8_lossy(out) }; out.push_byte(one[0]) }
@@ -62,10 +68,13 @@ fn Bus.fetch(mut b: Bus) -> bool needs { Sys, std.os.Libc } {
     let l = receive(b.fd, mut part) ?? return true
     if l.len == 0 { return false }
     if l.file >= 0 { close(b.file); b.file = l.file }
+    // What comes along belongs to the message that says so.
     b.input.push_bytes(part.view_range(0, l.len))
     while take_message(mut b.input) is .Some(m) {
         if m.kind == 0 { return false }
-        b.later.push(m.clone())
+        let n = m.clone()
+        if n.files > 0 { n.file = b.file; b.file = -1 }
+        b.later.push(move n)
     }
     true
 }
@@ -121,6 +130,8 @@ fn Bus.changes(mut b: Bus) needs { Sys, std.os.Libc } {
         let f = fields(std.text.from_utf8_lossy(b.heard.view_range(0, e)))
         b.heard.consume(e + 1)
         if f.len() != 2 { continue }
+        if f[0] == "stopping" { b.tell_shutdown(true); continue }
+        b.unit_changed(f[1], f[0])
         let path = path_of_unit(f[1])
         let o = Out.new()
         o.text("$NAME.Unit")
@@ -153,6 +164,7 @@ fn Bus.look_at_waits(mut b: Bus) needs { Sys, std.os.Libc } {
         close(w.fd)
         let text = std.text.from_utf8_lossy(w.got)
         let how = if text.starts_with("0") { "done" } else { "failed" }
+        b.job_done(w.job)
         for l in text.split("\n") { let f = fields(l); if f.len() == 3 && f[0] == "R" && f[2] == w.unit { how = f[1].clone() } }
         let o = Out.new()
         o.u32(w.job)
@@ -185,6 +197,8 @@ fn Bus.hear(mut b: Bus, m: Msg) needs { Sys, std.os.Libc, std.sys.Env } {
     }
     if m.kind != 1 { return }
     let o = Out.new()
+    if m.path.starts_with("/org/freedesktop/login1") && m.iface != "org.freedesktop.DBus.Peer" { b.login_call(m); return }
+    if (m.path == "/org/freedesktop/hostname1" || m.path == "/org/freedesktop/timedate1" || m.path == "/org/freedesktop/locale1") && m.iface != "org.freedesktop.DBus.Peer" { b.small_call(m); return }
     if m.iface == "org.freedesktop.DBus.Peer" { b.answer(m, "", o); return }
     if m.iface == "org.freedesktop.DBus.Properties" { b.property(m); return }
     if m.iface == "org.freedesktop.DBus.Introspectable" { o.text("<node><interface name=\"$MANAGER\"/></node>"); b.answer(m, "s", o); return }
@@ -249,22 +263,26 @@ fn Bus.hear(mut b: Bus, m: Msg) needs { Sys, std.os.Libc, std.sys.Env } {
 }
 
 /// Whether the sender is root, by the word of the bus.
-fn Bus.may(mut b: Bus, m: Msg) -> bool needs { Sys, std.os.Libc } {
-    let o = Out.new()
-    o.text(m.sender)
-    b.call("GetConnectionUnixUser", "s", o.b)
+fn Bus.may(mut b: Bus, m: Msg) -> bool needs { Sys, std.os.Libc } { b.user_of(m) == .Some(0) }
+
+/// Who sent a message, by the word of the bus.
+fn Bus.user_of(mut b: Bus, m: Msg) -> Option<u32> needs { Sys, std.os.Libc } { let o = Out.new(); o.text(m.sender); b.ask_bus("GetConnectionUnixUser", o) }
+
+/// Asks the bus itself for a number.
+fn Bus.ask_bus(mut b: Bus, member: str, o: Out) -> Option<u32> needs { Sys, std.os.Libc } {
+    b.call(member, "s", o.b)
     let want = b.serial
     for _ in 0..200 {
         let set: [u32; 2] = [b.fd.to_u32(), 1]
-        if Sys.c_poll(mut set, 1, 2000) <= 0 || !b.fetch() { return false }
+        if Sys.c_poll(mut set, 1, 2000) <= 0 || !b.fetch() { return .None }
         // The answer comes among other messages, which wait for their turn.
         if b.later.find_index({ r => r.answers == want }) is .Some(k) {
-            let r = b.later.swap_remove(k) ?? return false
+            let r = b.later.remove(k) ?? return .None
             let s = Spot { at: 0 }
-            return r.kind == 2 && (s.u32(r.body) ?? 1) == 0
+            return if r.kind == 2 { s.u32(r.body) } else { .None }
         }
     }
-    false
+    .None
 }
 
 /// `StartTransientUnit` of a scope: processes that run already get a group of their own. logind
@@ -291,9 +309,8 @@ fn Bus.transient(mut b: Bus, m: Msg, name: str, at: Spot) -> Option<Vec<str>> ne
             "PIDFDs" if sig == "ah" => {
                 let e = s.array(d, 4) ?? return .None
                 s.at = e
-                for l in (read_text("/proc/self/fdinfo/${b.file}") ?? "").split("\n") { if after(l, "Pid:") is .Some(p) { pids.push(p.trim()) } }
-                close(b.file)
-                b.file = -1
+                for l in (read_text("/proc/self/fdinfo/${m.file}") ?? "").split("\n") { if after(l, "Pid:") is .Some(p) { pids.push(p.trim()) } }
+                close(m.file)
             }
             _ => if !s.skip(d, sig, 0, 0) { return .None }
         }
@@ -335,14 +352,18 @@ fn Bus.property(mut b: Bus, m: Msg) needs { Sys, std.os.Libc, std.sys.Env } {
 }
 
 /// One value with its type in front.
-priv fn value(mut o: Out, sig: str, v: str) {
+pub fn value(mut o: Out, sig: str, v: str) {
     o.sig(sig)
     match sig {
         "u" => o.u32((number(v) ?? 0).to_u32())
         "t" => o.u64(number(v) ?? 0)
         "b" => o.u32(if v == "1" { 1 } else { 0 })
         "as" => o.texts(fields(v))
-        "(uo)" => { o.align(8); o.u32(0); o.text("/") }
+        "(uo)" => { let f = fields(v); o.align(8); o.u32(if f.len() > 0 { (number(f[0]) ?? 0).to_u32() } else { 0 }); o.text(if f.len() > 1 { f[1].clone() } else { "/" }) }
+        "(so)" => { let f = fields(v); o.align(8); o.text(if f.len() > 1 { f[0].clone() } else { "" }); o.text(if f.len() > 1 { f[1].clone() } else { "/" }) }
+        "a(so)" => { let f = fields(v); let a = o.open(8); for i in 0..f.len() / 2 { o.align(8); o.text(f[i * 2]); o.text(f[i * 2 + 1]) }; o.close(a) }
+        "(st)" => { o.align(8); o.text(""); o.u64(std.u64.MAX) }
+        "ay" => { let a = o.open(1); let d: [u8] = v; for i in 0..d.len() / 2 { o.b.push_byte(((hex(d[i * 2]) ?? 0) * 16 + (hex(d[i * 2 + 1]) ?? 0)).to_u8()) }; o.close(a) }
         _ => o.text(v)
     }
 }

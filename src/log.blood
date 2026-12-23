@@ -18,6 +18,8 @@ priv struct Pipe { fd: i32, unit: str, ident: str, part: std.bytes.Bytes, over: 
 priv struct Log {
     dir: str, seq: u64, fd: i32, idx: i32, size: u64, total: u64, keep: u64
     block_at: u64, first: u64, last: u64, mask: [u64; 4], dirty: bool, full: bool, lost: u64
+    /// Where rsyslog and others wait for messages, when one of them runs.
+    pass_on: i32 = -1, tried: u64 = 0, machine: bool = false
 }
 
 /// `bsys log PIPES FOLDER BOOT [--machine]`: with the last word it also takes what programs say to
@@ -41,7 +43,7 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let run = dir_of(pipes_dir)
     // Until the disk can be written, the log lives in memory.
     let early = machine && !exists("$run/disk")
-    let g = Log { dir: if early { "$run/early" } else { args[1].clone() }, seq: 0, fd: -1, idx: -1, size: 0, total: 0, keep, block_at: 0, first: 0, last: 0, mask: [0; 4], dirty: false, full: false, lost: 0 }
+    let g = Log { dir: if early { "$run/early" } else { args[1].clone() }, seq: 0, fd: -1, idx: -1, size: 0, total: 0, keep, block_at: 0, first: 0, last: 0, mask: [0; 4], dirty: false, full: false, lost: 0, machine }
     let _ = mkdirs(g.dir, 493)
     g.open_last()
     let pipes: Vec<Pipe> = []
@@ -123,8 +125,8 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             }
         }
         g.put(mut out, mut units, time_)
-        // On the disk within five seconds, or a second after it went quiet.
-        if g.dirty && (n <= 0 || mono() > sync_at) { let _ = Sys.c_fsync(g.fd); g.dirty = false; sync_at = mono() + 5 * SEC }
+        // On the disk within two seconds, or a second after it went quiet.
+        if g.dirty && (n <= 0 || mono() > sync_at) { let _ = Sys.c_fsync(g.fd); g.dirty = false; sync_at = mono() + 2 * SEC }
         if ending && n <= 1 {
             for p in mut pipes { if p.part.len() > 0 { let rest = p.part.clone(); p.part.clear(); record(mut out, mut units, when, 6, p.unit, p.ident, rest) } }
             g.put(mut out, mut units, time_)
@@ -391,6 +393,40 @@ priv fn Log.open_file(mut g: Log) needs { Sys, std.os.Libc } {
     g.mask = [0; 4]
 }
 
+/// Hands the lines to a syslog program, in its own format. What the kernel says it reads itself.
+priv fn Log.tell_syslog(mut g: Log, out: [u8], now: u64) needs { Sys, std.os.Libc } {
+    if g.pass_on < 0 {
+        if now < g.tried + SEC { return }
+        g.tried = now
+        if !exists("/run/systemd/journal/syslog") { return }
+        let fd: i32 = try { Sys.c_socket(1, 2 | O_CLOEXEC | O_NONBLOCK, 0)? } catch { std.os.Errno { .. } => -1 }
+        let a = unix_address("/run/systemd/journal/syslog")
+        if fd < 0 || !(try { Sys.c_connect(fd, a.view_of(), a.len().to_u32())? == 0 } catch { std.os.Errno { .. } => false }) { close(fd); return }
+        g.pass_on = fd
+    }
+    let shift = zone_shift(now / SEC)
+    let t = stamp(((now / SEC).to_i64() + shift).to_u64() * SEC)
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let m = number(t[5..7].clone()) ?? 1
+    let day = number(t[8..10].clone()) ?? 1
+    let when = "${months[(m + 11) % 12]} ${if day < 10 { " " } else { "" }}$day ${t[11..19].clone()}"
+    let at: u64 = 0
+    while at < out.len() {
+        let e = std.bytes.find_byte(out, at, out.len(), '\n')
+        let l = out[at..e]
+        at = e + 1
+        if l.len() < 32 { continue }
+        let u = std.bytes.find_byte(l, 30, l.len(), ' ')
+        if u >= l.len() || std.bytes.eq(l[30..u], b"kernel") || l[30..].starts_with(b"- boot[0]") { continue }
+        let b = std.bytes.Bytes.new()
+        // Facility 3: a service of the system.
+        b.push_str("<${24 + (l[28] - '0').to_u64()}>$when ")
+        b.push_bytes(l[u + 1..])
+        let n: i64 = try { Sys.c_write(g.pass_on, b.view_of())? } catch { std.os.Errno { code } => if code == EAGAIN { 0 } else { -1 } }
+        if n < 0 { close(g.pass_on); g.pass_on = -1; return }
+    }
+}
+
 /// Goes on in another folder and takes along what was written so far.
 priv fn Log.move_to(mut g: Log, dir: str) needs { Sys, std.os.Libc } {
     let old = g.dir.clone()
@@ -407,6 +443,8 @@ priv fn Log.move_to(mut g: Log, dir: str) needs { Sys, std.os.Libc } {
     g.open_last()
     if g.fd < 0 { return }
     if write(g.fd, so_far) == 0 { g.size += so_far.len(); g.total += so_far.len(); g.dirty = true }
+    // From memory to the disk, all the way: a power cut a second later must find it there.
+    let _ = Sys.c_fsync(g.fd)
     g.first = first
     g.last = last
     // The marks of blocks that were closed before are gone, so this block may hold any unit.
@@ -417,6 +455,7 @@ priv fn Log.move_to(mut g: Log, dir: str) needs { Sys, std.os.Libc } {
 /// Writes what was gathered, closes a block when it is full, and keeps the whole log small enough.
 priv fn Log.put(mut g: Log, mut out: std.bytes.Bytes, mut units: [u64], now: u64) needs { Sys, std.os.Libc } {
     if out.len() == 0 { return }
+    if g.machine { g.tell_syslog(out, now) }
     if g.fd < 0 { g.open_file() }
     let r = write(g.fd, out)
     if r != 0 {

@@ -17,7 +17,7 @@ vm() { # FOLDER STEP SECONDS
   mkdir "$1/$2"; cp "$work/$2.sh" "$1/$2/test.sh"
   truncate -s 4M "$1/$2.img"; mkfs.ext4 -q -O ^has_journal -d "$1/$2" "$1/$2.img"
   timeout -s KILL "$3" qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 1G -nographic -no-reboot -nodefaults -serial stdio \
-    -kernel "$dir/vmlinuz" -initrd "$dir/initrd" -append "root=/dev/vda ro console=ttyS0 quiet panic=1 init=/usr/lib/bsys/init" \
+    -kernel "$dir/vmlinuz" -initrd "$dir/initrd" -append "root=/dev/vda ro console=ttyS0 quiet panic=1" \
     -drive file="$1/disk",if=virtio,cache=writethrough -drive file="$1/$2.img",if=virtio,format=raw,readonly=on \
     -netdev user,id=n -device virtio-net-pci,netdev=n,addr=3 </dev/null >"$1/$2.out" 2>&1 || true
 }

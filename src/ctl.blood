@@ -159,8 +159,13 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
         "poweroff" | "reboot" | "halt" | "kexec" | "exit" => c.simple(verb, [])
         "get-default" => { let x = c.index(); say("${real_name(x, "default.target")}\n"); 0 }
         "set-default" => c.set_default(names)
-        "show-environment" => { say("PATH=${env("PATH") ?? ""}\n"); 0 }
-        "import-environment" | "set-environment" | "unset-environment" | "log-level" | "service-log-level" | "isolate" => { complain("systemctl: bsys does not have `$verb` yet"); 1 }
+        "show-environment" | "set-environment" | "unset-environment" => { let .Some(a) = ask(c.run, verb, names) else { return no_manager() }; say(a.text); a.code }
+        "import-environment" => {
+            let list_: Vec<str> = []
+            for v in std.sys.Env.vars_bytes() { let k = std.text.from_utf8_lossy(v.key); if names.len() == 0 || has(names, k) { list_.push("$k=${std.text.from_utf8_lossy(v.value)}") } }
+            c.simple("set-environment", list_)
+        }
+        "log-level" | "service-log-level" | "isolate" => { complain("systemctl: bsys does not have `$verb` yet"); 1 }
         _ => { complain("Unknown command verb '$verb'."); 1 }
     }
 }
@@ -721,4 +726,273 @@ fn Ctl.running_state(c: Ctl) -> u8 needs { Sys, std.os.Libc } {
     let w = c.state_word()
     if !c.quiet { say("$w\n") }
     if w == "running" { 0 } else { 1 }
+}
+
+/// `reboot`, `poweroff`, `halt` and `shutdown`, `telinit 6`, `runlevel`.
+pub fn turn_off(me: str, args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let how = me.clone()
+    if me == "runlevel" { say("N 5\n"); return 0 }
+    let force = has(args, "-f") || has(args, "--force")
+    if me == "telinit" { how = match if args.len() > 0 { args[0].clone() } else { "" } { "0" => "poweroff", "6" => "reboot", "q" | "Q" | "u" | "U" => "daemon-reload", _ => { complain("telinit: only 0, 6 and q mean something here"); return 1 } } }
+    if me == "shutdown" {
+        how = if has(args, "-r") { "reboot" } else if has(args, "-H") { "halt" } else { "poweroff" }
+        if has(args, "-c") || has(args, "-k") { return 0 }
+        let when_ = ""
+        for a in args { if !a.starts_with("-") { when_ = a.clone(); break } }
+        let min = if when_ == "now" || when_ == "+0" { 0 } else if when_.len() == 0 { 1 } else { number(after(when_, "+") ?? when_) ?? { complain("shutdown: '$when_' is no time it knows; use now or +minutes"); return 1 } }
+        if min > 0 { say("Shutdown in $min min.\n"); sleep_ms(min * 60000) }
+    }
+    if has(args, "--halt") { how = "halt" }
+    if has(args, "-p") || has(args, "--poweroff") { how = "poweroff" }
+    if force && Sys.c_getuid() == 0 { last_steps(how); return 1 }
+    systemctl_simple(how)
+}
+
+priv fn systemctl_simple(verb: str) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let .Some(a) = ask(run_folder(true), verb, []) else { return no_manager() }
+    if a.code == 4 { complain("Access denied") }
+    a.code
+}
+
+/// A call on the system's bus by a tool on the command line. Answers the body of the answer.
+priv fn call_bus(to: str, path: str, iface: str, member: str, sig: str, o: Out) -> Option<Msg> needs { Sys, std.os.Libc } {
+    let fd: i32 = try { Sys.c_socket(1, 1 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+    let a = unix_address("/run/dbus/system_bus_socket")
+    if fd < 0 || !(try { Sys.c_connect(fd, a.view_of(), a.len().to_u32())? == 0 } catch { std.os.Errno { .. } => false }) { complain("Failed to connect to the bus"); return .None }
+    let digits = std.bytes.Bytes.new()
+    for c in std.bytes.of_str("${Sys.c_getuid()}") { digits.push_hex(c.to_u64(), 2, std.enc.Case.Lower) }
+    if write(fd, "\0AUTH EXTERNAL ${std.text.from_utf8_lossy(digits)}\r\n") != 0 || !bus_line(fd).starts_with("OK") || write(fd, "BEGIN\r\n") != 0 { close(fd); return .None }
+    let _ = write(fd, message(1, 1, 0, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", []))
+    let _ = write(fd, message(1, 2, 0, to, path, iface, member, sig, o.b))
+    let input = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.zeroed(65536)
+    loop {
+        let n = read(fd, mut part.slice_mut(0, 65536))
+        if n <= 0 { break }
+        input.push_bytes(part.view_range(0, n.to_u64()))
+        while take_message(mut input) is .Some(m) {
+            if m.kind == 0 { close(fd); return .None }
+            if m.answers != 2 { continue }
+            close(fd)
+            if m.kind == 3 { let s = Spot { at: 0 }; complain(s.text(m.body) ?? "The call failed"); return .None }
+            return .Some(m.clone())
+        }
+        continue()
+    }
+    close(fd)
+    .None
+}
+
+/// The files that a login leaves in /run/systemd, as names and values.
+priv fn login_file(kind: str, name: str) -> Vec<str> needs { Sys, std.os.Libc } { let v: Vec<str> = []; if !name.contains("/") { read_env(read_text("/run/systemd/$kind/$name") ?? "", mut v) }; v }
+
+pub fn loginctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let words_: Vec<str> = []
+    let legend = !has(args, "--no-legend")
+    let props: Vec<str> = []
+    let plain_value = has(args, "--value")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "-p" && i < args.len() { for w in args[i].split(",") { props.push(w.clone()) }; i += 1; continue }
+        if after(a, "--property=") is .Some(v) { for w in v.split(",") { props.push(w.clone()) }; continue }
+        if !a.starts_with("-") { words_.push(a) }
+    }
+    let verb = if words_.len() > 0 { words_[0].clone() } else { "list-sessions" }
+    let names = if words_.len() > 0 { words_.slice(1, words_.len()) } else { words_.clone() }
+    let sessions = list("/run/systemd/sessions").filter { n => !n.ends_with(".ref") && !n.starts_with(".") }
+    match verb {
+        "list-sessions" => {
+            let rows: Vec<Vec<str>> = [["SESSION", "UID", "USER", "SEAT", "LEADER", "CLASS", "TTY", "IDLE", "SINCE"]]
+            for n in sessions { let v = login_file("sessions", n); rows.push([n.clone(), value_of(v, "UID"), value_of(v, "USER"), dash(value_of(v, "SEAT")), dash(value_of(v, "LEADER")), value_of(v, "CLASS"), dash(value_of(v, "TTY")), "no", "-"]) }
+            let n = rows.len() - 1
+            if !legend { rows = rows.slice(1, rows.len()) }
+            say(table(rows))
+            if legend { say("\n$n sessions listed.\n") }
+            0
+        }
+        "list-users" => {
+            let rows: Vec<Vec<str>> = [["UID", "USER", "LINGER", "STATE"]]
+            for n in list("/run/systemd/users") { let v = login_file("users", n); let u = value_of(v, "NAME"); rows.push([n.clone(), u.clone(), if exists("/var/lib/systemd/linger/$u") { "yes" } else { "no" }, value_of(v, "STATE")]) }
+            let n = rows.len() - 1
+            if !legend { rows = rows.slice(1, rows.len()) }
+            say(table(rows))
+            if legend { say("\n$n users listed.\n") }
+            0
+        }
+        "list-seats" => { say(if legend { "SEAT\nseat0\n\n1 seats listed.\n" } else { "seat0\n" }); 0 }
+        "show-session" | "show-user" | "session-status" | "user-status" => {
+            let code: u8 = 0
+            let who: Vec<str> = if names.len() > 0 { names } else { [if verb.contains("user") { "${Sys.c_getuid()}" } else { env("XDG_SESSION_ID") ?? session_of(Sys.c_getpid().to_u64()) }] }
+            for n in who {
+                let s = verb.contains("session")
+                let id = if s { n.clone() } else if find_user(n) is .Some(u) { "${u.uid}" } else { n.clone() }
+                let v = login_file(if s { "sessions" } else { "users" }, id)
+                if v.len() == 0 { complain(if s { "No session '$n' known" } else { "User ID $n is not logged in or lingering" }); code = 1; continue }
+                let all: Vec<(str, str)> = if s { [("Id", id.clone()), ("User", value_of(v, "UID")), ("Name", value_of(v, "USER")), ("Remote", yes_word(value_of(v, "REMOTE") == "1")), ("RemoteHost", value_of(v, "REMOTE_HOST")), ("Service", value_of(v, "SERVICE")), ("Desktop", value_of(v, "DESKTOP")), ("Scope", value_of(v, "SCOPE")), ("Leader", value_of(v, "LEADER")), ("Audit", value_of(v, "AUDIT")), ("Type", value_of(v, "TYPE")), ("Class", value_of(v, "CLASS")), ("Active", yes_word(value_of(v, "ACTIVE") == "1")), ("State", value_of(v, "STATE")), ("Seat", value_of(v, "SEAT")), ("TTY", value_of(v, "TTY")), ("IdleHint", "no")] } else {
+                    let u = value_of(v, "NAME")
+                    [("UID", id.clone()), ("GID", if find_user(id) is .Some(w) { "${w.gid}" } else { "" }), ("Name", u.clone()), ("RuntimePath", value_of(v, "RUNTIME")), ("Service", "user@$id.service"), ("Slice", "user-$id.slice"), ("Display", value_of(v, "DISPLAY")), ("State", value_of(v, "STATE")), ("Sessions", value_of(v, "SESSIONS")), ("IdleHint", "no"), ("Linger", yes_word(exists("/var/lib/systemd/linger/$u")))]
+                }
+                for p in all { if props.len() == 0 && p.1.len() > 0 || has(props, p.0) { say(if plain_value { "${p.1}\n" } else { "${p.0}=${p.1}\n" }) } }
+            }
+            code
+        }
+        "enable-linger" | "disable-linger" => {
+            let code: u8 = 0
+            let who: Vec<str> = if names.len() > 0 { names } else { ["${Sys.c_getuid()}"] }
+            for n in who {
+                let u = find_user(n) ?? { complain("Failed to look up user $n: No such process"); code = 1; continue }
+                let o = Out.new()
+                o.u32(u.uid)
+                o.u32(if verb.starts_with("enable") { 1 } else { 0 })
+                o.u32(0)
+                if call_bus("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "SetUserLinger", "ubb", o) is .None { code = 1 }
+            }
+            code
+        }
+        "terminate-session" | "kill-session" | "terminate-user" | "kill-user" | "lock-session" | "unlock-session" | "activate" => {
+            let code: u8 = 0
+            for n in names {
+                let o = Out.new()
+                let r = match verb {
+                    "terminate-session" => ("TerminateSession", "s"), "lock-session" => ("LockSession", "s"), "unlock-session" => ("UnlockSession", "s"), "activate" => ("ActivateSession", "s"), "kill-session" => ("KillSession", "ssi"), "terminate-user" => ("TerminateUser", "u"), _ => ("KillUser", "ui")
+                }
+                if r.1.starts_with("s") { o.text(n) } else { o.u32(if find_user(n) is .Some(u) { u.uid } else { 0xffff_fffe }) }
+                if r.1 == "ssi" { o.text("all") }
+                if r.1.ends_with("i") { o.u32(15) }
+                if call_bus("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", r.0, r.1, o) is .None { code = 1 }
+            }
+            code
+        }
+        _ => { complain("Unknown command verb '$verb'."); 1 }
+    }
+}
+
+priv fn dash(s: str) -> str { if s.len() > 0 { s.clone() } else { "-" } }
+priv fn yes_word(b: bool) -> str { if b { "yes" } else { "no" } }
+
+/// A list of facts under each other, the names to the right.
+priv fn facts_list(rows: Vec<(str, str)>) needs { Sys, std.os.Libc } {
+    let wide: u64 = 0
+    for r in rows { if r.1.len() > 0 { wide = std.num.max(wide, r.0.len()) } }
+    for r in rows { if r.1.len() > 0 { say("${" ".repeat(wide - r.0.len() + 1)}${r.0}: ${r.1}\n") } }
+}
+
+priv fn fact(all: Vec<(str, str, str)>, k: str) -> str { for p in all { if p.0 == k { return p.2.clone() } }; "" }
+
+pub fn hostnamectl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let w = args.filter { a => !a.starts_with("-") }
+    let all = host_facts()
+    if w.len() == 0 || w[0] == "status" {
+        let k = virtual_kind()
+        facts_list([("Static hostname", fact(all, "StaticHostname")), ("Pretty hostname", fact(all, "PrettyHostname")), ("Transient hostname", if fact(all, "HostnameSource") == "transient" { fact(all, "Hostname") } else { "" }), ("Icon name", fact(all, "IconName")), ("Chassis", fact(all, "Chassis")), ("Deployment", fact(all, "Deployment")), ("Location", fact(all, "Location")), ("Machine ID", fact(all, "MachineID")), ("Boot ID", fact(all, "BootID")), ("Virtualization", if k.0 != "none" { k.1.clone() } else { "" }), ("Operating System", fact(all, "OperatingSystemPrettyName")), ("Kernel", "Linux ${fact(all, "KernelRelease")}"), ("Architecture", "x86-64"), ("Hardware Vendor", fact(all, "HardwareVendor")), ("Hardware Model", fact(all, "HardwareModel")), ("Firmware Version", fact(all, "FirmwareVersion"))])
+        return 0
+    }
+    let why = match w[0] {
+        "hostname" => if w.len() < 2 { say("${fact(all, "Hostname")}\n"); "" } else { set_host(w[1]) }
+        "set-hostname" => if w.len() < 2 { "Too few arguments." } else { set_host(w[1]) }
+        "icon-name" | "chassis" | "deployment" | "location" => {
+            let key = match w[0] { "icon-name" => "IconName", "chassis" => "Chassis", "deployment" => "Deployment", _ => "Location" }
+            if w.len() < 2 { say("${fact(all, key)}\n"); "" } else { set_line("/etc/machine-info", match w[0] { "icon-name" => "ICON_NAME", "chassis" => "CHASSIS", "deployment" => "DEPLOYMENT", _ => "LOCATION" }, w[1]) }
+        }
+        _ => "Unknown command verb '${w[0]}'."
+    }
+    if why.len() > 0 { complain(why); 1 } else { 0 }
+}
+
+pub fn timedatectl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let props: Vec<str> = []
+    let w: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() { if args[i] == "-p" && i + 1 < args.len() { props.push(args[i + 1].clone()); i += 2; continue }; if after(args[i], "--property=") is .Some(p) { props.push(p) } else if !args[i].starts_with("-") { w.push(args[i].clone()) }; i += 1 }
+    let verb = if w.len() > 0 { w[0].clone() } else { "status" }
+    let all = time_facts()
+    if verb == "show" {
+        for p in all { if props.len() > 0 && !has(props, p.0) { continue }; let v = if p.1 == "b" { yes_word(p.2 == "1") } else if p.1 == "t" { show_time(number(p.2) ?? 0) } else { p.2.clone() }; say(if has(args, "--value") { "$v\n" } else { "${p.0}=$v\n" }) }
+        return 0
+    }
+    if verb == "status" {
+        let now = wall()
+        let u = stamp(now)
+        let names: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        let shift = zone_shift(now / SEC)
+        let z = if shift < 0 { "-" } else { "+" }
+        let a = (if shift < 0 { 0 - shift } else { shift }).to_u64()
+        let b = std.bytes.Bytes.new()
+        pad(mut b, a / 3600, 2)
+        pad(mut b, a / 60 % 60, 2)
+        facts_list([("Local time", show_time(now)), ("Universal time", "${names[(now / SEC / 86400 + 3) % 7]} ${u[0..10].clone()} ${u[11..19].clone()} UTC"), ("RTC time", show_time(number(fact(all, "RTCTimeUSec")) ?? 0)), ("Time zone", "${zone()} ($z${std.text.from_utf8_lossy(b)})"), ("System clock synchronized", yes_word(fact(all, "NTPSynchronized") == "1")), ("NTP service", if fact(all, "CanNTP") != "1" { "n/a" } else if fact(all, "NTP") == "1" { "active" } else { "inactive" }), ("RTC in local TZ", "no")])
+        return 0
+    }
+    if verb == "list-timezones" { say("${join(zones(), "\n")}\n"); return 0 }
+    if w.len() < 2 { complain("Too few arguments."); return 1 }
+    let why = match verb {
+        "set-timezone" => set_zone(w[1])
+        "set-time" => if moment(join(w.slice(1, w.len()), " ")) is .Some(t) { set_time(t) } else { "Failed to parse time specification '${w[1]}'" }
+        "set-ntp" => set_sync(yes_no(w[1]) ?? false, "/run/bsys")
+        "set-local-rtc" => if yes_no(w[1]) ?? false { "bsys keeps the hardware clock in UTC" } else { "" }
+        _ => "Unknown command verb '$verb'."
+    }
+    if why.len() > 0 { complain(why); 1 } else { 0 }
+}
+
+pub fn localectl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let w = args.filter { a => !a.starts_with("-") }
+    let all = locale_facts()
+    if w.len() == 0 || w[0] == "status" { facts_list([("System Locale", if fact(all, "Locale").len() > 0 { fact(all, "Locale") } else { "(unset)" }), ("X11 Layout", if fact(all, "X11Layout").len() > 0 { fact(all, "X11Layout") } else { "(unset)" }), ("X11 Model", fact(all, "X11Model")), ("X11 Variant", fact(all, "X11Variant"))]); return 0 }
+    if w[0] == "set-locale" && w.len() > 1 { let l: Vec<str> = [if x.contains("=") { x.clone() } else { "LANG=$x" } for x in w.slice(1, w.len())]; let why = set_locale(l); if why.len() > 0 { complain(why); return 1 }; return 0 }
+    if w[0] == "list-locales" { return if run_program(["locale", "-a"]) == 0 { 0 } else { 1 } }
+    complain("bsys does not have `${w[0]}` yet")
+    1
+}
+
+/// `systemd-cat [-t NAME] [-p PRIORITY] [PROGRAM ARGUMENTS...]`: its output goes to the log.
+pub fn cat_to_log(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let name = ""
+    let prio = "6"
+    let i: u64 = 0
+    while i < args.len() && args[i].starts_with("-") {
+        let v = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if args[i] == "-t" || args[i] == "--identifier" { name = v; i += 2 } else if args[i] == "-p" || args[i] == "--priority" { prio = v; i += 2 } else if after(args[i], "--identifier=") is .Some(x) { name = x; i += 1 } else if after(args[i], "--priority=") is .Some(x) { prio = x; i += 1 } else { i += 1 }
+    }
+    let ends: [i32; 2] = [0, -1]
+    let pid: i64 = -1
+    if i < args.len() {
+        if name.len() == 0 { name = base_of(args[i]) }
+        if Sys.c_pipe2(mut ends, 0) != 0 { return 1 }
+        let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
+        let at = Sys.c_addr64(mut a, b"\0", 0)
+        pid = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+        if pid == 0 {
+            let _ = Sys.c_dup2(ends[1], 1)
+            let _ = Sys.c_dup2(ends[1], 2)
+            close(ends[0])
+            close(ends[1])
+            Sys.c_exit(run_program(args.slice(i, args.len())))
+        }
+        close(ends[1])
+        if pid < 0 || a[4].black_box() != 17 { return 1 }
+    }
+    if name.len() == 0 { name = "cat" }
+    let fd: i32 = try { Sys.c_socket(1, 2 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+    let a = unix_address("/run/systemd/journal/socket")
+    if fd < 0 || !(try { Sys.c_connect(fd, a.view_of(), a.len().to_u32())? == 0 } catch { std.os.Errno { .. } => false }) { complain("Failed to connect to the log"); return 1 }
+    let rest = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.zeroed(16384)
+    loop {
+        let n = read(ends[0], mut part.slice_mut(0, 16384))
+        if n > 0 { rest.push_bytes(part.view_range(0, n.to_u64())) } else if rest.len() > 0 && rest.byte(rest.len() - 1) != '\n' { rest.push_byte('\n') }
+        loop {
+            let e = std.bytes.find_byte(rest, 0, rest.len(), '\n')
+            if e >= rest.len() { break }
+            let _ = write(fd, "PRIORITY=$prio\nSYSLOG_IDENTIFIER=$name\nMESSAGE=${std.text.from_utf8_lossy(rest.view_range(0, e))}\n")
+            rest.consume(e + 1)
+            continue()
+        }
+        if n <= 0 { break }
+        continue()
+    }
+    if pid > 0 { let st: i32 = 0; let _ = Sys.c_waitpid(pid.to_i32(), mut st, 0); return (st >> 8 & 0xff).to_u8() }
+    0
 }

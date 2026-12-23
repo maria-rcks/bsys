@@ -1,0 +1,655 @@
+/// Logins, as `org.freedesktop.login1`: who is logged in, their folders and services, and who may
+/// turn the machine off. The files in /run/systemd are what `libsystemd` reads, so they look as it
+/// expects; and a new `bsys bus` finds everything in them after a crash.
+namespace bsys
+
+const LOGIN: str = "org.freedesktop.login1.Manager"
+const LOGIN_TOP: str = "/org/freedesktop/login1"
+
+/// A login. Its program holds one end of a pipe; when that closes, the login is over.
+struct Session {
+    id: str, uid: u32, user: str, leader: u32, kind: str, class: str, service: str, desktop: str, seat: str, vt: u32, tty: str, display: str, remote: bool, remote_user: str, remote_host: str
+    scope: str, end: i32, closing: bool, wall_: u64, mono_: u64, audit: u32, idle: bool, locked: bool
+}
+
+/// Somebody who waits for a login to be ready.
+struct Coming { serial: u32, sender: str, id: str, jobs: Vec<u32>, write_end: i32, by: u64 }
+
+/// A lock against turning the machine off or to sleep.
+struct Hold { what: str, who: str, why: str, mode: str, uid: u32, pid: u32, end: i32, name: str }
+
+pub struct Logins { list: Vec<Session> = [], coming: Vec<Coming> = [], holds: Vec<Hold> = [], leaving: Map<u32, u64> = Map.new(), count: u64 = 0, going: bool = false, wall_text: str = "" }
+
+fn Logins.find(l: Logins, id: str) -> Option<u64> { l.list.find_index({ s => s.id == id }) }
+
+/// The files whose other end says that somebody is gone.
+fn Logins.ends(l: Logins) -> Vec<i32> { let out: Vec<i32> = []; for s in l.list { if s.end >= 0 { out.push(s.end) } }; for h in l.holds { out.push(h.end) }; out }
+
+fn Logins.wait_ms(l: Logins) -> i32 { if l.leaving.len() > 0 || l.coming.len() > 0 { 500 } else { -1 } }
+
+priv fn session_path(id: str) -> str { "$LOGIN_TOP/session/${path_part(id)}" }
+priv fn user_path(uid: u32) -> str { "$LOGIN_TOP/user/_$uid" }
+
+/// Classes of logins that come with the user's own services.
+priv fn has_services(class: str) -> bool { class == "user" || class == "user-early" || class == "greeter" || class == "lock-screen" || class == "background" }
+
+priv fn is_open(end: i32) -> bool needs { Sys } {
+    if end < 0 { return false }
+    let set: [u32; 2] = [end.to_u32(), 1]
+    // Hung up: nobody holds the other end anymore.
+    !(Sys.c_poll(mut set, 1, 0) > 0 && set[1] >> 16 & 0x10 != 0)
+}
+
+/// Finds the logins of before a crash.
+fn Bus.load_logins(mut b: Bus) needs { Sys, std.os.Libc } {
+    for d in ["sessions", "users", "seats", "inhibit"] { let _ = mkdirs("/run/systemd/$d", 493) }
+    if virtual_kind().0 != "container" {
+        let _ = replace_file("/run/systemd/seats/seat0", "# This is private data. Do not parse.\nIS_SEAT0=1\nCAN_MULTI_SESSION=1\nCAN_TTY=1\nCAN_GRAPHICAL=${if exists("/dev/dri/card0") { "1" } else { "0" }}\n", 420, false)
+    }
+    for n in list("/run/systemd/sessions") {
+        if n.ends_with(".ref") || n.starts_with(".") { continue }
+        let v: Vec<str> = []
+        read_env(read_text("/run/systemd/sessions/$n") ?? "", mut v)
+        let uid = number(value_of(v, "UID")) ?? continue
+        b.l.list.push(Session {
+            id: n.clone(), uid: uid.to_u32(), user: value_of(v, "USER"), leader: (number(value_of(v, "LEADER")) ?? 0).to_u32(), kind: value_of(v, "TYPE"), class: value_of(v, "CLASS"), service: value_of(v, "SERVICE"), desktop: value_of(v, "DESKTOP"), seat: value_of(v, "SEAT")
+            vt: (number(value_of(v, "VTNR")) ?? 0).to_u32(), tty: value_of(v, "TTY"), display: value_of(v, "DISPLAY"), remote: value_of(v, "REMOTE") == "1", remote_user: value_of(v, "REMOTE_USER"), remote_host: value_of(v, "REMOTE_HOST"), scope: value_of(v, "SCOPE")
+            end: open("/run/systemd/sessions/$n.ref", O_RDONLY | O_NONBLOCK, 0), closing: value_of(v, "STATE") == "closing", wall_: number(value_of(v, "REALTIME")) ?? 0, mono_: number(value_of(v, "MONOTONIC")) ?? 0, audit: (number(value_of(v, "AUDIT")) ?? 0).to_u32(), idle: false, locked: false
+        })
+        if after(n, "c") is .Some(k) && number(k) is .Some(c) { b.l.count = std.num.max(b.l.count, c) }
+    }
+    // Users whose services run without a login.
+    if !exists("/run/systemd/lingered") {
+        let _ = replace_file("/run/systemd/lingered", "", 420, false)
+        for n in list("/var/lib/systemd/linger") { if find_user(n) is .Some(u) { b.start_services(u.uid) } }
+    }
+}
+
+priv fn lingers(name: str) -> bool needs { Sys } { exists("/var/lib/systemd/linger/$name") }
+
+fn Bus.start_services(mut b: Bus, uid: u32) -> Vec<u32> needs { Sys, std.os.Libc } {
+    let a = "user-runtime-dir@$uid.service"
+    let c = "user@$uid.service"
+    [b.begin(a, ["start", a.clone()]), b.begin(c, ["start", c.clone()])]
+}
+
+fn Bus.state_of(b: Bus, i: u64) -> str { if b.l.list[i].closing { "closing" } else { "active" } }
+
+fn Bus.save_session(b: Bus, i: u64) needs { Sys, std.os.Libc } {
+    let s: view Session = b.l.list[i]
+    let t = "# This is private data. Do not parse.\nUID=${s.uid}\nUSER=${s.user}\nACTIVE=${if s.closing { "0" } else { "1" }}\nIS_DISPLAY=${if b.display_of(s.uid) == s.id { "1" } else { "0" }}\nSTATE=${b.state_of(i)}\nREMOTE=${if s.remote { "1" } else { "0" }}\nTYPE=${s.kind}\nORIGINAL_TYPE=${s.kind}\nCLASS=${s.class}\n"
+    for p in [("SCOPE", s.scope.clone()), ("FIFO", "/run/systemd/sessions/${s.id}.ref"), ("SEAT", s.seat.clone()), ("TTY", s.tty.clone()), ("DISPLAY", s.display.clone()), ("REMOTE_HOST", s.remote_host.clone()), ("REMOTE_USER", s.remote_user.clone()), ("SERVICE", s.service.clone()), ("DESKTOP", s.desktop.clone())] { if p.1.len() > 0 { t.push("${p.0}=${p.1.replace("\n", " ")}\n") } }
+    if s.vt > 0 { t.push("VTNR=${s.vt}\n") }
+    t.push("POSITION=0\nLEADER=${s.leader}\n")
+    if s.audit > 0 { t.push("AUDIT=${s.audit}\n") }
+    t.push("REALTIME=${s.wall_}\nMONOTONIC=${s.mono_}\n")
+    let _ = replace_file("/run/systemd/sessions/${s.id}", t, 420, false)
+}
+
+/// The login that stands for a user, when somebody asks for one.
+fn Bus.display_of(b: Bus, uid: u32) -> str {
+    for s in b.l.list { if s.uid == uid && s.class == "user" && !s.closing && s.kind != "tty" && s.kind != "unspecified" { return s.id.clone() } }
+    for s in b.l.list { if s.uid == uid && s.class == "user" && !s.closing { return s.id.clone() } }
+    ""
+}
+
+fn Bus.save_user(b: Bus, uid: u32) needs { Sys, std.os.Libc } {
+    let all: Vec<str> = []
+    let on: Vec<str> = []
+    let first: u64 = 0
+    let name = ""
+    for s in b.l.list { if s.uid == uid { all.push(s.id.clone()); if !s.closing { on.push(s.id.clone()) }; name = s.user.clone(); if first == 0 || s.wall_ < first { first = s.wall_ } } }
+    let path = "/run/systemd/users/$uid"
+    if name.len() == 0 {
+        let w = find_user("$uid")
+        if w is .Some(u) && lingers(u.name) { name = u.name.clone() } else { if exists(path) { let _ = unlink(path) }; return }
+    }
+    let t = "# This is private data. Do not parse.\nNAME=$name\nSTATE=${if on.len() > 0 { "active" } else if all.len() > 0 { "closing" } else { "lingering" }}\nSTOPPING=no\nGC_MODE=pin\nRUNTIME=/run/user/$uid\n"
+    let d = b.display_of(uid)
+    if d.len() > 0 { t.push("DISPLAY=$d\n") }
+    t.push("REALTIME=$first\nSESSIONS=${join(all, " ")}\nSEATS=\nACTIVE_SESSIONS=${join(on, " ")}\nONLINE_SESSIONS=${join(on, " ")}\nACTIVE_SEATS=\nONLINE_SEATS=\n")
+    let _ = replace_file(path, t, 420, false)
+}
+
+fn Bus.signal(mut b: Bus, member: str, sig: str, o: Out) needs { Sys, std.os.Libc } { b.send(4, 0, "", LOGIN_TOP, LOGIN, member, sig, o.b) }
+
+/// PAM asks for a login when somebody comes in.
+fn Bus.create(mut b: Bus, m: Msg) needs { Sys, std.os.Libc } {
+    let by_file = m.member == "CreateSessionWithPIDFD"
+    if b.user_of(m) != .Some(0) { b.refuse(m, "org.freedesktop.DBus.Error.AccessDenied", "Only root may make logins."); return }
+    let d: [u8] = m.body
+    let s = Spot { at: 0 }
+    let uid = s.u32(d) ?? return
+    let pid = s.u32(d) ?? return
+    if by_file {
+        pid = 0
+        for l in (read_text("/proc/self/fdinfo/${m.file}") ?? "").split("\n") { if after(l, "Pid:") is .Some(p) && number(p.trim()) is .Some(n) { pid = n.to_u32() } }
+        close(m.file)
+    }
+    let t: Vec<str> = []
+    for _ in 0..5 { t.push(s.text(d) ?? return) }
+    let vt = s.u32(d) ?? 0
+    let tty = s.text(d) ?? ""
+    let display = s.text(d) ?? ""
+    let remote = (s.u32(d) ?? 0) == 1
+    let remote_user = s.text(d) ?? ""
+    let remote_host = s.text(d) ?? ""
+    let who = find_user("$uid")
+    if pid == 0 || who is .None { b.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs", "There is no such user or process."); return }
+    let class = if t[2].len() > 0 { t[2].clone() } else { "user" }
+    // A login inside a login is part of the first one.
+    let at = read_text("/proc/$pid/cgroup") ?? ""
+    if class != "manager" && class != "manager-early" && (at.contains("/session-") || at.contains("/user@")) { b.refuse(m, "org.freedesktop.login1.SessionBusy", "Already running in a session or user slice"); return }
+    let audit: u32 = 0
+    if number((read_text("/proc/$pid/sessionid") ?? "").trim()) is .Some(n) && n > 0 && n < 0xffff_ffff { audit = n.to_u32() }
+    let id = "$audit"
+    if audit == 0 || b.l.find(id) is .Some(_) { b.l.count += 1; id = "c${b.l.count}"; while b.l.find(id) is .Some(_) { b.l.count += 1; id = "c${b.l.count}" } }
+    let ref_ = "/run/systemd/sessions/$id.ref"
+    if exists(ref_) { let _ = unlink(ref_) }
+    let _ = try Sys.c_mkfifo(cstr(ref_).view_of(), 384)
+    let end = open(ref_, O_RDONLY | O_NONBLOCK, 0)
+    let theirs = open(ref_, O_WRONLY | O_NONBLOCK, 0)
+    if end < 0 || theirs < 0 { b.refuse(m, "org.freedesktop.DBus.Error.Failed", "$ref_ can't be made."); return }
+    let name = if who is .Some(w) { w.name.clone() } else { "$uid" }
+    let manager_ = class == "manager" || class == "manager-early"
+    let new_user = b.l.list.find_index({ q => q.uid == uid }) is .None && !lingers(name)
+    let scope = if manager_ { "" } else { "session-$id.scope" }
+    b.l.list.push(Session {
+        id: id.clone(), uid, user: name.clone(), leader: pid, kind: if t[1].len() > 0 { t[1].clone() } else { "unspecified" }, class: class.clone(), service: t[0].clone(), desktop: t[3].clone(), seat: if t[4].len() == 0 && vt > 0 { "seat0" } else { t[4].clone() }, vt, tty, display, remote, remote_user, remote_host
+        scope: scope.clone(), end, closing: false, wall_: wall(), mono_: mono(), audit, idle: false, locked: false
+    })
+    let _ = b.l.leaving.remove(uid)
+    let jobs: Vec<u32> = []
+    if has_services(class) { jobs = b.start_services(uid) }
+    if scope.len() > 0 { jobs.push(b.begin(scope, ["scope", scope.clone(), "user-$uid.slice", "Session $id of User $name", "", "$pid"])) }
+    b.save_session(b.l.list.len() - 1)
+    b.save_user(uid)
+    if new_user { let o = Out.new(); o.u32(uid); o.text(user_path(uid)); b.signal("UserNew", "uo", o) }
+    let o = Out.new()
+    o.text(id)
+    o.text(session_path(id))
+    b.signal("SessionNew", "so", o)
+    b.l.coming.push(Coming { serial: m.serial, sender: m.sender.clone(), id: move id, jobs: move jobs, write_end: theirs, by: mono() + 60 * SEC })
+    b.let_in()
+}
+
+/// Answers those whose login is ready.
+fn Bus.let_in(mut b: Bus) needs { Sys, std.os.Libc } {
+    let k: u64 = 0
+    while k < b.l.coming.len() {
+        if b.l.coming[k].jobs.len() > 0 && mono() < b.l.coming[k].by { k += 1; continue }
+        let c = b.l.coming.remove(k) ?? return
+        let i = b.l.find(c.id) ?? { close(c.write_end); continue }
+        let s = b.l.list[i].clone()
+        let o = Out.new()
+        o.text(s.id)
+        o.text(session_path(s.id))
+        o.text("/run/user/${s.uid}")
+        o.u32(0)
+        o.u32(s.uid)
+        o.text(s.seat)
+        o.u32(s.vt)
+        o.u32(0)
+        b.serial = b.serial.wrapping_add(1)
+        let _ = send_file(b.fd, message_with_file(b.serial, c.serial, c.sender, "soshusub", o.b), c.write_end)
+        close(c.write_end)
+    }
+}
+
+fn Bus.job_done(mut b: Bus, job: u32) needs { Sys, std.os.Libc } {
+    for k in 0..b.l.coming.len() { let left = b.l.coming[k].jobs.filter { j => j != job }; b.l.coming[k].jobs = move left }
+    b.let_in()
+}
+
+/// The login's program is gone. What it started may go on, and then the login lingers on with it.
+fn Bus.close_session(mut b: Bus, i: u64) needs { Sys, std.os.Libc } {
+    if b.l.list[i].closing { return }
+    b.l.list[i].closing = true
+    close(b.l.list[i].end)
+    b.l.list[i].end = -1
+    let _ = unlink("/run/systemd/sessions/${b.l.list[i].id}.ref")
+    if b.l.list[i].scope.len() == 0 { b.forget_session(i); return }
+    b.save_session(i)
+    b.save_user(b.l.list[i].uid)
+    // Its group may be empty already.
+    let gone = if b.unit(b.l.list[i].scope) is .Some(p) { let a = p.get("ActiveState"); a == "inactive" || a == "failed" } else { false }
+    if gone { b.forget_session(i) }
+}
+
+fn Bus.forget_session(mut b: Bus, i: u64) needs { Sys, std.os.Libc } {
+    let s = b.l.list.remove(i) ?? return
+    close(s.end)
+    for p in ["/run/systemd/sessions/${s.id}", "/run/systemd/sessions/${s.id}.ref"] { if exists(p) { let _ = unlink(p) } }
+    let o = Out.new()
+    o.text(s.id)
+    o.text(session_path(s.id))
+    b.signal("SessionRemoved", "so", o)
+    b.save_user(s.uid)
+    // The user's own services end a while after the last login, in case somebody comes back.
+    let left = b.l.list.find_index({ q => q.uid == s.uid && q.class != "manager" && q.class != "manager-early" && q.class != "background-light" })
+    if left is .None && s.class != "manager" && s.class != "manager-early" && !lingers(s.user) { b.l.leaving.insert(s.uid, mono() + 10 * SEC) }
+}
+
+fn Bus.unit_changed(mut b: Bus, unit: str, state: str) needs { Sys, std.os.Libc } {
+    if state != "inactive" && state != "failed" { return }
+    if b.l.list.find_index({ s => s.scope == unit }) is .Some(i) { b.forget_session(i) }
+}
+
+fn Bus.look_at_logins(mut b: Bus) needs { Sys, std.os.Libc } {
+    let i: u64 = 0
+    while i < b.l.list.len() {
+        let n = b.l.list.len()
+        if !b.l.list[i].closing && !is_open(b.l.list[i].end) { b.close_session(i) }
+        if b.l.list.len() == n { i += 1 }
+    }
+    let k: u64 = 0
+    let had = b.l.holds.len()
+    while k < b.l.holds.len() { if is_open(b.l.holds[k].end) { k += 1 } else { let h = b.l.holds.remove(k) ?? break; close(h.end); let _ = unlink("/run/systemd/inhibit/${h.name}"); let _ = unlink("/run/systemd/inhibit/${h.name}.ref") } }
+    if had != k { b.save_holds() }
+    b.let_in()
+    if b.l.leaving.len() == 0 { return }
+    let now = mono()
+    for uid in b.l.leaving.keys() {
+        if (b.l.leaving.lookup(uid) ?? 0) > now { continue }
+        let _ = b.l.leaving.remove(uid)
+        for u in ["user@$uid.service", "user-runtime-dir@$uid.service"] { let _ = b.begin(u, ["stop", u.clone()]) }
+        let o = Out.new()
+        o.u32(uid)
+        o.text(user_path(uid))
+        b.signal("UserRemoved", "uo", o)
+    }
+}
+
+// Locks against a shutdown
+
+/// The manager looks here before it turns the machine off: how many want a moment first.
+fn Bus.save_holds(b: Bus) needs { Sys, std.os.Libc } {
+    let n: u64 = 0
+    for h in b.l.holds { if h.mode == "delay" && has(h.what.split(":"), "shutdown") { n += 1 } }
+    let _ = replace_file("${b.run}/delay", "$n", 420, false)
+}
+
+fn Bus.tell_shutdown(mut b: Bus, on: bool) needs { Sys, std.os.Libc } {
+    b.l.going = on
+    let o = Out.new()
+    o.u32(if on { 1 } else { 0 })
+    b.signal("PrepareForShutdown", "b", o)
+}
+
+fn Bus.held(b: Bus, what: str, mode: str) -> str {
+    let out: Vec<str> = []
+    for h in b.l.holds { if h.mode == mode { for w in h.what.split(":") { if what.len() == 0 || w == what { add_new(mut out, w) } } } }
+    join(out, ":")
+}
+
+fn Bus.inhibit(mut b: Bus, m: Msg) needs { Sys, std.os.Libc } {
+    let d: [u8] = m.body
+    let s = Spot { at: 0 }
+    let t: Vec<str> = []
+    for _ in 0..4 { t.push(s.text(d) ?? return) }
+    let uid = b.user_of(m) ?? return
+    for w in t[0].split(":") { if !has(["shutdown", "sleep", "idle", "handle-power-key", "handle-suspend-key", "handle-hibernate-key", "handle-lid-switch", "handle-reboot-key"], w) { b.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs", "Nothing is called '$w' here."); return } }
+    if t[3] != "block" && t[3] != "delay" && t[3] != "block-weak" { b.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs", "The mode is block or delay."); return }
+    if b.l.going { b.refuse(m, "org.freedesktop.login1.OperationInProgress", "The machine is stopping."); return }
+    if uid != 0 && t[3] == "block" && !b.is_here(uid) { b.refuse(m, "org.freedesktop.DBus.Error.AccessDenied", "Only root, and who sits at the machine, may hold it up."); return }
+    b.l.count += 1
+    let name = "${b.l.count}"
+    let p = "/run/systemd/inhibit/$name"
+    let _ = try Sys.c_mkfifo(cstr("$p.ref").view_of(), 384)
+    let end = open("$p.ref", O_RDONLY | O_NONBLOCK, 0)
+    let theirs = open("$p.ref", O_WRONLY | O_NONBLOCK, 0)
+    if end < 0 || theirs < 0 { close(end); close(theirs); b.refuse(m, "org.freedesktop.DBus.Error.Failed", "$p can't be made."); return }
+    let _ = replace_file(p, "# This is private data. Do not parse.\nWHAT=${t[0]}\nMODE=${t[3]}\nUID=$uid\nPID=0\nWHO=${t[1].replace("\n", " ")}\nWHY=${t[2].replace("\n", " ")}\nFIFO=$p.ref\n", 420, false)
+    b.l.holds.push(Hold { what: t[0].clone(), who: t[1].clone(), why: t[2].clone(), mode: t[3].clone(), uid, pid: 0, end, name })
+    b.save_holds()
+    let o = Out.new()
+    o.u32(0)
+    b.serial = b.serial.wrapping_add(1)
+    let _ = send_file(b.fd, message_with_file(b.serial, m.serial, m.sender, "h", o.b), theirs)
+    close(theirs)
+}
+
+/// Whether a user has a login at the machine itself.
+fn Bus.is_here(b: Bus, uid: u32) -> bool { for s in b.l.list { if s.uid == uid && !s.remote && !s.closing && s.class == "user" && s.seat.len() > 0 { return true } }; false }
+
+// Calls
+
+fn Bus.login_call(mut b: Bus, m: Msg) needs { Sys, std.os.Libc, std.sys.Env } {
+    let d: [u8] = m.body
+    let s = Spot { at: 0 }
+    let o = Out.new()
+    if m.iface == "org.freedesktop.DBus.Introspectable" { o.text("<node><interface name=\"$LOGIN\"/></node>"); b.answer(m, "s", o); return }
+    if m.iface == "org.freedesktop.DBus.Properties" { b.login_property(m); return }
+    // A login or user can be named by its own path, or in the message.
+    let part = after(m.path, "$LOGIN_TOP/session/") ?? ""
+    let here = if part == "auto" || part == "self" { b.session_of_sender(m) } else { from_path_part(part) }
+    let user_here = after(m.path, "$LOGIN_TOP/user/_") ?? ""
+    match m.member {
+        "CreateSession" | "CreateSessionWithPIDFD" => b.create(m)
+        "ReleaseSession" => {
+            let id = s.text(d) ?? ""
+            if b.user_of(m) == .Some(0) && b.l.find(id) is .Some(i) { b.close_session(i) }
+            b.answer(m, "", o)
+        }
+        "Inhibit" => b.inhibit(m)
+        "ListInhibitors" => { let a = o.open(8); for h in b.l.holds { o.align(8); for w in [h.what.clone(), h.who.clone(), h.why.clone(), h.mode.clone()] { o.text(w) }; o.u32(h.uid); o.u32(h.pid) }; o.close(a); b.answer(m, "a(ssssuu)", o) }
+        "ListSessions" => { let a = o.open(8); for q in b.l.list { o.align(8); o.text(q.id); o.u32(q.uid); o.text(q.user); o.text(q.seat); o.text(session_path(q.id)) }; o.close(a); b.answer(m, "a(susso)", o) }
+        "ListSessionsEx" => { let a = o.open(8); for q in b.l.list { o.align(8); o.text(q.id); o.u32(q.uid); o.text(q.user); o.text(q.seat); o.u32(q.leader); o.text(q.class); o.text(q.tty); o.u32(0); o.u64(0); o.text(session_path(q.id)) }; o.close(a); b.answer(m, "a(sussussbto)", o) }
+        "ListUsers" => { let a = o.open(8); for u in b.users() { o.align(8); o.u32(u); o.text(if find_user("$u") is .Some(w) { w.name } else { "$u" }); o.text(user_path(u)) }; o.close(a); b.answer(m, "a(uso)", o) }
+        "ListSeats" => { let a = o.open(8); o.align(8); o.text("seat0"); o.text("$LOGIN_TOP/seat/seat0"); o.close(a); b.answer(m, "a(so)", o) }
+        "GetSeat" => { o.text("$LOGIN_TOP/seat/seat0"); b.answer(m, "o", o) }
+        "GetSession" => { let id = s.text(d) ?? ""; if id.len() == 0 || id == "auto" || id == "self" { id = b.session_of_sender(m) }; if b.l.find(id) is .None { b.refuse(m, "org.freedesktop.login1.NoSuchSession", "No session '$id' known"); return }; o.text(session_path(id)); b.answer(m, "o", o) }
+        "GetSessionByPID" => { let id = session_of((s.u32(d) ?? 0).to_u64()); if b.l.find(id) is .None { b.refuse(m, "org.freedesktop.login1.NoSessionForPID", "That process belongs to no session"); return }; o.text(session_path(id)); b.answer(m, "o", o) }
+        "GetUser" => { let u = s.u32(d) ?? 0; if !b.users().contains(u) { b.refuse(m, "org.freedesktop.login1.NoSuchUser", "User ID $u is not logged in or lingering"); return }; o.text(user_path(u)); b.answer(m, "o", o) }
+        "GetUserByPID" => { let i = info("/proc/${s.u32(d) ?? 0}"); let u: u32 = if i is .Some(x) { x.uid } else { 0xffff_ffff }; if !b.users().contains(u) { b.refuse(m, "org.freedesktop.login1.NoUserForPID", "That process belongs to no user who is logged in"); return }; o.text(user_path(u)); b.answer(m, "o", o) }
+        "SetUserLinger" => {
+            let u = s.u32(d) ?? 0
+            let on = (s.u32(d) ?? 0) == 1
+            let from = b.user_of(m) ?? 0xffff_ffff
+            if u == 0xffff_ffff { u = from }
+            let .Some(w) = find_user("$u") else { b.refuse(m, "org.freedesktop.login1.NoSuchUser", "There is no user $u"); return }
+            if from != 0 && from != u { b.refuse(m, "org.freedesktop.DBus.Error.AccessDenied", "Only root may do that for others."); return }
+            let _ = mkdirs("/var/lib/systemd/linger", 493)
+            if on { let _ = replace_file("/var/lib/systemd/linger/${w.name}", "", 420, true); let _ = b.l.leaving.remove(u); let _ = b.start_services(u) } else {
+                let _ = unlink("/var/lib/systemd/linger/${w.name}")
+                if b.l.list.find_index({ q => q.uid == u && has_services(q.class) }) is .None { b.l.leaving.insert(u, mono()) }
+            }
+            b.save_user(u)
+            b.answer(m, "", o)
+        }
+        "KillSession" | "TerminateSession" | "Terminate" | "Kill" | "LockSession" | "UnlockSession" | "Lock" | "Unlock" | "ActivateSession" | "Activate" | "SetIdleHint" | "SetLockedHint" | "SetType" | "SetClass" | "SetDisplay" => {
+            let id = if here.len() > 0 { here } else { let t = s.text(d) ?? ""; if t.len() == 0 { b.session_of_sender(m) } else { t } }
+            let .Some(i) = b.l.find(id) else { b.refuse(m, "org.freedesktop.login1.NoSuchSession", "No session '$id' known"); return }
+            let from = b.user_of(m) ?? 0xffff_ffff
+            if from != 0 && from != b.l.list[i].uid { b.refuse(m, "org.freedesktop.DBus.Error.AccessDenied", "That login belongs to somebody else."); return }
+            match m.member {
+                "KillSession" | "Kill" => { let whom = s.text(d) ?? "all"; let sig = s.u32(d) ?? 15; if whom == "leader" { let _ = send(b.l.list[i].leader.to_i32(), sig.to_i32()) } else { let _ = ask(b.run, "kill", ["$sig", "all", b.l.list[i].scope.clone()]) } }
+                "TerminateSession" | "Terminate" => { let u = b.l.list[i].scope.clone(); if u.len() > 0 { let _ = b.begin(u, ["stop", u.clone()]) } else { let _ = send(b.l.list[i].leader.to_i32(), 15) } }
+                "SetIdleHint" => b.l.list[i].idle = (s.u32(d) ?? 0) == 1
+                "SetLockedHint" => b.l.list[i].locked = (s.u32(d) ?? 0) == 1
+                "SetType" => { b.l.list[i].kind = s.text(d) ?? "tty"; b.save_session(i) }
+                "SetClass" => { b.l.list[i].class = s.text(d) ?? "user"; b.save_session(i) }
+                "SetDisplay" => { b.l.list[i].display = s.text(d) ?? ""; b.save_session(i) }
+                "LockSession" | "Lock" | "UnlockSession" | "Unlock" => b.send(4, 0, "", session_path(id), "org.freedesktop.login1.Session", if m.member.starts_with("Lock") { "Lock" } else { "Unlock" }, "", o.b)
+                _ => ()
+            }
+            b.answer(m, "", o)
+        }
+        "TerminateUser" | "KillUser" => {
+            let u = if user_here.len() > 0 { (number(user_here) ?? 0).to_u32() } else { s.u32(d) ?? 0 }
+            if b.user_of(m) != .Some(0) { b.refuse(m, "org.freedesktop.DBus.Error.AccessDenied", "Only root may do that."); return }
+            for q in b.l.list.clone() { if q.uid == u && q.scope.len() > 0 { if m.member == "KillUser" { let _ = ask(b.run, "kill", ["${s.u32(d) ?? 15}", "all", q.scope.clone()]) } else { let _ = b.begin(q.scope, ["stop", q.scope.clone()]) } } }
+            b.answer(m, "", o)
+        }
+        "PowerOff" | "Reboot" | "Halt" | "PowerOffWithFlags" | "RebootWithFlags" | "HaltWithFlags" => {
+            let from = b.user_of(m) ?? 0xffff_ffff
+            if from != 0 && !b.is_here(from) { b.refuse(m, "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired", "Interactive authentication required."); return }
+            if from != 0 && b.held("shutdown", "block").len() > 0 { b.refuse(m, "org.freedesktop.login1.BlockedByInhibitorLock", "Somebody holds the machine up."); return }
+            b.answer(m, "", o)
+            let _ = ask(b.run, if m.member.starts_with("PowerOff") { "poweroff" } else if m.member.starts_with("Reboot") { "reboot" } else { "halt" }, [])
+        }
+        "CanPowerOff" | "CanReboot" | "CanHalt" => { let from = b.user_of(m) ?? 1; o.text(if from == 0 || b.is_here(from) { "yes" } else { "challenge" }); b.answer(m, "s", o) }
+        "CanSuspend" | "CanHibernate" | "CanHybridSleep" | "CanSuspendThenHibernate" | "CanSleep" | "CanRebootToFirmwareSetup" | "CanRebootToBootLoaderMenu" | "CanRebootToBootLoaderEntry" | "CanRebootParameter" => { o.text("na"); b.answer(m, "s", o) }
+        "SetWallMessage" => { b.l.wall_text = s.text(d) ?? ""; b.answer(m, "", o) }
+        "CancelScheduledShutdown" => { o.u32(0); b.answer(m, "b", o) }
+        "FlushDevices" | "LockSessions" | "UnlockSessions" => b.answer(m, "", o)
+        _ => b.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod", "bsys does not have ${m.member} yet.")
+    }
+}
+
+fn Bus.users(b: Bus) -> Vec<u32> needs { Sys, std.os.Libc } {
+    let out: Vec<u32> = []
+    for s in b.l.list { if !out.contains(s.uid) { out.push(s.uid) } }
+    for n in list("/var/lib/systemd/linger") { if find_user(n) is .Some(w) && !out.contains(w.uid) { out.push(w.uid) } }
+    out
+}
+
+/// The login a process belongs to, by its control group.
+pub fn session_of(pid: u64) -> str needs { Sys, std.os.Libc } {
+    for part in (read_text("/proc/$pid/cgroup") ?? "").trim().split("/") { if after(part, "session-") is .Some(r) && before(r, ".scope") is .Some(id) { return id } }
+    ""
+}
+
+fn Bus.session_of_sender(mut b: Bus, m: Msg) -> str needs { Sys, std.os.Libc } {
+    let o = Out.new()
+    o.text(m.sender)
+    let pid = b.ask_bus("GetConnectionUnixProcessID", o) ?? return ""
+    let id = session_of(pid.to_u64())
+    if id.len() > 0 { return id }
+    // A service of the user stands for the user's main login.
+    if b.user_of(m) is .Some(u) { b.display_of(u) } else { "" }
+}
+
+fn Bus.login_property(mut b: Bus, m: Msg) needs { Sys, std.os.Libc } {
+    let s = Spot { at: 0 }
+    let _ = s.text(m.body)
+    let one = if m.member == "Get" { s.text(m.body) ?? "" } else { "" }
+    if m.member == "Set" { let o = Out.new(); b.answer(m, "", o); return }
+    let all: Vec<(str, str, str)> = []
+    let id = after(m.path, "$LOGIN_TOP/session/") ?? ""
+    let uid = after(m.path, "$LOGIN_TOP/user/_") ?? ""
+    if id.len() > 0 {
+        id = if id == "auto" || id == "self" { b.session_of_sender(m) } else { from_path_part(id) }
+        let .Some(i) = b.l.find(id) else { b.refuse(m, "org.freedesktop.login1.NoSuchSession", "No session '$id' known"); return }
+        let q: view Session = b.l.list[i]
+        for p in [("Id", q.id.clone()), ("Name", q.user.clone()), ("TTY", q.tty.clone()), ("Display", q.display.clone()), ("RemoteHost", q.remote_host.clone()), ("RemoteUser", q.remote_user.clone()), ("Service", q.service.clone()), ("Desktop", q.desktop.clone()), ("Scope", q.scope.clone()), ("Type", q.kind.clone()), ("Class", q.class.clone()), ("State", b.state_of(i))] { all.push((p.0.clone(), "s", p.1.clone())) }
+        for p in [("VTNr", q.vt), ("Leader", q.leader), ("Audit", q.audit)] { all.push((p.0.clone(), "u", "${p.1}")) }
+        for p in [("Remote", q.remote), ("Active", !q.closing), ("IdleHint", q.idle), ("LockedHint", q.locked), ("CanIdle", true), ("CanLock", true)] { all.push((p.0.clone(), "b", if p.1 { "1" } else { "0" })) }
+        for p in [("Timestamp", q.wall_), ("TimestampMonotonic", q.mono_), ("IdleSinceHint", 0u64), ("IdleSinceHintMonotonic", 0)] { all.push((p.0.clone(), "t", "${p.1}")) }
+        all.push(("User", "(uo)", "${q.uid} ${user_path(q.uid)}"))
+        all.push(("Seat", "(so)", if q.seat.len() > 0 { "${q.seat} $LOGIN_TOP/seat/${q.seat}" } else { "" }))
+    } else if uid.len() > 0 {
+        let u = (number(uid) ?? 0xffff_ffff).to_u32()
+        let .Some(w) = find_user(uid) else { b.refuse(m, "org.freedesktop.login1.NoSuchUser", "User ID $uid is not logged in or lingering"); return }
+        let on = b.l.list.find_index({ q => q.uid == u && !q.closing })
+        let v = b.display_of(u)
+        for p in [("Name", w.name.clone()), ("RuntimePath", "/run/user/$u"), ("Service", "user@$u.service"), ("Slice", "user-$u.slice"), ("State", if on is .Some(_) { "active" } else if lingers(w.name) { "lingering" } else { "closing" })] { all.push((p.0.clone(), "s", p.1.clone())) }
+        all.push(("UID", "u", "$u"))
+        all.push(("GID", "u", "${w.gid}"))
+        all.push(("Linger", "b", if lingers(w.name) { "1" } else { "0" }))
+        all.push(("IdleHint", "b", "0"))
+        for k in ["Timestamp", "TimestampMonotonic", "IdleSinceHint", "IdleSinceHintMonotonic"] { all.push((k.clone(), "t", if on is .Some(i) && k == "Timestamp" { "${b.l.list[i].wall_}" } else if on is .Some(i) && k == "TimestampMonotonic" { "${b.l.list[i].mono_}" } else { "0" })) }
+        all.push(("Display", "(so)", if v.len() > 0 { "$v ${session_path(v)}" } else { "" }))
+        let list_ = ""
+        for q in b.l.list { if q.uid == u { list_.push("${q.id} ${session_path(q.id)} ") } }
+        all.push(("Sessions", "a(so)", list_))
+    } else if after(m.path, "$LOGIN_TOP/seat/") is .Some(_) {
+        all.push(("Id", "s", "seat0"))
+        for k in ["CanGraphical", "CanTTY", "CanMultiSession"] { all.push((k.clone(), "b", if k == "CanGraphical" && !exists("/dev/dri/card0") { "0" } else { "1" })) }
+        all.push(("ActiveSession", "(so)", ""))
+        all.push(("Sessions", "a(so)", ""))
+    } else {
+        for p in [("BlockInhibited", b.held("", "block")), ("DelayInhibited", b.held("", "delay")), ("BlockWeakInhibited", b.held("", "block-weak")), ("HandlePowerKey", "poweroff"), ("HandleLidSwitch", "suspend"), ("HandleSuspendKey", "suspend"), ("HandleHibernateKey", "hibernate"), ("HandleLidSwitchDocked", "ignore"), ("HandleLidSwitchExternalPower", ""), ("IdleAction", "ignore"), ("WallMessage", b.l.wall_text.clone()), ("RebootParameter", ""), ("RebootToBootLoaderEntry", "")] { all.push((p.0.clone(), "s", p.1.clone())) }
+        for p in [("PreparingForShutdown", b.l.going), ("PreparingForSleep", false), ("KillUserProcesses", false), ("Docked", false), ("LidClosed", false), ("OnExternalPower", true), ("IdleHint", false), ("RemoveIPC", true), ("EnableWallMessages", true), ("RebootToFirmwareSetup", false)] { all.push((p.0.clone(), "b", if p.1 { "1" } else { "0" })) }
+        for p in [("InhibitDelayMaxUSec", 5_000_000u64), ("UserStopDelayUSec", 10_000_000), ("HoldoffTimeoutUSec", 30_000_000), ("IdleActionUSec", 1_800_000_000), ("NCurrentSessions", b.l.list.len()), ("SessionsMax", 8192), ("NCurrentInhibitors", b.l.holds.len()), ("InhibitorsMax", 8192), ("IdleSinceHint", 0), ("IdleSinceHintMonotonic", 0)] { all.push((p.0.clone(), "t", "${p.1}")) }
+        all.push(("NAutoVTs", "u", "6"))
+        all.push(("ScheduledShutdown", "(st)", ""))
+        for k in ["KillOnlyUsers", "KillExcludeUsers", "BootLoaderEntries", "SleepOperation"] { all.push((k.clone(), "as", "")) }
+    }
+    b.give(m, one, all)
+}
+
+/// Answers `Get` and `GetAll` from a list of names, types and values.
+fn Bus.give(mut b: Bus, m: Msg, one: str, all: Vec<(str, str, str)>) needs { Sys, std.os.Libc } {
+    let o = Out.new()
+    if m.member == "Get" {
+        for p in all { if p.0 == one { value(mut o, p.1, p.2); b.answer(m, "v", o); return } }
+        b.refuse(m, "org.freedesktop.DBus.Error.UnknownProperty", "bsys does not know the property $one.")
+        return
+    }
+    let a = o.open(8)
+    for p in all { o.align(8); o.text(p.0); value(mut o, p.1, p.2) }
+    o.close(a)
+    b.answer(m, "a{sv}", o)
+}
+
+// The machine's name, time and language
+
+fn Bus.small_call(mut b: Bus, m: Msg) needs { Sys, std.os.Libc, std.sys.Env } {
+    let s = Spot { at: 0 }
+    let d: [u8] = m.body
+    let o = Out.new()
+    if m.iface == "org.freedesktop.DBus.Introspectable" { o.text("<node/>"); b.answer(m, "s", o); return }
+    let what = base_of(m.path)
+    if m.iface == "org.freedesktop.DBus.Properties" {
+        let _ = s.text(d)
+        let one = if m.member == "Get" { s.text(d) ?? "" } else { "" }
+        let all = match what { "hostname1" => host_facts(), "timedate1" => time_facts(), _ => locale_facts() }
+        b.give(m, one, all)
+        return
+    }
+    if m.member == "ListTimezones" { o.texts(zones()); b.answer(m, "as", o); return }
+    if !b.may(m) { b.refuse(m, "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired", "Interactive authentication required."); return }
+    let why = match m.member {
+        "SetHostname" => { let n = s.text(d) ?? ""; if name_ok(n) { let _ = Sys.c_sethostname(n); "" } else { "'$n' is no valid host name" } }
+        "SetStaticHostname" => set_host(s.text(d) ?? "")
+        "SetPrettyHostname" => set_line("/etc/machine-info", "PRETTY_HOSTNAME", s.text(d) ?? "")
+        "SetIconName" => set_line("/etc/machine-info", "ICON_NAME", s.text(d) ?? "")
+        "SetChassis" => set_line("/etc/machine-info", "CHASSIS", s.text(d) ?? "")
+        "SetDeployment" => set_line("/etc/machine-info", "DEPLOYMENT", s.text(d) ?? "")
+        "SetLocation" => set_line("/etc/machine-info", "LOCATION", s.text(d) ?? "")
+        "SetTimezone" => set_zone(s.text(d) ?? "")
+        "SetTime" => { let t = s.u64(d) ?? 0; let rel = (s.u32(d) ?? 0) == 1; set_time(if rel { wall().wrapping_add(t) } else { t }) }
+        "SetNTP" => set_sync((s.u32(d) ?? 0) == 1, b.run)
+        "SetLocalRTC" => "bsys keeps the hardware clock in UTC"
+        "SetLocale" => { let e = s.array(d, 4) ?? return; let list_: Vec<str> = []; while s.at < e { list_.push(s.text(d) ?? break) }; set_locale(list_) }
+        _ => "bsys does not have ${m.member} yet."
+    }
+    if why.len() > 0 { b.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs", why) } else { b.answer(m, "", o) }
+}
+
+priv fn line_of(path: str, key: str) -> str needs { Sys, std.os.Libc } { let v: Vec<str> = []; read_env(read_text(path) ?? "", mut v); value_of(v, key) }
+
+/// Sets or, with an empty value, removes one `KEY="value"` of a file.
+pub fn set_line(path: str, key: str, v: str) -> str needs { Sys, std.os.Libc } {
+    let out: Vec<str> = []
+    for l in (read_text(path) ?? "").split("\n") { if l.len() > 0 && !l.starts_with("$key=") { out.push(l.clone()) } }
+    if v.contains("\n") { return "A value has only one line" }
+    if v.len() > 0 { out.push("$key=\"${v.replace("\\", "\\\\").replace("\"", "\\\"")}\"") }
+    if out.len() == 0 { if exists(path) { let _ = unlink(path) }; return "" }
+    if replace_file(path, "${join(out, "\n")}\n", 420, true) == 0 { "" } else { "$path can't be written" }
+}
+
+priv fn name_ok(n: str) -> bool {
+    let b: [u8] = n
+    if b.len() == 0 || b.len() > 64 || b[0] == '-' || b[0] == '.' || b[b.len() - 1] == '-' || b[b.len() - 1] == '.' { return false }
+    for c in b { if !std.text.is_ascii_alnum(c) && c != '-' && c != '.' { return false } }
+    true
+}
+
+pub fn set_host(n: str) -> str needs { Sys, std.os.Libc } {
+    if n.len() == 0 { return if unlink("/etc/hostname") == 0 { "" } else { "/etc/hostname can't be removed" } }
+    if !name_ok(n) { return "'$n' is no valid host name" }
+    if replace_file("/etc/hostname", "$n\n", 420, true) != 0 { return "/etc/hostname can't be written" }
+    let _ = Sys.c_sethostname(n)
+    ""
+}
+
+pub fn set_zone(z: str) -> str needs { Sys, std.os.Libc } {
+    if z.len() == 0 || z.contains("..") || z.starts_with("/") || !(info("/usr/share/zoneinfo/$z") is .Some(i) && i.is_file()) { return "There is no time zone '$z'" }
+    let _ = unlink("/etc/localtime.new~")
+    if symlink("/usr/share/zoneinfo/$z", "/etc/localtime.new~") != 0 || !(try { Sys.c_rename(b"/etc/localtime.new~\0", b"/etc/localtime\0")? == 0 } catch { std.os.Errno { .. } => false }) { return "/etc/localtime can't be written" }
+    if exists("/etc/timezone") { let _ = replace_file("/etc/timezone", "$z\n", 420, true) }
+    ""
+}
+
+pub fn zone() -> str needs { Sys } { if readlink("/etc/localtime") is .Some(t) { t[(t.find("zoneinfo/") ?? return "UTC") + 9..].clone() } else { "UTC" } }
+
+pub fn zones() -> Vec<str> needs { Sys, std.os.Libc } {
+    let out: Vec<str> = ["UTC"]
+    for l in lines_in("/usr/share/zoneinfo/tzdata.zi") { let f = fields(l); if f.len() > 2 && f[0] == "Z" { add_new(mut out, f[1]) } else if f.len() > 2 && f[0] == "L" { add_new(mut out, f[2]) } }
+    out.sort()
+    out
+}
+
+pub fn set_time(us: u64) -> str needs { Sys, std.os.Libc } {
+    let t: [u64; 2] = [us / SEC, us % SEC * 1000]
+    let at = Sys.c_addr64(mut t, b"\0", 0)
+    let ok = try { Sys.c_syscall(227, 0, at, 0, 0, 0)? == 0 } catch { std.os.Errno { .. } => false }
+    if ok && t[0].black_box() > 0 { let _ = run_program(["hwclock", "--systohc", "--utc"]); "" } else { "The clock can't be set" }
+}
+
+const TIME_UNITS: [str; 5] = ["systemd-timesyncd.service", "chrony.service", "chronyd.service", "ntpsec.service", "ntp.service"]
+
+priv fn time_unit() -> str needs { Sys } { for u in TIME_UNITS { if exists("/usr/lib/systemd/system/$u") || exists("/etc/systemd/system/$u") { return u } }; "" }
+
+pub fn set_sync(on: bool, run: str) -> str needs { Sys, std.os.Libc } {
+    let u = time_unit()
+    if u.len() == 0 { return "No service for the time is installed" }
+    if run_program(["/usr/lib/bsys/bsys", "systemctl", if on { "enable" } else { "disable" }, "--now", "-q", u.clone()]) == 0 { "" } else { "$u can't be changed" }
+}
+
+/// Whether the kernel thinks that its clock is right.
+pub fn clock_synced() -> bool needs { Sys, std.os.Libc } {
+    let t: [u64; 26] = [0; 26]
+    let at = Sys.c_addr64(mut t, b"\0", 0)
+    let r: i64 = try { Sys.c_syscall(159, at, 0, 0, 0, 0)? } catch { std.os.Errno { .. } => 5 }
+    // maxerror, in microseconds: grows while nobody corrects the clock.
+    r >= 0 && t[3].black_box() < 16_000_000
+}
+
+pub fn host_facts() -> Vec<(str, str, str)> needs { Sys, std.os.Libc, std.sys.Env } {
+    let f = facts(true, "/run/bsys")
+    let k = virtual_kind()
+    let id = (read_text("/sys/class/dmi/id/chassis_type") ?? "").trim()
+    let chassis = line_of("/etc/machine-info", "CHASSIS")
+    if chassis.len() == 0 { chassis = if k.0 != "none" { k.0.clone() } else { match id { "8" | "9" | "10" | "14" => "laptop", "11" => "handset", "17" | "23" | "28" | "29" => "server", "30" => "tablet", "31" => "convertible", "32" => "detachable", "33" | "34" => "embedded", "3" | "4" | "6" | "7" | "13" | "15" | "35" => "desktop", _ => "" } } }
+    let icon = line_of("/etc/machine-info", "ICON_NAME")
+    let static_ = (read_text("/etc/hostname") ?? "").trim()
+    let out: Vec<(str, str, str)> = []
+    for p in [("Hostname", f.host.clone()), ("StaticHostname", static_.clone()), ("PrettyHostname", line_of("/etc/machine-info", "PRETTY_HOSTNAME")), ("DefaultHostname", "localhost"), ("HostnameSource", if static_ == f.host { "static" } else { "transient" }), ("IconName", if icon.len() > 0 { icon } else if chassis.len() > 0 { "computer-$chassis" } else { "computer" }), ("Chassis", chassis.clone()), ("Deployment", line_of("/etc/machine-info", "DEPLOYMENT")), ("Location", line_of("/etc/machine-info", "LOCATION"))
+        ("KernelName", "Linux"), ("KernelRelease", f.release.clone()), ("KernelVersion", (read_text("/proc/sys/kernel/version") ?? "").trim()), ("OperatingSystemPrettyName", os_release("", "PRETTY_NAME")), ("OperatingSystemCPEName", os_release("", "CPE_NAME")), ("HomeURL", os_release("", "HOME_URL"))
+        ("HardwareVendor", (read_text("/sys/class/dmi/id/sys_vendor") ?? "").trim()), ("HardwareModel", (read_text("/sys/class/dmi/id/product_name") ?? "").trim()), ("FirmwareVersion", (read_text("/sys/class/dmi/id/bios_version") ?? "").trim()), ("FirmwareVendor", (read_text("/sys/class/dmi/id/bios_vendor") ?? "").trim())] { out.push((p.0.clone(), "s", p.1.clone())) }
+    out.push(("MachineID", "ay", f.machine.clone()))
+    out.push(("BootID", "ay", f.boot.clone()))
+    out
+}
+
+pub fn time_facts() -> Vec<(str, str, str)> needs { Sys, std.os.Libc } {
+    let u = time_unit()
+    let on = u.len() > 0 && (if ask("/run/bsys", "show", [u.clone()]) is .Some(a) && read_props(a.text).len() > 0 { read_props(a.text)[0].get("ActiveState") == "active" } else { false })
+    let rtc = (number((read_text("/sys/class/rtc/rtc0/since_epoch") ?? "").trim()) ?? 0) * SEC
+    [("Timezone", "s", zone()), ("LocalRTC", "b", "0"), ("CanNTP", "b", if u.len() > 0 { "1" } else { "0" }), ("NTP", "b", if on { "1" } else { "0" }), ("NTPSynchronized", "b", if clock_synced() { "1" } else { "0" }), ("TimeUSec", "t", "${wall()}"), ("RTCTimeUSec", "t", "$rtc")]
+}
+
+pub fn locale_facts() -> Vec<(str, str, str)> needs { Sys, std.os.Libc } {
+    let v: Vec<str> = []
+    read_env(read_text("/etc/locale.conf") ?? read_text("/etc/default/locale") ?? "", mut v)
+    let k: Vec<str> = []
+    read_env(read_text("/etc/default/keyboard") ?? "", mut k)
+    [("Locale", "as", join(v, " ")), ("X11Layout", "s", value_of(k, "XKBLAYOUT")), ("X11Model", "s", value_of(k, "XKBMODEL")), ("X11Variant", "s", value_of(k, "XKBVARIANT")), ("X11Options", "s", value_of(k, "XKBOPTIONS")), ("VConsoleKeymap", "s", ""), ("VConsoleKeymapToggle", "s", "")]
+}
+
+pub fn set_locale(list_: Vec<str>) -> str needs { Sys, std.os.Libc } {
+    for l in list_ { if !(l.starts_with("LANG") || l.starts_with("LC_")) || at_byte(l, '=') == l.len() || l.contains("\n") { return "'$l' is no setting of a language" } }
+    let path = if exists("/etc/locale.conf") && !exists("/etc/default/locale") { "/etc/locale.conf" } else { "/etc/default/locale" }
+    if replace_file(path, "${join(list_, "\n")}\n", 420, true) == 0 { "" } else { "$path can't be written" }
+}
+
+// A user's folder in memory
+
+/// `systemd-user-runtime-dir start|stop UID`
+pub fn user_folder(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    if args.len() != 2 { return 2 }
+    let u = find_user(args[1]) ?? { complain("There is no user ${args[1]}"); return 1 }
+    let p = "/run/user/${u.uid}"
+    if args[0] == "stop" {
+        if is_mount(p) { let _ = Sys.c_umount(cstr(p).view_of(), 2) }
+        let _ = Sys.c_rmdir(cstr(p).view_of())
+        remove_queues(u.uid)
+        return 0
+    }
+    if mkdirs("/run/user", 493) != 0 { return 1 }
+    if is_mount(p) { return 0 }
+    let _ = mkdir(p, 448)
+    // A tenth of the memory, as logind gives.
+    let total: u64 = 0
+    for l in (read_text("/proc/meminfo") ?? "").split("\n") { if after(l, "MemTotal:") is .Some(v) { total = (number(fields(v)[0]) ?? 0) * 1024 } }
+    let o = "mode=0700,uid=${u.uid},gid=${u.gid},size=${total / 10 / 4096 * 4096},nr_inodes=${total / 10 / 4096}"
+    if !(try { Sys.c_mount(b"tmpfs\0", cstr(p).view_of(), b"tmpfs\0", 2 | 4, cstr(o).view_of())? == 0 } catch { std.os.Errno { .. } => false }) {
+        // Where nothing may be mounted, such as in a container, a plain folder has to do.
+        let _ = Sys.c_chown(cstr(p).view_of(), u.uid, u.gid)
+        let _ = Sys.c_chmod(cstr(p).view_of(), 448)
+    }
+    0
+}

@@ -1,7 +1,7 @@
 /// D-Bus messages: reading them with every length checked, and writing them.
 namespace bsys
 
-pub struct Msg { kind: u8, serial: u32, answers: u32, path: str, iface: str, member: str, sender: str, sig: str, body: std.bytes.Bytes }
+pub struct Msg { kind: u8, serial: u32, answers: u32, path: str, iface: str, member: str, sender: str, sig: str, body: std.bytes.Bytes, files: u32, file: i32 }
 
 /// A place in the body of a message. Every read answers `None` past the end.
 @derive(Copy)
@@ -99,14 +99,14 @@ pub fn Spot.skip(mut s: Spot, d: [u8], sig: [u8], k: u64, deep: u64) -> bool {
 /// Takes one whole message from the front of `b`. `None` when there isn't a whole one yet; an empty
 /// message of kind 0 when what is there can't be a message.
 pub fn take_message(mut b: std.bytes.Bytes) -> Option<Msg> {
-    let bad = Msg { kind: 0, serial: 0, answers: 0, path: "", iface: "", member: "", sender: "", sig: "", body: std.bytes.Bytes.new() }
+    let bad = Msg { kind: 0, serial: 0, answers: 0, path: "", iface: "", member: "", sender: "", sig: "", body: std.bytes.Bytes.new(), files: 0, file: -1 }
     if b.len() < 16 { return .None }
     let body = std.bytes.load_u32_le(b, 4).to_u64()
     let fields_ = std.bytes.load_u32_le(b, 12).to_u64()
     if b.byte(0) != 'l' || body > 1 << 27 || fields_ > 1 << 26 { return .Some(bad) }
     let head = (16 + fields_ + 7) / 8 * 8
     if b.len() < head + body { return .None }
-    let m = Msg { kind: b.byte(1), serial: std.bytes.load_u32_le(b, 8), answers: 0, path: "", iface: "", member: "", sender: "", sig: "", body: std.bytes.Bytes.new() }
+    let m = Msg { kind: b.byte(1), serial: std.bytes.load_u32_le(b, 8), answers: 0, path: "", iface: "", member: "", sender: "", sig: "", body: std.bytes.Bytes.new(), files: 0, file: -1 }
     let d: [u8] = b.view_range(0, 16 + fields_)
     let s = Spot { at: 16 }
     let ok = true
@@ -122,6 +122,7 @@ pub fn take_message(mut b: std.bytes.Bytes) -> Option<Msg> {
                 match code { 1 => m.path = move t, 2 => m.iface = move t, 3 => m.member = move t, _ => m.sender = move t }
             }
             5 if sig == "u" => m.answers = s.u32(d) ?? 0
+            9 if sig == "u" => m.files = s.u32(d) ?? 0
             8 if sig == "g" => m.sig = s.sig(d) ?? ""
             _ => if !s.skip(d, sig, 0, 0) { ok = false; break }
         }
@@ -182,10 +183,30 @@ pub fn message(kind: u8, serial: u32, answers: u32, to: str, path: str, iface: s
     move o.b
 }
 
+/// The same, for a body that hands over one file.
+pub fn message_with_file(serial: u32, answers: u32, to: str, sig: str, body: [u8]) -> std.bytes.Bytes {
+    let o = Out.new()
+    for b in [108u8, 2, 0, 1] { o.b.push_byte(b) }
+    o.b.push_u32_le(body.len().to_u32())
+    o.b.push_u32_le(serial)
+    let a = o.open(8)
+    for f in [(5u8, "u"), (6, "s"), (8, "g"), (9, "u")] {
+        o.align(8)
+        o.b.push_byte(f.0)
+        o.sig(f.1)
+        match f.0 { 5 => o.u32(answers), 6 => o.text(to), 8 => o.sig(sig), _ => o.u32(1) }
+    }
+    o.close(a)
+    o.align(8)
+    o.b.push_bytes(body)
+    move o.b
+}
+
 /// A unit's name as a part of an object path: letters and digits stay, the rest is `_2e` and so on.
-pub fn path_of_unit(name: str) -> str {
+pub fn path_of_unit(name: str) -> str { "/org/freedesktop/systemd1/unit/${path_part(name)}" }
+
+pub fn path_part(name: str) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("/org/freedesktop/systemd1/unit/")
     let d: [u8] = name
     for i in 0..d.len() {
         if std.text.is_ascii_alpha(d[i]) || std.text.is_ascii_digit(d[i]) && i > 0 { b.push_byte(d[i]) } else { b.push_byte('_'); b.push_hex(d[i].to_u64(), 2, std.enc.Case.Lower) }
@@ -193,15 +214,16 @@ pub fn path_of_unit(name: str) -> str {
     std.text.from_utf8_lossy(b)
 }
 
-pub fn unit_of_path(path: str) -> Option<str> {
-    let p = after(path, "/org/freedesktop/systemd1/unit/") ?? return .None
+pub fn unit_of_path(path: str) -> Option<str> { .Some(from_path_part(after(path, "/org/freedesktop/systemd1/unit/") ?? return .None)) }
+
+pub fn from_path_part(p: str) -> str {
     let out = std.bytes.Bytes.new()
     let d: [u8] = p
     let i: u64 = 0
     while i < d.len() {
         if d[i] == '_' && i + 2 < d.len() && hex(d[i + 1]) is .Some(h) && hex(d[i + 2]) is .Some(l) { out.push_byte((h * 16 + l).to_u8()); i += 3 } else { out.push_byte(d[i]); i += 1 }
     }
-    .Some(std.text.from_utf8_lossy(out))
+    std.text.from_utf8_lossy(out)
 }
 
 test "messages go out and come back" {

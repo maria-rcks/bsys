@@ -4,11 +4,13 @@
 
 ## What works
 
-- A Debian 13 boots with bsys as process 1, with network, SSH, web server, cron, D-Bus, logins, the users' own managers and T3 Code, and turns off cleanly.
+- A Debian 13 boots **without systemd's packages**: apt installs `bsys` in the place of `systemd` and `systemd-sysv`, and network, SSH, web server, cron, D-Bus, logins, the users' own services and T3 Code come up. What is left of systemd are its client libraries, the PAM module and udev.
 - Units: services of all types, sockets, timers, targets, mounts, swap, devices, paths, scopes, slices, templates, drop-ins, presets, conditions, generators.
-- For each service: limits on memory, processors and processes, users and capabilities, private `/tmp`, read-only and hidden folders, restarts with limits, watchdog, `sd_notify`, socket activation.
-- `systemctl` and `journalctl` for the common calls, including `--output=json` and `show --property`.
-- The log takes what services print, syslog, the journal's own format and kernel messages.
+- **Every security setting that Debian's 2,320 packaged units ask for is applied**, but `LoadCredentialEncrypted`, which one unit wants. A unit that asks for a protection bsys can't give does not start, says why, and names the switch for its own drop-in: `X-BsysUnprotected=yes`.
+- Users that exist only while a service runs, credentials, limits on memory, processors and processes, restarts with limits, watchdog, `sd_notify`, socket activation.
+- Early in the boot: file system checks, `/etc/fstab`, consoles, SysV scripts, `tmpfiles.d`, `sysusers.d`, `sysctl.d`, `modules-load.d`, `binfmt.d`, the random seed.
+- Logins with sessions, lingering users and locks against a shutdown, the host name, time and language, over D-Bus and with `loginctl`, `hostnamectl`, `timedatectl` and `localectl`.
+- `systemctl` and `journalctl` for the common calls, including `--output=json` and `show --property`. The log takes what services print, syslog, the journal's own format and kernel messages, and passes it on to rsyslog.
 
 ## Checks
 
@@ -16,12 +18,15 @@
 |---|---|
 | `check/like_systemd.py`: 58 units started, run and stopped by systemd and by bsys | 999 of 1,000 answers the same. The other one is Ubuntu's extra `/snap/bin` in `PATH` |
 | the same, while bsys's manager is killed about 20 times | 999 of 1,000, in ten runs of ten |
-| `check/like_systemd_files.py`: 385 unit files read by both | 4,777 of 4,958 values the same. Most of the rest is order that bsys works out only at the start |
-| `check/crash.py`: connections during 36 kills of the manager | 15,012 made, none refused, 8 cut, slowest answer 18 ms |
+| `check/archive_units.py`: all 2,320 system units of Debian's archive read by both | 24,550 of 24,742 values the same |
+| `check/escape.py`: a program tries to break out in 121 ways, locked in by 66 units, under both | nothing gets out of bsys that systemd stops. bsys stops 12 more |
+| `check/unsafe.sh`: the refusal, dynamic users, credentials | 13 of 13 |
+| `check/like_setup.py`: all `sysusers.d` and `tmpfiles.d` files of the archive applied by both | 400 of 400 accounts and 503 of 508 files the same. The 5 are one link that differs only with `--root` |
+| `check/crash.py`: connections during 38 kills of the manager | 7,432 made, none refused, 6 cut, slowest answer 5 ms |
 | `check/broken.sh`: order in a circle, nonsense units, manager and log killed, a memory hog, a processor hog, a jumping clock, a full disk | 20 of 20 |
-| `check/power.sh`: power cut 2.4 to 5.6 s after the start, while services restart | came back every time (8 of 8 with this version) |
+| `check/power.sh`: power cut 2.4 to 5.6 s after the start, while services restart | came back 8 of 8 times |
 | `check/packages.sh`: redis, memcached, at, postgresql-common, mariadb, haproxy installed, installed again and removed by apt | 48 of 48 |
-| `check/logins.sh`: su, SSH, sessions, bus activation | 15 of 15, as on stock Debian |
+| `check/logins.sh`: su, SSH, sessions, the user's services, lingering, bus activation, syslog | 22 of 22, as on stock Debian |
 
 ## Numbers
 
@@ -49,29 +54,30 @@ Medians, slowest in brackets, interleaved on the same machine.
 
 ## What is missing
 
-- **Security settings that are read but not applied:** `SystemCallFilter`, `RestrictAddressFamilies`, `MemoryDenyWriteExecute`, `ProtectKernel*`, `PrivateDevices`, `PrivateNetwork` and others. Services run, but less locked in than under systemd. `systemctl status` lists them for each unit. `DynamicUser` is accepted and has no effect yet, so such a service runs as root.
-- **PAM** for services with `PAMName=`: only the user's folder is set.
+- **PAM** for services with `PAMName=`: only the user's folder is set. No other module runs.
+- `RestrictFileSystems`, `SocketBindAllow`, `RestrictNetworkInterfaces`, `RootImage`, encrypted credentials: refused.
+- Parts of systemd that Debian ships in the same package and bsys has no answer for yet: `busctl`, `systemd-run`, `systemd-analyze`, networkd, sleep and hibernation, the EFI variables.
+- Taking over a screen and devices for desktops (`TakeControl`, `TakeDevice`).
+- udev is still systemd's.
 - `journalctl -g` finds plain text, not patterns.
 - Path units are looked at twice a second. Automounts are skipped. Limits on slices are not set.
-- `isolate`, `set-environment`, `edit` and `systemctl --user` against systemd's user manager.
-- Up to five seconds of log are lost in a power cut.
+- `isolate` and a real emergency mode, `edit`.
+- Up to two seconds of log are lost in a power cut.
 
 ## What is hard
 
 1. **Being a drop-in for logind, udev and networkd.** Debian's own programs still do this work. Desktops and `libsystemd` expect their exact D-Bus behavior.
 2. **Packages.** dpkg's order of maintainer scripts, triggers, diversions and changed config files has to match exactly, also after a power cut in the middle.
-3. **System call filters.** They need systemd's lists of call groups and a small compiler for the kernel's filter language.
-4. **Process 1 in a young language.** It is small and takes no memory after the start, but nobody has reviewed the machine code of Blood's runtime in it.
-5. **Starting faster than dinit** while making a control group for each service.
+3. **Process 1 in a young language.** It is small and takes no memory after the start, but nobody has reviewed the machine code of Blood's runtime in it.
+4. **Starting faster than dinit** while making a control group for each service.
 
 ## Next
 
-1. The security settings above and `DynamicUser`, because without them bsys is a step back in safety.
-2. `tmpfiles`, `sysusers`, presets at the first boot, and mounts from `/etc/fstab` without systemd's generators.
-3. Packages: read Debian's signed lists, install and remove `.deb` files, dpkg's database, then `apt` and `dpkg` calls. Compare with the real ones on every package with a service.
-4. Snapshots, undo, sync and the way back after a bad boot, with bloodos's file formats and checks. See below.
-5. Logins, devices, network setup, names and time without systemd's programs.
-6. Service folders of OpenRC, runit, s6 and dinit, SysV scripts, crontabs and supervisord files.
+1. Packages: read Debian's signed lists, install and remove `.deb` files, dpkg's database, then `apt` and `dpkg` calls. Compare with the real ones on every package with a service, and cut the power at every step.
+2. Snapshots, undo, sync and the way back after a bad boot, with bloodos's file formats and checks. See below.
+3. The least that starting and stopping a service can cost with a control group and its own output, beside dinit.
+4. udev, network setup, names and time without systemd's programs.
+5. Service folders of OpenRC, runit, s6 and dinit, crontabs and supervisord files.
 
 ## Before bsys takes over the `bloodos` command
 
@@ -92,4 +98,6 @@ Five behaviors to copy, each of which cost bloodos a bug:
 
 ## How to work on it
 
-`check/vm-root.sh` gets a Debian, `check/vm-images.sh` makes the two disk images, `build/build.sh` builds, and `check/vm-images.sh` again puts the new build into the image. `check/vm.sh IMAGES bsys SCRIPT` runs a script in a machine. The kernel word `vmdebug` shows what a stuck start waits for.
+`check/vm-root.sh` gets a Debian, `build/build.sh` builds, and `check/vm-images.sh` makes two disk images: stock Debian, and one with the package from `build/deb.sh`. Run it again after each build. `check/vm.sh IMAGES bsys SCRIPT` runs a script in a machine, and `check/all.sh IMAGES` all machine checks.
+
+Nobody who works here opens the source of systemd, dpkg or apt: bsys is written from manuals, Debian's policy and what the originals do. The kernel word `vmdebug` shows what a stuck start waits for.

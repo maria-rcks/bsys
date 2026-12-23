@@ -1,0 +1,71 @@
+#!/bin/bash
+# Pack bsys as a Debian package that takes the place of `systemd` and `systemd-sysv`.
+# usage: build/deb.sh OUT.deb [VERSION]     after build/build.sh; needs only ar, tar and xz
+set -eu
+cd "$(dirname "$0")/.."; out=$(realpath -m "$1"); v=${2:-0.1}
+# The version of Debian's systemd whose place it takes: others ask for exactly this one.
+as=257.13-1~deb13u1
+w=$(mktemp -d /tmp/bsys-deb.XXXXXX); r=$w/root; sys=$r/usr/lib/systemd
+mkdir -p "$r"/usr/{bin,sbin,lib/bsys,lib/tmpfiles.d,lib/sysusers.d,share/dbus-1/system.d,share/doc/bsys} "$sys"/{system,user}
+install -m 755 out/init out/bsys "$r/usr/lib/bsys/"
+for n in systemctl journalctl loginctl hostnamectl timedatectl localectl systemd-{tmpfiles,sysusers,escape,notify,detect-virt,machine-id-setup,cat}; do ln -s ../lib/bsys/bsys "$r/usr/bin/$n"; done
+for n in sysctl modules-load binfmt random-seed remount-fs user-sessions fsck user-runtime-dir; do ln -s ../bsys/bsys "$sys/systemd-$n"; done
+ln -s ../bsys/init "$sys/systemd"
+ln -s ../lib/bsys/init "$r/usr/sbin/init"
+for n in reboot poweroff halt shutdown telinit runlevel; do ln -s ../lib/bsys/bsys "$r/usr/sbin/$n"; done
+for kind in system user; do
+  f=
+  while IFS= read -r l; do
+    case $l in
+      "=== "*) f=$sys/$kind/${l#=== };;
+      "+++ "*) l=${l#+++ }; p=$sys/$kind/${l%% -> *}; mkdir -p "$(dirname "$p")"; ln -s "${l##* -> }" "$p"; f=;;
+      "#"*) ;;
+      *) [ -n "$f" ] && printf '%s\n' "$l" >> "$f";;
+    esac
+  done < units/$kind
+done
+cp units/tmpfiles "$r/usr/lib/tmpfiles.d/bsys.conf"; cp units/sysusers "$r/usr/lib/sysusers.d/bsys.conf"
+for n in systemd1 login1 hostname1 timedate1 locale1; do
+  cat > "$r/usr/share/dbus-1/system.d/org.freedesktop.$n.conf" <<X
+<?xml version="1.0"?>
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "https://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<!-- Only root is $n. Everybody may talk to it: it looks at who asks. -->
+<busconfig>
+  <policy user="root"><allow own="org.freedesktop.$n"/></policy>
+  <policy context="default"><allow send_destination="org.freedesktop.$n"/><allow receive_sender="org.freedesktop.$n"/></policy>
+</busconfig>
+X
+done
+mkdir "$w/c"
+cat > "$w/c/control" <<X
+Package: bsys
+Version: $v
+Architecture: amd64
+Maintainer: bsys <noreply@invalid>
+Priority: important
+Section: admin
+Multi-Arch: foreign
+Installed-Size: $(du -sk "$r" | cut -f1)
+Depends: mount, util-linux
+Provides: systemd (= $as), systemd-sysv (= $as), systemd-sysusers (= $as), systemd-tmpfiles (= $as)
+Conflicts: systemd, systemd-sysv, sysvinit-core, runit-init
+Replaces: systemd, systemd-sysv
+Description: starts, supervises and logs everything on a machine
+ Process 1 and system manager in Blood. It reads the unit files of systemd and
+ answers its commands, and takes the place of Debian's systemd package.
+X
+cat > "$w/c/postinst" <<'X'
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    systemd-machine-id-setup || true
+    systemd-sysusers bsys.conf || true
+    systemd-tmpfiles --create bsys.conf >/dev/null 2>&1 || true
+    if [ -d /run/bsys ]; then systemctl daemon-reload || true; fi
+fi
+X
+chmod 755 "$w/c/postinst"
+(cd "$r" && find . -type f -printf '%P\0' | sort -z | xargs -0 md5sum) > "$w/c/md5sums"
+echo 2.0 > "$w/debian-binary"
+tar -C "$w/c" --owner=0 --group=0 --sort=name -cJf "$w/control.tar.xz" .; tar -C "$r" --owner=0 --group=0 --sort=name -cJf "$w/data.tar.xz" .
+(cd "$w" && ar rc bsys.deb debian-binary control.tar.xz data.tar.xz); mkdir -p "$(dirname "$out")"; mv "$w/bsys.deb" "$out"; ls -l "$out" | awk '{print $5, $9}'

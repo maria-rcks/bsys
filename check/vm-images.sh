@@ -1,7 +1,8 @@
 #!/bin/bash
-# Make two disk images from one Debian 13 folder: one as it is, one that starts bsys as process 1.
+# Make two disk images from one Debian 13 folder: one as it is, and one where the package bsys has
+# taken the place of systemd's packages.
 # usage: sudo check/vm-images.sh ROOT OUT      ROOT comes from debootstrap
-#   run it again after each build: it only puts the new programs into the second image
+#   run it again after each build: it only puts the new package into the second image
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd); root=$1; out=$2; mkdir -p "$out"
 if [ ! -e "$out/debian.img" ]; then
@@ -59,8 +60,7 @@ U
   cp --sparse=always "$out/debian.img" "$out/bsys.img"
 fi
 m=$(mktemp -d); mount -o loop "$out/bsys.img" "$m"; trap 'umount "$m"; rmdir "$m"' EXIT
-mkdir -p "$m/usr/lib/bsys"; cp "$here/out/init" "$here/out/bsys" "$m/usr/lib/bsys/"
-for t in systemctl journalctl; do
-  [ -e "$m/usr/bin/$t.systemd" ] || mv "$m/usr/bin/$t" "$m/usr/bin/$t.systemd"
-  ln -sf ../lib/bsys/bsys "$m/usr/bin/$t"
-done
+"$here/build/deb.sh" "$m/root/bsys.deb" "0.1.$(date +%s)" >/dev/null
+mount -t proc proc "$m/proc"; trap 'umount "$m/proc" "$m"; rmdir "$m"' EXIT
+if ! DEBIAN_FRONTEND=noninteractive chroot "$m" apt-get install -y --allow-downgrades --allow-remove-essential /root/bsys.deb systemd- systemd-sysv- >"$out/install.log" 2>&1; then tail -30 "$out/install.log"; exit 1; fi
+chroot "$m" dpkg-query -W -f '${Package} ${Version} ${db:Status-Abbrev}\n' bsys systemd systemd-sysv libpam-systemd udev 2>/dev/null || true
