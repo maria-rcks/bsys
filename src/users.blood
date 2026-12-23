@@ -15,12 +15,22 @@ pub fn find_user(who: str) -> Option<User> needs { Sys, std.os.Libc } {
         let gid = number(p[3]) ?? continue
         if p[0] == who || id == .Some(uid) { return .Some(User { name: p[0].clone(), uid: uid.to_u32(), gid: gid.to_u32(), home: p[5].clone(), shell: p[6].clone() }) }
     }
+    // A user that exists only while its unit runs.
+    if who.len() > 0 && !who.contains("/") && read_text("/run/userdb/$who.user") is .Some(t) {
+        let k = t.find("\"uid\":") ?? t.len()
+        if k < t.len() {
+            let rest = t[k + 6..].clone()
+            let uid = number(rest[0..at_byte(rest, ',')].clone()) ?? return .None
+            return .Some(User { name: who.clone(), uid: uid.to_u32(), gid: uid.to_u32(), home: "/", shell: "/usr/sbin/nologin" })
+        }
+    }
     // A number nobody named still works.
     if id is .Some(n) && n < 0xffff_ffff { return .Some(User { name: who.clone(), uid: n.to_u32(), gid: n.to_u32(), home: "/", shell: "/bin/sh" }) }
     .None
 }
 
 pub fn find_group(who: str) -> Option<u32> needs { Sys, std.os.Libc } {
+    if read_text("/run/userdb/$who.group") is .Some(_) && find_user(who) is .Some(u) { return .Some(u.gid) }
     if number(who) is .Some(n) { return if n < 0xffff_ffff { .Some(n.to_u32()) } else { .None } }
     for l in lines_of("/etc/group") {
         let p = l.split(":")
@@ -46,4 +56,49 @@ pub fn groups_of(name: str, gid: u32) -> Vec<u32> needs { Sys, std.os.Libc } {
         if number(p[2]) is .Some(n) && n < 0xffff_ffff && !out.contains(n.to_u32()) { out.push(n.to_u32()) }
     }
     out
+}
+
+/// Makes a user that exists only while its unit runs: a number between 61184 and 65519 that nobody
+/// has, the same each time when possible. The record in /run/userdb is where Debian's own library
+/// for user names looks for such users. A user of that name that exists already is used instead.
+pub fn dynamic_user(name: str, unit: str) -> bool needs { Sys, std.os.Libc } {
+    if find_user(name) is .Some(_) { return true }
+    let taken: Vec<u64> = []
+    for f in ["/etc/passwd", "/etc/group"] { for l in lines_of(f) { let p = l.split(":"); if p.len() > 2 && number(p[2]) is .Some(n) { taken.push(n) } } }
+    let h: u64 = 14695981039346656037
+    let b: [u8] = name
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    if mkdirs("/run/userdb", 493) != 0 { return false }
+    for k in 0..4336 {
+        let id = 61184 + (h % 4336 + k) % 4336
+        if taken.contains(id) || link_info("/run/userdb/$id.user") is .Some(_) { continue }
+        let u = "{\"userName\":\"$name\",\"uid\":$id,\"gid\":$id,\"realName\":\"User of $unit\",\"homeDirectory\":\"/\",\"shell\":\"/usr/sbin/nologin\",\"disposition\":\"dynamic\",\"locked\":true}\n"
+        let g = "{\"groupName\":\"$name\",\"gid\":$id,\"disposition\":\"dynamic\"}\n"
+        if replace_file("/run/userdb/$name.user", u, 420, false) != 0 || replace_file("/run/userdb/$name.group", g, 420, false) != 0 { return false }
+        let _ = symlink("$name.user", "/run/userdb/$id.user")
+        let _ = symlink("$name.group", "/run/userdb/$id.group")
+        return true
+    }
+    false
+}
+
+pub fn forget_user(name: str) needs { Sys, std.os.Libc } {
+    if read_text("/run/userdb/$name.user") is .None { return }
+    let .Some(u) = find_user(name) else { return }
+    for f in ["$name.user", "$name.group", "${u.uid}.user", "${u.uid}.group"] { let _ = unlink("/run/userdb/$f") }
+}
+
+/// Removes shared memory, semaphores and queues that a user left behind.
+pub fn remove_queues(uid: u32) needs { Sys, std.os.Libc } {
+    // In all three files the second word is the number, and the owner has a column of its own.
+    for q in [("shm", 31u64, 7u64), ("sem", 66, 4), ("msg", 71, 7)] {
+        for l in lines_of("/proc/sysvipc/${q.0}") {
+            let f = fields(l)
+            if f.len() <= q.2 || number(f[q.2]) != .Some(uid.to_u64()) { continue }
+            let id = number(f[1]) ?? continue
+            // shmctl(id, IPC_RMID), semctl(id, 0, IPC_RMID), msgctl(id, IPC_RMID)
+            let _ = try Sys.c_syscall(q.1.to_i64(), id, 0, 0, 0, 0)  // IPC_RMID is 0
+        }
+    }
+    for d in ["/dev/shm", "/dev/mqueue"] { for n in list(d) { if link_info("$d/$n") is .Some(i) && i.uid == uid && !i.is_dir() { let _ = unlink("$d/$n") } } }
 }

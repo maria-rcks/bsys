@@ -37,6 +37,7 @@ priv fn open_listener(u: Unit, l: Listen) -> i32 needs { Sys, std.os.Libc } {
         own_socket(u, l.address)
         return open(l.address, O_RDWR | O_NONBLOCK, 0)
     }
+    if l.kind == "Special" { return open(l.address, (if u.writable { O_RDWR } else { O_RDONLY }) | O_NONBLOCK, 0) }
     let kind: i32 = match l.kind { "Datagram" => 2, "SequentialPacket" => 5, _ => 1 }
     if l.kind == "Netlink" { return open_netlink(l.address) }
     let unix = l.address.starts_with("/") || l.address.starts_with("@")

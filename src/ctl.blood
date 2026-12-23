@@ -418,6 +418,7 @@ fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.E
             out.push("     CGroup: $cg\n")
             for q in group_pids(g) { out.push("             ├─$q ${(read_text("/proc/$q/cmdline") ?? "").replace("\0", " ").trim()}\n") }
         }
+        if p.get("MissingProtection").len() > 0 { out.push("Unprotected: ${p.get("MissingProtection")} (${if p.get("Unprotected") == "allowed" { "its own drop-in allows that" } else { "so it does not start" }})\n") }
         if p.get("NotApplied").len() > 0 { out.push("Not applied: ${p.get("NotApplied")}\n") }
         say(out)
         if active != "active" && active != "reloading" && code == 0 { code = 3 }

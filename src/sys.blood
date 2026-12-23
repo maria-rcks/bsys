@@ -23,6 +23,7 @@ pub shareable extern service Sys {
     fn c_rmdir(@ptr path: [u8]) -> i32 = "rmdir";
     fn c_chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
     fn c_chown(@ptr path: [u8], u: u32, g: u32) -> i32 = "chown";
+    fn c_lchown(@ptr path: [u8], u: u32, g: u32) -> i32 = "lchown";
     fn c_ftruncate(fd: i32, n: i64) -> i32 = "ftruncate";
     fn c_fsync(fd: i32) -> i32 = "fsync";
     fn c_mkfifo(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";

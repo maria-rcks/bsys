@@ -2,7 +2,6 @@
 /// is left to do when the last one is gone.
 namespace bsys
 
-const MS_NOEXEC: u64 = 8
 const MS_STRICTATIME: u64 = 1 << 24
 
 priv fn put_mount(from: str, to: str, fs: str, flags: u64, options: str) needs { Sys, std.os.Libc } {
@@ -22,6 +21,8 @@ pub fn early() needs { Sys, std.os.Libc } {
     put_mount("cgroup2", "/sys/fs/cgroup", "cgroup2", MS_NOSUID | MS_NOEXEC | MS_NODEV, "nsdelegate,memory_recursiveprot")
     put_mount("bpf", "/sys/fs/bpf", "bpf", MS_NOSUID | MS_NOEXEC | MS_NODEV, "mode=0700")
     if exists("/sys/firmware/efi") { put_mount("efivarfs", "/sys/firmware/efi/efivars", "efivarfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, "") }
+    // What is mounted here later shows up in containers and services too. Programs count on that.
+    let _ = bind("none", "/", MS_REC | 1 << 20)
     // The mark by which programs know that services are managed this way.
     for d in ["/run/systemd/system", "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late", "/run/systemd/journal", "/run/lock"] { let _ = mkdirs(d, 493) }
     let name = (read_text("/etc/hostname") ?? "").trim()

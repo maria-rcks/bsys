@@ -583,6 +583,7 @@ fn Server.show(mut s: Server, args: Vec<str>) -> str needs { Sys, std.os.Libc } 
         }
         if u.kind == .Timer { b.push_str("NextElapseUSecMonotonic=${r.due}\nLastTriggerUSecMonotonic=${r.fired}\nUnit=${u.timer_unit}\n") }
         if u.kind == .Socket { for l in u.listen { b.push_str("Listen=${l.address} (${l.kind})\n") }; b.push_str("Accept=${if u.accept { "yes" } else { "no" }}\nTriggers=${u.socket_service}\n") }
+        if u.unsafe_.len() > 0 { b.push_str("Unprotected=${if u.unprotected { "allowed" } else { "refused" }}\nMissingProtection=${join(u.unsafe_, ", ")}\n") }
         if u.not_applied.len() > 0 { b.push_str("NotApplied=${join(u.not_applied, " ")}\n") }
         b.push_byte('\n')
     }

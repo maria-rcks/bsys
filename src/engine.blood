@@ -248,6 +248,10 @@ pub fn Engine.want_start(mut e: Engine, root: u64) -> str needs { Sys, std.os.Li
             if next.1 == 2 { return e.why_not(i) }
             continue
         }
+        if i == root && e.u[i].unsafe_.len() > 0 && !e.u[i].unprotected && (e.u[i].kind == .Service || e.u[i].kind == .Mount) && e.active(i) != .Active {
+            e.note(i, 3, e.not_safe(i))
+            return e.not_safe(i)
+        }
         if old == 0 { set.push(i) }
         mark.insert(i, next.1)
         for j in e.r[i].req { todo.push((j, next.1)) }
@@ -522,6 +526,18 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
             e.r[i].end_code = 0
             e.r[i].text = ""
             e.r[i].ready = false
+            if e.u[i].unsafe_.len() > 0 && !e.u[i].unprotected {
+                e.note(i, 3, e.not_safe(i))
+                e.r[i].result = .Resources
+                e.fail(i)
+                return
+            }
+            if e.u[i].dynamic_user && !dynamic_user(e.u[i].user, e.u[i].name) {
+                e.note(i, 3, "No number is free for its dynamic user ${e.u[i].user}.")
+                e.r[i].result = .Resources
+                e.fail(i)
+                return
+            }
             e.r[i].group = e.g.make(e.u[i])
             // A group with processes in it already: an earlier life of this unit, or a start that a
             // crash of the manager cut off. Two of them must never run at once.
@@ -529,6 +545,16 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
                 e.note(i, 4, "Processes of an earlier start were still there. Ending them.")
                 let _ = poke("${e.r[i].group}/cgroup.kill", "1")
                 for _ in 0..200 { if !group_busy(e.r[i].group) { break }; sleep_ms(1) }
+            }
+            // Guards add up on a group that was there before, so it is made anew.
+            if e.g.old && (e.u[i].locks.ip_deny.len() > 0 || e.u[i].locks.allow.len() > 0 || e.u[i].locks.policy.len() > 0) { group_remove(e.r[i].group); e.r[i].group = e.g.make(e.u[i]) }
+            let odd = guard_group(e.r[i].group, e.u[i])
+            if odd.len() == 0 { odd = e.lay_credentials(i) }
+            if odd.len() > 0 {
+                e.note(i, 3, "Not started, because $odd.")
+                e.r[i].result = .Resources
+                e.fail(i)
+                return
             }
             e.r[i].deadline = later(e.u[i].start_timeout)
             if e.u[i].start_pre.len() > 0 || e.u[i].how != .Simple { e.note(i, 6, "Starting ${e.u[i].description}...") }
@@ -670,7 +696,7 @@ fn Engine.start_facts(e: Engine, i: u64, sub: Sub) -> Start needs { Sys, std.os.
     }
     Start {
         group: e.r[i].group.clone(), fifo: "${e.run}/log/${e.u[i].name}", run: e.run.clone(), notify: "${e.run}/notify", sockets: move fds, socket_names: move names, vars: move vars
-        facts_run: e.f.run_dir.clone(), facts_state: e.f.state_dir.clone(), facts_cache: e.f.cache_dir.clone(), facts_log: e.f.log_dir.clone(), facts_conf: e.f.conf_dir.clone()
+        facts_run: e.f.run_dir.clone(), facts_state: e.f.state_dir.clone(), facts_cache: e.f.cache_dir.clone(), facts_log: e.f.log_dir.clone(), facts_conf: e.f.conf_dir.clone(), creds: { let c = "${e.f.run_dir}/credentials/${e.u[i].name}"; if e.u[i].creds_load.len() + e.u[i].creds_set.len() + e.u[i].creds_import.len() > 0 && exists(c) { c } else { "" } }
         report: -1, link: -1, boot: e.f.boot.clone()
     }
 }
@@ -815,7 +841,10 @@ fn Engine.dead(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
     e.r[i].control = -1
     if e.r[i].report >= 0 { close(e.r[i].report); e.r[i].report = -1 }
     group_remove(e.r[i].group)
-    if !e.u[i].keep_run_dir { for d in e.u[i].folders { if d.kind == "Runtime" { remove_tree("${e.f.run_dir}/${d.name}") } } }
+    if !e.u[i].keep_run_dir { for d in e.u[i].folders { if d.kind == "Runtime" { if e.u[i].dynamic_user { remove_tree("${e.f.run_dir}/private/${d.name}") }; remove_tree("${e.f.run_dir}/${d.name}") } } }
+    if e.u[i].creds_load.len() + e.u[i].creds_set.len() + e.u[i].creds_import.len() > 0 { remove_tree("${e.f.run_dir}/credentials/${e.u[i].name}") }
+    if e.f.system && e.u[i].locks.remove_ipc && e.u[i].user.len() > 0 && find_user(e.u[i].user) is .Some(w) && w.uid != 0 { remove_queues(w.uid) }
+    if e.u[i].dynamic_user { let again = !e.r[i].asked_stop && !e.stopping && e.wants_again(i); if !again { forget_user(e.u[i].user) } }
     if e.u[i].private_tmp && e.f.system { for t in ["/tmp", "/var/tmp"] { remove_tree(private_folder(t, e.u[i].name, "${e.f.boot}${e.run}")) } }
     if e.r[i].from_link {
         // The log closes and removes the pipe when it has read up to here.
@@ -866,6 +895,42 @@ priv fn listed(list: Vec<str>, kind: i32, code: i32) -> bool {
         if kind >= 2 && signal_of(w) == .Some(code) && number(w) is .None { return true }
     }
     false
+}
+
+/// Why a unit isn't started without the protection it asks for.
+pub fn Engine.not_safe(e: Engine, i: u64) -> str {
+    let n = e.u[i].name.clone()
+    "$n asks for protection that bsys can't give yet: ${join(e.u[i].unsafe_, ", ")}. It was not started. To run it without, put `X-BsysUnprotected=yes` under [Service] in a drop-in of its own, in /etc/systemd/system/$n.d/."
+}
+
+/// Copies the secrets a unit asks for into a folder that only it can read.
+fn Engine.lay_credentials(mut e: Engine, i: u64) -> str needs { Sys, std.os.Libc } {
+    let u = e.u[i].clone()
+    if u.creds_load.len() + u.creds_set.len() + u.creds_import.len() == 0 { return "" }
+    let dir = "${e.f.run_dir}/credentials/${u.name}"
+    remove_tree(dir)
+    if mkdirs(dir, 448) != 0 { return "$dir can't be made" }
+    let any = false
+    for c in u.creds_set { let k = at_byte(c, ':'); if k < c.len() && !c[0..k].contains("/") { let _ = replace_file("$dir/${c[0..k].clone()}", c[k + 1..], 256, false); any = true } }
+    for c in u.creds_load {
+        let k = at_byte(c, ':')
+        let name = c[0..k].clone()
+        let from = if k < c.len() { c[k + 1..].clone() } else { name.clone() }
+        if name.contains("/") { return "LoadCredential=$c is not understood" }
+        let places: Vec<str> = if from.starts_with("/") { [from.clone()] } else { ["/run/credstore/$from", "/etc/credstore/$from", "/usr/lib/credstore/$from"] }
+        let done = false
+        for p in places { if !done && read_all(p) is .Some(b) { done = replace_file("$dir/$name", b, 256, false) == 0; any = done } }
+        // One that is also set in the unit has a value to fall back to.
+        if !done && !exists("$dir/$name") { return "the credential $name can't be read" }
+    }
+    for g in u.creds_import { for d in ["/run/credstore", "/etc/credstore", "/usr/lib/credstore"] { for n in list(d) { if glob(g, n) && !exists("$dir/$n") { if read_all("$d/$n") is .Some(b) { let _ = replace_file("$dir/$n", b, 256, false); any = true } } } } }
+    if !any { remove_tree(dir); return "" }
+    if u.user.len() > 0 && find_user(u.user) is .Some(w) {
+        for n in list(dir) { let _ = Sys.c_chown(cstr("$dir/$n").view_of(), w.uid, w.gid) }
+        let _ = Sys.c_chown(cstr(dir).view_of(), w.uid, w.gid)
+    }
+    let _ = Sys.c_chmod(cstr(dir).view_of(), 320)
+    ""
 }
 
 fn Engine.fail(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {

@@ -1,0 +1,209 @@
+/// Which devices a service may open and which addresses it may talk to. The kernel asks a small
+/// program each time, and the program hangs on the unit's control group, so nothing in the group
+/// can shake it off.
+namespace bsys
+
+/// A device, or all of a kind, and what may be done with it: 1 make, 2 read, 4 write.
+@derive(Copy)
+struct Device { kind: u32, major: Option<u32>, minor: Option<u32>, may: u32 }
+
+@derive(Copy)
+struct Net { six: bool, a: u32, b: u32, c: u32, d: u32, bits: u32 }
+
+priv fn bpf(code: u64, dst: u64, src: u64, off: u64, imm: u32) -> u64 { code | dst << 8 | src << 12 | (off & 0xffff) << 16 | imm.to_u64() << 32 }
+priv fn set_reg(r: u64, v: u32) -> u64 { bpf(0xb7, r, 0, 0, v) }
+priv fn end() -> u64 { bpf(0x95, 0, 0, 0, 0) }
+
+/// Reads `DeviceAllow=`: `/dev/null rw`, `char-rtc r`, `block-*`.
+priv fn devices_of(u: Unit) -> Option<Vec<Device>> needs { Sys, std.os.Libc } {
+    let l: view Locks = u.locks
+    if (l.policy.len() == 0 || l.policy == "auto") && l.allow.len() == 0 { return .None }
+    let out: Vec<Device> = []
+    if l.policy != "strict" {
+        for m in [3u32, 5, 7, 8, 9] { out.push(Device { kind: 2, major: .Some(1), minor: .Some(m), may: 7 }) }
+        // The terminal of the process itself, and new ones.
+        for m in [0u32, 2] { out.push(Device { kind: 2, major: .Some(5), minor: .Some(m), may: 7 }) }
+        out.push(Device { kind: 2, major: .Some(136), minor: .None, may: 7 })
+    }
+    let known = (read_text("/proc/devices") ?? "").split("\n")
+    for a in l.allow {
+        let f = fields(a)
+        if f.len() == 0 { continue }
+        let may: u32 = 0
+        let how = if f.len() > 1 { f[1].clone() } else { "rwm" }
+        let b: [u8] = how
+        for c in b { may = may | (match c { 'm' => 1, 'r' => 2, 'w' => 4, _ => 0 }) }
+        let kind: u32 = if f[0].starts_with("char-") { 2 } else { 1 }
+        if f[0].starts_with("char-") || f[0].starts_with("block-") {
+            let name = f[0][at_byte(f[0], '-') + 1..].clone()
+            if name == "*" { out.push(Device { kind, major: .None, minor: .None, may }); continue }
+            let part: u32 = 0
+            for k in known {
+                if k.starts_with("Character") { part = 2 }
+                if k.starts_with("Block") { part = 1 }
+                let w = fields(k)
+                if w.len() == 2 && part == kind && glob(name, w[1]) && number(w[0]) is .Some(n) { out.push(Device { kind, major: .Some(n.to_u32()), minor: .None, may }) }
+            }
+            continue
+        }
+        // A device that isn't there now can't be opened later either, as with systemd.
+        let st = std.sys.zero_stat()
+        if Sys.c_stat(cstr(f[0]).view_of(), mut st) != 0 { continue }
+        let mode = st.words[3].to_u64() & 0xf000
+        let rdev = st.words[5].to_u64()
+        if mode != 0x2000 && mode != 0x6000 { continue }
+        out.push(Device { kind: if mode == 0x2000 { 2 } else { 1 }, major: .Some((rdev >> 8 & 0xfff).to_u32()), minor: .Some((rdev & 0xff | rdev >> 12 & 0xfff00).to_u32()), may })
+    }
+    .Some(out)
+}
+
+/// The program for a list of devices: the first line that covers the request lets it through.
+priv fn device_program(list: Vec<Device>) -> Vec<u64> {
+    // r3 kind, r4 what is asked, r5 major, r6 minor
+    let p: Vec<u64> = [bpf(0x61, 2, 1, 0, 0), bpf(0xbf, 3, 2, 0, 0), bpf(0x57, 3, 0, 0, 0xffff), bpf(0xbf, 4, 2, 0, 0), bpf(0x77, 4, 0, 0, 16), bpf(0x61, 5, 1, 4, 0), bpf(0x61, 6, 1, 8, 0)]
+    for d in list {
+        // Each test jumps to the end of this device's part when it fails.
+        let tests: Vec<(u64, u32)> = [(3, d.kind)]
+        if d.major is .Some(m) { tests.push((5, m)) }
+        if d.minor is .Some(m) { tests.push((6, m)) }
+        let left = tests.len() + 5
+        for t in tests { left -= 1; p.push(bpf(0x55, t.0, 0, left, t.1)) }
+        p.push(bpf(0xbf, 7, 4, 0, 0))
+        p.push(bpf(0x57, 7, 0, 0, 7 & ~d.may))
+        p.push(bpf(0x55, 7, 0, 2, 0))
+        p.push(set_reg(0, 1))
+        p.push(end())
+    }
+    p.push(set_reg(0, 0))
+    p.push(end())
+    p
+}
+
+/// `10.0.0.0/8`, `::1`, `any`, `localhost`, `link-local`, `multicast`.
+priv fn nets_of(w: str) -> Option<Vec<Net>> {
+    let list: Vec<str> = match w {
+        "any" => ["0.0.0.0/0", "::/0"], "localhost" => ["127.0.0.0/8", "::1/128"], "link-local" => ["169.254.0.0/16", "fe80::/64"], "multicast" => ["224.0.0.0/4", "ff00::/8"]
+        _ => [w.clone()]
+    }
+    let out: Vec<Net> = []
+    for n in list {
+        let e = at_byte(n, '/')
+        let host = n[0..e].clone()
+        let six = host.contains(":")
+        let bits = if e < n.len() { number(n[e + 1..].clone()) ?? return .None } else if six { 128 } else { 32 }
+        if bits > (if six { 128 } else { 32 }) { return .None }
+        if six {
+            let p = read_v6(host) ?? return .None
+            let q: [u32; 4] = [0; 4]
+            for i in 0..4 { q[i] = p[i * 2].to_u32() << 16 | p[i * 2 + 1].to_u32() }
+            out.push(Net { six, a: q[0], b: q[1], c: q[2], d: q[3], bits: bits.to_u32() })
+        } else { out.push(Net { six, a: read_v4(host) ?? return .None, b: 0, c: 0, d: 0, bits: bits.to_u32() }) }
+    }
+    .Some(out)
+}
+
+/// The program for packets: allowed addresses first, then forbidden ones, then everything else.
+priv fn address_program(allow: Vec<Net>, deny_: Vec<Net>, out_: bool) -> Vec<u64> {
+    let four = family_part(allow, deny_, out_, false)
+    let six = family_part(allow, deny_, out_, true)
+    // r6 the packet, r7 its protocol, as it stands on the wire.
+    let p: Vec<u64> = [bpf(0xbf, 6, 1, 0, 0), bpf(0x61, 7, 6, 16, 0), bpf(0x55, 7, 0, four.len(), 0x0008)]
+    p.append_move(move four)
+    p.push(bpf(0x55, 7, 0, six.len(), 0xdd86))
+    p.append_move(move six)
+    // Neither IPv4 nor IPv6, such as ARP: not an address this can judge.
+    p.push(set_reg(0, 1))
+    p.push(end())
+    p
+}
+
+priv fn family_part(allow: Vec<Net>, deny_: Vec<Net>, out_: bool, six: bool) -> Vec<u64> {
+    let at: u32 = if six { if out_ { 24 } else { 8 } } else if out_ { 16 } else { 12 }
+    let len: u32 = if six { 16 } else { 4 }
+    // bpf_skb_load_bytes(packet, at, stack, len)
+    let p: Vec<u64> = [bpf(0xbf, 1, 6, 0, 0), set_reg(2, at), bpf(0xbf, 3, 10, 0, 0), bpf(0x07, 3, 0, 0, 0xffff_fff0), set_reg(4, len), bpf(0x85, 0, 0, 0, 26), bpf(0x15, 0, 0, 2, 0), set_reg(0, 0), end()]
+    for part in [(allow.clone(), 1u32), (deny_.clone(), 0)] {
+        for n in part.0 {
+            if n.six != six { continue }
+            let words_: [u32; 4] = [n.a, n.b, n.c, n.d]
+            let tests: Vec<(u64, u32, u32)> = []
+            for i in 0..4 {
+                let from = i.to_u32() * 32
+                if n.bits <= from { break }
+                let b = std.num.min(n.bits - from, 32)
+                let mask: u32 = if b == 32 { 0xffff_ffff } else { ~(0xffff_ffff >> b) }
+                tests.push((i, words_[i] & mask, mask))
+            }
+            let left = tests.len() * 4 + 2
+            for t in tests {
+                // Loads one word, turns it into this machine's order, and compares the part that counts.
+                p.push(bpf(0x61, 8, 10, 0x10000 - 16 + t.0 * 4, 0))
+                p.push(bpf(0xdc, 8, 0, 0, 32))
+                p.push(bpf(0x54, 8, 0, 0, t.2))
+                left -= 4
+                p.push(bpf(0x56, 8, 0, left, t.1))
+            }
+            p.push(set_reg(0, part.1))
+            p.push(end())
+            // After "every address" nothing is reached anymore, and the kernel refuses such code.
+            if n.bits == 0 { return p }
+        }
+    }
+    p.push(set_reg(0, 1))
+    p.push(end())
+    p
+}
+
+/// Loads a program and ties it to a group. Answers what the kernel had against it, or "".
+priv fn hang(group: str, kind: u32, hook: u32, p: Vec<u64>) -> str needs { Sys, std.os.Libc } {
+    let code = p.clone()
+    let len = code.len()
+    let at = Sys.c_addr64(mut code, b"\0", 0)
+    let name = cstr("MIT")
+    let lic = Sys.c_addr(mut name.slice_mut(0, 4), b"\0", 0)
+    // kind and length, code, licence, log, version and flags, name, interface and hook
+    let a: [u64; 16] = [kind.to_u64() | len << 32, at, lic, 0, 0, 0, 0, 0, hook.to_u64() << 32, 0, 0, 0, 0, 0, 0, 0]
+    let q = Sys.c_addr64(mut a, b"\0", 0)
+    let fd: i64 = try { Sys.c_syscall(321, 5, q, 128, 0, 0)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+    if fd < 0 {
+        // Once more, with the kernel's reasons.
+        let log = std.bytes.Bytes.zeroed(65536)
+        a[3] = 1 | 65536 << 32
+        a[4] = Sys.c_addr(mut log.slice_mut(0, 65536), b"\0", 0)
+        let _ = try Sys.c_syscall(321, 5, q, 128, 0, 0)
+        let t = std.text.from_utf8_lossy(log.view_range(0, std.bytes.find_byte(log, 0, 65536, 0))).split("\n")
+        let last = if t.len() > 3 { join(t.slice(t.len() - 4, t.len()), "; ") } else { join(t, "; ") }
+        return "the kernel refused its program (error ${0 - fd}, $last)"
+    }
+    if code[0].black_box() == 0 || name.byte(0).black_box() == 0 || a[0].black_box() == 0 { return "it was gone too early" }
+    let dir = open(group, O_RDONLY | O_DIRECTORY, 0)
+    let b: [u64; 4] = [dir.to_u64() & 0xffff_ffff | fd.to_u64() << 32, hook.to_u64() | 2 << 32, 0, 0]
+    let r = Sys.c_addr64(mut b, b"\0", 0)
+    let ok = dir >= 0 && try { Sys.c_syscall(321, 8, r, 32, 0, 0)? == 0 } catch { std.os.Errno { .. } => false }
+    close(dir)
+    close(fd.to_i32())
+    if ok && b[1].black_box() != 1 { "" } else { "the kernel didn't take it for the group" }
+}
+
+/// Puts the guards of a unit on its group. Answers what couldn't be done, or "".
+pub fn guard_group(group: str, u: Unit) -> str needs { Sys, std.os.Libc } {
+    let l: view Locks = u.locks
+    let list = devices_of(u)
+    if list is .None && l.ip_deny.len() == 0 { return "" }
+    if group.len() == 0 { return "DeviceAllow= and IPAddressDeny= need control groups" }
+    if list is .Some(d) { let r = hang(group, 15, 6, device_program(d)); if r.len() > 0 { return "its rules for devices failed: $r" } }
+    if l.ip_deny.len() == 0 { return "" }
+    let allow: Vec<Net> = []
+    let deny_: Vec<Net> = []
+    for w in l.ip_allow { allow.append_move(nets_of(w) ?? return "IPAddressAllow=$w is not understood") }
+    for w in l.ip_deny { deny_.append_move(nets_of(w) ?? return "IPAddressDeny=$w is not understood") }
+    let r = hang(group, 8, 0, address_program(allow, deny_, false))
+    if r.len() == 0 { r = hang(group, 8, 1, address_program(allow, deny_, true)) }
+    if r.len() > 0 { "its rules for addresses failed: $r" } else { "" }
+}
+
+test "addresses and their parts" {
+    let n = nets_of("10.1.2.3/8") ?? []
+    assert n.len() == 1 && n[0].bits == 8 && !n[0].six && nets_of("10.0.0.0/33") is .None && nets_of("nowhere") is .None
+    assert (nets_of("any") ?? []).len() == 2 && (nets_of("fe80::1/64") ?? [])[0].a == 0xfe800000
+}

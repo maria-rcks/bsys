@@ -16,7 +16,7 @@ pub enum Again { No, Always, OnSuccess, OnFailure, OnAbnormal, OnAbort, OnWatchd
 @derive(Copy, Eq)
 pub enum KillMode { Group, Mixed, Process, None }
 
-pub struct Command { path: str, args: Vec<str>, may_fail: bool, raw_env: bool, full_rights: bool }
+pub struct Command { path: str, args: Vec<str>, may_fail: bool, raw_env: bool, full_rights: bool, keep_user: bool = false }
 
 /// A test before the start: `ConditionPathExists=!/x` and its family.
 pub struct Check { what: str, value: str, any: bool, not: bool, hard: bool }
@@ -29,6 +29,21 @@ pub struct Folder { kind: str, name: str, mode: u32 }
 pub struct Listen { kind: str, address: str }
 
 pub struct TimerRule { base: str, span: u64, calendar: str }
+
+/// What a service is kept away from. `lock.blood`, `guard.blood` and `rooms.blood` do the work.
+pub struct Locks {
+    // System calls
+    calls: Vec<str> = [], call_error: str = "", log_calls: Vec<str> = [], families: Vec<str> = [], spaces: Vec<str> = [], archs: Vec<str> = []
+    no_wx: bool = false, no_realtime: bool = false, no_suid: bool = false, personality: bool = false
+    clock: bool = false, modules: bool = false, kernel_log: bool = false, hostname: bool = false
+    // Files and spaces of its own
+    devices: bool = false, tunables: bool = false, cgroups: str = "", proc_: str = "", only_pids: bool = false
+    net: bool = false, net_path: str = "", ipc: bool = false, users: str = "", mounts: bool = false
+    binds: Vec<str> = [], binds_ro: Vec<str> = [], temp: Vec<str> = [], no_exec: Vec<str> = [], exec: Vec<str> = []
+    // Devices and addresses
+    policy: str = "", allow: Vec<str> = [], ip_allow: Vec<str> = [], ip_deny: Vec<str> = []
+    remove_ipc: bool = false, keyring: str = "", secure_bits: u32 = 0, apparmor: str = "", tmp_apart: bool = false
+}
 
 pub struct Unit {
     name: str, kind: Kind, load: Load = .NotFound, error: str = "", fragment: str = "", dropins: Vec<str> = [], aliases: Vec<str> = []
@@ -60,13 +75,19 @@ pub struct Unit {
     swap_max: u64 = 18446744073709551615, cpu_quota: u64 = 0, cpu_weight: u64 = 0, io_weight: u64 = 0, tasks_max: u64 = 0, oom_group: bool = false, delegate: bool = false
     // Socket
     listen: Vec<Listen> = [], accept: bool = false, socket_service: str = "", socket_mode: u32 = 438, dir_mode: u32 = 493, socket_user: str = "", socket_group: str = ""
-    backlog: i32 = 4096, socket_links: Vec<str> = [], remove_on_stop: bool = false, fd_name: str = "", v6_only: str = "", reuse_port: bool = false, free_bind: bool = false
+    backlog: i32 = 4096, socket_links: Vec<str> = [], remove_on_stop: bool = false, writable: bool = false, fd_name: str = "", v6_only: str = "", reuse_port: bool = false, free_bind: bool = false
     pass_cred: bool = false, no_delay: bool = false, keep_alive: bool = false, max_connections: u64 = 64, recv_buffer: u64 = 0, send_buffer: u64 = 0
     // Timer and path
     rules: Vec<TimerRule> = [], timer_unit: str = "", persistent: bool = false, random_delay: u64 = 0, accuracy: u64 = 60_000_000
     watches: Vec<Listen> = [], make_dir: bool = false
     // Mount and swap
     what: str = "", where_: str = "", fs: str = "", options: str = ""
+    locks: Locks = Locks {}, filters: Vec<Vec<u64>> = []
+    sched: str = "", sched_prio: u32 = 0, sched_reset: bool = false, affinity: str = "", io_class: str = "", io_prio: u32 = 4, hear_sigpipe: bool = false
+    creds_load: Vec<str> = [], creds_set: Vec<str> = [], creds_import: Vec<str> = []
+    /// Protections that the unit asks for and bsys can't give. It doesn't start with any, unless
+    /// its own drop-in says `X-BsysUnprotected=yes`.
+    unsafe_: Vec<str> = [], unprotected: bool = false
     /// Settings that are read but not applied yet. `status` and `bsys check` show them.
     not_applied: Vec<str> = [], odd: Vec<str> = []
 }
@@ -195,6 +216,9 @@ pub fn load_unit(x: Index, f: Facts, name: str) -> Unit needs { Sys, std.os.Libc
         for p in drop_ins(x, name) {
             if read_text(p) is .Some(t) {
                 parse_settings(t, mut sets, mut odd)
+                // Only from a folder that names this unit, never from one for many units.
+                let folder = base_of(dir_of(p))
+                if folder == "$name.d" || folder == "${template_of(name) ?? "-"}.d" { for l in t.split("\n") { if after(l.trim(), "X-BsysUnprotected=") is .Some(v) { u.unprotected = yes_no(v) ?? false } } }
                 u.dropins.push(p.clone())
             }
         }
@@ -209,6 +233,11 @@ pub fn load_unit(x: Index, f: Facts, name: str) -> Unit needs { Sys, std.os.Libc
     if u.load == .NotFound && (u.kind == .Slice || u.kind == .Target && u.wants.len() > 0) { u.load = .Loaded }
     for s in sets { apply(mut u, s, f) }
     for o in odd { u.odd.push(o.clone()) }
+    // Labels of a guard that this kernel doesn't run mean nothing, here as with systemd.
+    if u.unsafe_.len() > 0 {
+        if !exists("/sys/fs/selinux/enforce") { u.unsafe_.retain { w => !w.starts_with("SELinux") } }
+        if !exists("/sys/fs/smackfs") { u.unsafe_.retain { w => !w.starts_with("Smack") } }
+    }
     finish(mut u, f)
     u
 }
@@ -305,11 +334,14 @@ priv fn commands(mut to: Vec<Command>, value: str, u_name: str, fragment: str, f
             if b[i] == '-' { c.may_fail = true }
             else if b[i] == '@' { named = true }
             else if b[i] == ':' { c.raw_env = true }
-            else if b[i] == '+' || b[i] == '!' { c.full_rights = true }
+            else if b[i] == '+' { c.full_rights = true }
+            // `!` keeps the user of the manager, but every other protection stays.
+            else if b[i] == '!' { c.keep_user = true }
             else { break }
             i += 1
         }
         c.path = expand(w[i..].clone(), u_name, fragment, f)
+        while c.path.starts_with("//") { c.path = c.path[1..].clone() }
         if c.path.len() == 0 { ok = false }
         // With `@` the next word is the name the program sees.
         if !named { c.args.push(c.path.clone()) }
@@ -403,8 +435,8 @@ priv fn apply(mut u: Unit, s: Setting, f: Facts) {
             "DefaultInstance" => u.default_instance = move v
             _ => u.not_applied.push(s.key.clone())
         }
-        "Service" => if !service_setting(mut u, s.key, v, n, f) && !program_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v) { u.not_applied.push(s.key.clone()) }
-        "Socket" => if !socket_setting(mut u, s.key, v, n, f) && !program_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v) { u.not_applied.push(s.key.clone()) }
+        "Service" => if !service_setting(mut u, s.key, v, n, f) && !program_setting(mut u, s.key, v, n, f) && !lock_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v) { left_out(mut u, s.key, v) }
+        "Socket" => if !socket_setting(mut u, s.key, v, n, f) && !program_setting(mut u, s.key, v, n, f) && !lock_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v) { left_out(mut u, s.key, v) }
         "Slice" | "Scope" => if !share_setting(mut u, s.key, v) { u.not_applied.push(s.key.clone()) }
         "Timer" => timer_setting(mut u, s.key, v, n, f)
         "Path" => path_setting(mut u, s.key, v, n, f)
@@ -416,10 +448,103 @@ priv fn apply(mut u: Unit, s: Setting, f: Facts) {
             "TimeoutSec" => time(mut u.start_timeout, v)
             "Priority" => u.options = if u.options.len() > 0 { "${u.options},pri=$v" } else { "pri=$v" }
             "DirectoryMode" | "SloppyOptions" | "LazyUnmount" | "ForceUnmount" | "ReadWriteOnly" => ()
-            _ => u.not_applied.push(s.key.clone())
+            _ => if !program_setting(mut u, s.key, v, n, f) && !lock_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v) { left_out(mut u, s.key, v) }
         }
         _ => u.not_applied.push("[${s.section}] ${s.key}")
     }
+}
+
+/// A setting that bsys doesn't know or can't do. When it protects something, the unit won't start.
+priv fn left_out(mut u: Unit, key: str, v: str) {
+    add_new(mut u.not_applied, key)
+    // Turned off, or set back to nothing: there is nothing to miss.
+    if v.len() == 0 || yes_no(v) == .Some(false) { return }
+    for w in ["Protect", "Private", "Restrict", "Deny", "NoExec", "Inaccessible", "SystemCall", "MemoryDeny", "SocketBind", "IPAddress", "IPIngress", "IPEgress", "RootHash", "RootVerity", "RootImage", "RootEphemeral", "NetworkNamespace", "JoinsNamespace", "SELinux", "Smack", "BPFProgram", "MountImages", "ExtensionImages", "ExtensionDirectories", "LoadCredentialEncrypted", "SetCredentialEncrypted"] {
+        if key.starts_with(w) { u.unsafe_.push("$key=$v"); return }
+    }
+}
+
+/// A yes or no that protects. Anything else can't be passed over.
+priv fn strict(mut to: bool, mut bad_: Vec<str>, key: str, v: str) { if yes_no(v) is .Some(b) { to = b } else if v.len() == 0 { to = false } else { bad_.push("$key=$v") } }
+
+/// Settings that keep a service away from the rest of the machine.
+priv fn lock_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool {
+    match key {
+        "SystemCallFilter" => if v.len() == 0 { u.locks.calls.clear() } else { u.locks.calls.push(v.clone()) }
+        "SystemCallErrorNumber" => u.locks.call_error = v.clone()
+        "SystemCallLog" => turned(mut u.locks.log_calls, v)
+        "SystemCallArchitectures" => { if v.len() == 0 { u.locks.archs.clear() }; for w in fields(v) { add_new(mut u.locks.archs, w) } }
+        "RestrictAddressFamilies" => if v == "none" { u.locks.families = ["none"] } else { turned(mut u.locks.families, v) }
+        "RestrictNamespaces" => match yes_no(v) {
+            .Some(true) => u.locks.spaces = ["~", "cgroup", "ipc", "net", "mnt", "pid", "user", "uts", "time"]
+            .Some(false) => u.locks.spaces.clear()
+            _ => turned(mut u.locks.spaces, v)
+        }
+        "MemoryDenyWriteExecute" => strict(mut u.locks.no_wx, mut u.unsafe_, key, v)
+        "RestrictRealtime" => strict(mut u.locks.no_realtime, mut u.unsafe_, key, v)
+        "RestrictSUIDSGID" => strict(mut u.locks.no_suid, mut u.unsafe_, key, v)
+        "LockPersonality" => strict(mut u.locks.personality, mut u.unsafe_, key, v)
+        "ProtectClock" => strict(mut u.locks.clock, mut u.unsafe_, key, v)
+        "ProtectKernelModules" => strict(mut u.locks.modules, mut u.unsafe_, key, v)
+        "ProtectKernelLogs" => strict(mut u.locks.kernel_log, mut u.unsafe_, key, v)
+        "ProtectHostname" => strict(mut u.locks.hostname, mut u.unsafe_, key, v)
+        "ProtectKernelTunables" => strict(mut u.locks.tunables, mut u.unsafe_, key, v)
+        "ProtectControlGroups" => u.locks.cgroups = match yes_no(v) { .Some(true) => "yes", .Some(false) => "", _ => { if v.len() > 0 && v != "private" && v != "strict" { u.unsafe_.push("$key=$v") }; v.clone() } }
+        "PrivateDevices" => strict(mut u.locks.devices, mut u.unsafe_, key, v)
+        "PrivateNetwork" => strict(mut u.locks.net, mut u.unsafe_, key, v)
+        "NetworkNamespacePath" => u.locks.net_path = expand(v, n, u.fragment, f)
+        "PrivateIPC" => strict(mut u.locks.ipc, mut u.unsafe_, key, v)
+        "PrivateMounts" => strict(mut u.locks.mounts, mut u.unsafe_, key, v)
+        "PrivateUsers" => u.locks.users = match yes_no(v) { .Some(true) => "self", .Some(false) => "", _ => { if v.len() > 0 && v != "self" && v != "identity" { u.unsafe_.push("$key=$v") }; v.clone() } }
+        "ProtectProc" => { if v.len() > 0 && !has(["default", "noaccess", "invisible", "ptraceable"], v) { u.unsafe_.push("$key=$v") }; u.locks.proc_ = if v == "default" { "" } else { v.clone() } }
+        "ProcSubset" => { if v.len() > 0 && v != "all" && v != "pid" { u.unsafe_.push("$key=$v") }; u.locks.only_pids = v == "pid" }
+        "BindPaths" => words(mut u.locks.binds, v, n, f)
+        "BindReadOnlyPaths" => words(mut u.locks.binds_ro, v, n, f)
+        "TemporaryFileSystem" => words(mut u.locks.temp, v, n, f)
+        "NoExecPaths" => words(mut u.locks.no_exec, v, n, f)
+        "ExecPaths" => words(mut u.locks.exec, v, n, f)
+        "DevicePolicy" => { if v.len() > 0 && !has(["auto", "closed", "strict"], v) { u.unsafe_.push("$key=$v") }; u.locks.policy = v.clone() }
+        "DeviceAllow" => if v.len() == 0 { u.locks.allow.clear() } else { u.locks.allow.push(expand(v, n, u.fragment, f)) }
+        "IPAddressAllow" => { if v.len() == 0 { u.locks.ip_allow.clear() }; for w in fields(v) { u.locks.ip_allow.push(w.clone()) } }
+        "IPAddressDeny" => { if v.len() == 0 { u.locks.ip_deny.clear() }; for w in fields(v) { u.locks.ip_deny.push(w.clone()) } }
+        "RemoveIPC" => strict(mut u.locks.remove_ipc, mut u.unsafe_, key, v)
+        "KeyringMode" => { if !has(["inherit", "private", "shared"], v) { u.unsafe_.push("$key=$v") }; u.locks.keyring = v.clone() }
+        "SecureBits" => {
+            let bits: u32 = 0
+            for w in fields(v) { let b: u32 = match w { "noroot" => 1, "noroot-locked" => 2, "no-setuid-fixup" => 4, "no-setuid-fixup-locked" => 8, "keep-caps" => 16, "keep-caps-locked" => 32, _ => { u.unsafe_.push("$key=$w"); 0 } }; bits = bits | b }
+            u.locks.secure_bits = if v.len() == 0 { 0 } else { u.locks.secure_bits | bits }
+        }
+        "AppArmorProfile" => u.locks.apparmor = expand(v, n, u.fragment, f)
+        "LoadCredential" => if v.len() == 0 { u.creds_load.clear() } else { u.creds_load.push(expand(v, n, u.fragment, f)) }
+        "SetCredential" => if v.len() == 0 { u.creds_set.clear() } else { u.creds_set.push(expand(v, n, u.fragment, f)) }
+        "ImportCredential" => words(mut u.creds_import, v, n, f)
+        "CPUSchedulingPolicy" => u.sched = v.clone()
+        "CPUSchedulingPriority" => u.sched_prio = (number(v) ?? 0).to_u32()
+        "CPUSchedulingResetOnFork" => flag(mut u.sched_reset, v)
+        "CPUAffinity" => u.affinity = v.clone()
+        "IOSchedulingClass" => u.io_class = v.clone()
+        "IOSchedulingPriority" => u.io_prio = std.num.min(number(v) ?? 4, 7).to_u32()
+        "IgnoreSIGPIPE" => u.hear_sigpipe = !(yes_no(v) ?? true)
+        _ => return false
+    }
+    true
+}
+
+/// A list where `~` in front turns the meaning around. The first line decides; later lines of the
+/// other kind take away.
+priv fn turned(mut to: Vec<str>, v: str) {
+    if v.len() == 0 { to.clear(); return }
+    let not = v.starts_with("~")
+    let list = fields(if not { v[1..].clone() } else { v.clone() })
+    if to.len() == 0 {
+        if not { to.push("~") }
+        for w in list { add_new(mut to, w) }
+        // An empty list of what is allowed allows nothing.
+        if to.len() == 0 { to.push("none") }
+        return
+    }
+    let was = to[0] == "~"
+    for w in list { if was == not { add_new(mut to, w) } else { to.retain { x => x != w } } }
 }
 
 priv fn unit_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) {
@@ -533,8 +658,7 @@ priv fn program_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool
         "PAMName" => { u.pam = v.clone(); u.not_applied.push("PAMName") }
         "Group" => u.group = expand(v, n, fr, f)
         "SupplementaryGroups" => words(mut u.groups, v, n, f)
-        // Until bsys can make such users, the unit runs as root, and `status` has to say so.
-        "DynamicUser" => { flag(mut u.dynamic_user, v); if u.dynamic_user { u.not_applied.push("DynamicUser") } }
+        "DynamicUser" => strict(mut u.dynamic_user, mut u.unsafe_, key, v)
         "WorkingDirectory" => {
             u.work_dir_may_miss = v.starts_with("-")
             u.work_dir = expand(if u.work_dir_may_miss { v[1..].clone() } else { v.clone() }, n, fr, f)
@@ -563,16 +687,16 @@ priv fn program_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool
         "StandardError" => u.stderr = expand(v, n, fr, f)
         "TTYPath" => u.tty = expand(v, n, fr, f)
         "SyslogIdentifier" => u.ident = expand(v, n, fr, f)
-        "NoNewPrivileges" => flag(mut u.no_new_rights, v)
+        "NoNewPrivileges" => strict(mut u.no_new_rights, mut u.unsafe_, key, v)
         "CapabilityBoundingSet" => u.caps_bound = .Some(caps(v, u.caps_bound ?? 0, u.caps_bound is .None))
         "AmbientCapabilities" => u.caps_ambient = caps(v, u.caps_ambient, false)
-        "PrivateTmp" => u.private_tmp = yes_no(v) ?? (v == "disconnected")
-        "ProtectSystem" => u.protect_system = if v == "strict" || v == "full" { v.clone() } else if yes_no(v) ?? false { "yes" } else { "" }
-        "ProtectHome" => u.protect_home = if v == "read-only" || v == "tmpfs" { v.clone() } else if yes_no(v) ?? false { "yes" } else { "" }
+        "PrivateTmp" => { u.locks.tmp_apart = v == "disconnected"; if !u.locks.tmp_apart { strict(mut u.private_tmp, mut u.unsafe_, key, v) } else { u.private_tmp = true } }
+        "ProtectSystem" => { if v.len() > 0 && yes_no(v) is .None && v != "strict" && v != "full" { u.unsafe_.push("$key=$v") }; u.protect_system = if v == "strict" || v == "full" { v.clone() } else if yes_no(v) ?? false { "yes" } else { "" } }
+        "ProtectHome" => { if v.len() > 0 && yes_no(v) is .None && v != "read-only" && v != "tmpfs" { u.unsafe_.push("$key=$v") }; u.protect_home = if v == "read-only" || v == "tmpfs" { v.clone() } else if yes_no(v) ?? false { "yes" } else { "" } }
         "ReadOnlyPaths" | "ReadOnlyDirectories" => words(mut u.read_only, v, n, f)
         "ReadWritePaths" | "ReadWriteDirectories" => words(mut u.read_write, v, n, f)
         "InaccessiblePaths" | "InaccessibleDirectories" => words(mut u.hidden, v, n, f)
-        "IgnoreSIGPIPE" | "SyslogFacility" | "SyslogLevel" | "SyslogLevelPrefix" => ()
+        "SyslogFacility" | "SyslogLevel" | "SyslogLevelPrefix" => ()
         _ => return false
     }
     true
@@ -608,7 +732,7 @@ priv fn share_setting(mut u: Unit, key: str, v: str) -> bool {
 priv fn socket_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool {
     if after(key, "Listen") is .Some(kind) {
         match kind {
-            "Stream" | "Datagram" | "SequentialPacket" | "FIFO" | "Netlink" => {
+            "Stream" | "Datagram" | "SequentialPacket" | "FIFO" | "Netlink" | "Special" => {
                 if v.len() == 0 { u.listen.clear(); return true }
                 let a = expand(v, n, u.fragment, f)
                 if after(a, "/var/run/") is .Some(r) { a = "/run/$r" }
@@ -627,6 +751,7 @@ priv fn socket_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool 
         "SocketGroup" => u.socket_group = expand(v, n, "", f)
         "Backlog" => u.backlog = std.num.min(number(v) ?? 4096, 1 << 20).to_i32()
         "Symlinks" => words(mut u.socket_links, v, n, f)
+        "Writable" => flag(mut u.writable, v)
         "RemoveOnStop" => flag(mut u.remove_on_stop, v)
         "FileDescriptorName" => u.fd_name = expand(v, n, "", f)
         "BindIPv6Only" => u.v6_only = v.clone()
@@ -714,6 +839,21 @@ priv fn finish_mount(mut u: Unit, f: Facts) {
     add_new(mut u.before, "umount.target")
 }
 
+/// The name of a dynamic user: that of the unit, when a user may be called so.
+priv fn dynamic_name(name: str) -> str {
+    let p = prefix_of(name)
+    let b: [u8] = p
+    let ok = b.len() > 0 && b.len() < 32 && (std.text.is_ascii_alpha(b[0]) || b[0] == '_')
+    for c in b { if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { ok = false } }
+    if ok { return p }
+    let h: u64 = 14695981039346656037
+    let d: [u8] = name
+    for c in d { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    let t = std.bytes.Bytes.new()
+    t.push_hex(h, 16, std.enc.Case.Lower)
+    "_du${std.text.from_utf8_lossy(t)}"
+}
+
 priv fn bad(mut u: Unit, why: str) {
     if u.load == .Loaded { u.load = .Bad; u.error = why.clone() }
 }
@@ -729,6 +869,35 @@ priv fn finish(mut u: Unit, f: Facts) {
     let modes: Vec<Folder> = u.folders.filter { d => d.name.len() == 0 }
     u.folders.retain { d => d.name.len() > 0 }
     for d in mut u.folders { for m in modes { if m.kind == d.kind { d.mode = m.mode } } }
+    if u.dynamic_user {
+        // A user that exists only while the unit runs. Nothing it leaves behind may give rights to
+        // whoever gets the same number next.
+        if u.user.len() == 0 { u.user = dynamic_name(u.name) }
+        if u.group.len() == 0 { u.group = u.user.clone() }
+        u.private_tmp = true
+        u.no_new_rights = true
+        u.locks.no_suid = true
+        u.locks.remove_ipc = true
+        u.protect_system = "strict"
+        if u.protect_home.len() == 0 { u.protect_home = "read-only" }
+    }
+    // Rights that belong to what is protected go away with it.
+    let gone: u64 = 0
+    if u.locks.clock { gone = gone | cap_bit("cap_sys_time") | cap_bit("cap_wake_alarm") }
+    if u.locks.modules { gone = gone | cap_bit("cap_sys_module") }
+    if u.locks.kernel_log { gone = gone | cap_bit("cap_syslog") }
+    if u.locks.devices { gone = gone | cap_bit("cap_mknod") | cap_bit("cap_sys_rawio") }
+    if gone != 0 { u.caps_bound = .Some((u.caps_bound ?? ALL_CAPS) & ~gone); u.caps_ambient = u.caps_ambient & ~gone }
+    if u.locks.devices && u.locks.policy != "strict" { u.locks.policy = "closed" }
+    if u.locks.clock && (u.locks.policy == "closed" || u.locks.policy == "strict" || u.locks.allow.len() > 0) { u.locks.allow.push("char-rtc r") }
+    if !f.system {
+        // An ordinary user can't give a service a view of its own.
+        let l: view Locks = u.locks
+        if u.private_tmp || u.protect_system.len() > 0 || u.protect_home.len() > 0 || u.read_only.len() > 0 || u.hidden.len() > 0 || u.dynamic_user || l.devices || l.tunables || l.cgroups.len() > 0 || l.proc_.len() > 0 || l.net || l.ipc || l.users.len() > 0 || l.allow.len() > 0 || l.ip_deny.len() > 0 || l.policy.len() > 0 || l.modules || l.kernel_log { u.unsafe_.push("settings that only the system's manager can apply") }
+    }
+    let odd_: Vec<str> = []
+    u.filters = filters_of(u, mut odd_)
+    u.unsafe_.append_move(move odd_)
     if u.kind == .Service {
         if !u.how_set && u.bus_name.len() > 0 { u.how = .Dbus }
         if !u.how_set && u.start.len() == 0 && u.bus_name.len() == 0 { u.how = .Oneshot }
@@ -787,7 +956,7 @@ test "a service file becomes a unit" {
     assert u.start.len() == 1 && u.start[0].path == "/bin/y" && u.start[0].args.len() == 1 && u.start[0].args[0] == "z"
     assert u.memory_max == 1 << 30 && u.cpu_quota == 15000 && u.limits[0].soft == 1024 && u.limits[0].hard == 4096
     assert u.folders.len() == 1 && u.folders[0].mode == 448 && u.caps_bound == .Some(33)
-    assert u.not_applied.len() == 1 && has(u.after, "network.target") && has(u.after, "basic.target") && has(u.conflicts, "shutdown.target")
+    assert u.not_applied.len() == 0 && u.unsafe_.len() == 0 && u.filters.len() == 1 && has(u.after, "network.target") && has(u.after, "basic.target") && has(u.conflicts, "shutdown.target")
     assert u.checks.len() == 1 && u.checks[0].not && !u.checks[0].hard
 }
 

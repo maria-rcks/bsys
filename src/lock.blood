@@ -1,0 +1,456 @@
+/// What a service may ask of the kernel: programs that the kernel runs at each system call, and
+/// others that it runs when the service opens a device or sends a packet. They are made when the
+/// unit is read, so a start only has to load them.
+namespace bsys
+
+const ARCH_64: u32 = 0xc000003e
+const ARCH_32: u32 = 0x40000003
+const ALLOW: u32 = 0x7fff0000
+const KILL: u32 = 0x80000000
+const LOG: u32 = 0x7ffc0000
+const EPERM: u32 = 0x00050001
+const ENOSYS: u32 = 0x00050026
+const EAFNOSUPPORT: u32 = 0x00050061
+
+/// Calls by name, with both numbers.
+pub struct Calls { names: Map<str, u64>, x64: Vec<i32>, x86: Vec<i32>, groups: Map<str, Vec<str>> }
+
+pub fn Calls.read() -> Calls {
+    let c = Calls { names: Map.new(), x64: [], x86: [], groups: Map.new() }
+    for l in CALLS.split("\n") {
+        let f = fields(l)
+        if f.len() != 3 { continue }
+        c.names.insert(f[0].clone(), c.x64.len())
+        c.x64.push(if number(f[1]) is .Some(n) { n.to_i32() } else { -1 })
+        c.x86.push(if number(f[2]) is .Some(n) { n.to_i32() } else { -1 })
+    }
+    for l in CALL_GROUPS.split("\n") {
+        let f = fields(l)
+        if f.len() < 2 { continue }
+        c.groups.insert(f[0].clone(), f.slice(1, f.len()))
+    }
+    c
+}
+
+/// The calls that a name or a group stands for. False when nobody knows the name.
+fn Calls.add(c: Calls, name: str, mut out: Vec<u64>, deep: u64) -> bool {
+    if deep > 8 { return false }
+    if !name.starts_with("@") {
+        let .Some(i) = c.names.lookup(name) else { return false }
+        if !out.contains(i) { out.push(i) }
+        return true
+    }
+    if name == "@known" { for i in 0..c.x64.len() { if !out.contains(i) { out.push(i) } }; return true }
+    let .Some(list) = c.groups.lookup(name) else { return false }
+    // A group can name calls of other processors. Those don't exist here.
+    for n in list { let _ = c.add(n, mut out, deep + 1) }
+    true
+}
+
+/// What happens at each call: one entry for each number, for both kinds of programs.
+struct Table { x64: Vec<u32>, x86: Vec<u32>, rest: u32 }
+
+const NUMBERS: u64 = 512
+
+fn Table.new(action: u32, rest: u32) -> Table { Table { x64: [action for _ in 0..NUMBERS], x86: [action for _ in 0..NUMBERS], rest } }
+
+fn Table.set(mut t: Table, c: Calls, i: u64, action: u32) {
+    if i >= c.x64.len() { return }
+    let a = c.x64[i]
+    let b = c.x86[i]
+    if a >= 0 && a.to_u64() < NUMBERS { t.x64[a.to_u64()] = action }
+    if b >= 0 && b.to_u64() < NUMBERS { t.x86[b.to_u64()] = action }
+}
+
+// The kernel's small language for call filters: 8 bytes for each step.
+
+priv fn op(code: u64, yes: u64, no: u64, k: u32) -> u64 { code | yes << 16 | no << 24 | k.to_u64() << 32 }
+priv fn load(at: u32) -> u64 { op(0x20, 0, 0, at) }
+priv fn answer(action: u32) -> u64 { op(0x06, 0, 0, action) }
+priv fn jump(over: u64) -> u64 { op(0x05, 0, 0, over.to_u32()) }
+
+/// Picks the action for the loaded number by halving.
+priv fn tree(actions: Vec<u32>, rest: u32) -> Vec<u64> {
+    let from: Vec<u32> = []
+    let what: Vec<u32> = []
+    for i in 0..actions.len() { if what.len() == 0 || what[what.len() - 1] != actions[i] { from.push(i.to_u32()); what.push(actions[i]) } }
+    if what.len() == 0 || what[what.len() - 1] != rest { from.push(actions.len().to_u32()); what.push(rest) }
+    halve(from, what, 0, from.len())
+}
+
+priv fn halve(from: Vec<u32>, what: Vec<u32>, a: u64, b: u64) -> Vec<u64> {
+    if b - a <= 1 { return [answer(what[a])] }
+    let mid = a + (b - a) / 2
+    let left = halve(from, what, a, mid)
+    let right = halve(from, what, mid, b)
+    // At `from[mid]` and above it goes right, over the left half.
+    let out: Vec<u64> = [op(0x35, 0, 1, from[mid]), jump(left.len())]
+    out.append_move(move left)
+    out.append_move(move right)
+    out
+}
+
+/// A program for a table. Calls through the third door, x32, are never let in: no Debian program
+/// uses it, and it would be a way around the numbers.
+fn Table.program(t: Table) -> Vec<u64> {
+    let a = tree(t.x64, t.rest)
+    let b = tree(t.x86, t.rest)
+    let out: Vec<u64> = [load(4), op(0x15, 0, 1, ARCH_64), jump(3), op(0x15, 0, 1, ARCH_32), jump(4 + a.len()), answer(KILL)]
+    out.push(load(0))
+    out.push(op(0x35, 0, 1, 0x4000_0000))
+    out.push(answer(ENOSYS))
+    out.append_move(move a)
+    out.push(load(0))
+    out.append_move(move b)
+    out
+}
+
+/// A test of one argument of one call.
+@derive(Copy)
+enum Test {
+    /// Any of these bits is set.
+    Bits { mask: u32 }
+    /// All of these bits are set.
+    All { mask: u32 }
+    Is { value: u32 }
+    Always
+}
+
+struct Rule { call: str, arg: u32, when: Test, action: u32 }
+
+/// A program that lets everything through but what a rule names.
+priv fn rules(c: Calls, list: Vec<Rule>) -> Vec<u64> {
+    let one = part_of_rules(c, list, false)
+    let two = part_of_rules(c, list, true)
+    let out: Vec<u64> = [load(4), op(0x15, 0, 1, ARCH_64), jump(3), op(0x15, 0, 1, ARCH_32), jump(4 + one.len()), answer(KILL)]
+    out.push(load(0))
+    out.push(op(0x35, 0, 1, 0x4000_0000))
+    out.push(answer(ENOSYS))
+    out.append_move(move one)
+    out.append_move(move two)
+    out
+}
+
+priv fn part_of_rules(c: Calls, list: Vec<Rule>, small: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in list {
+        let i = c.names.lookup(r.call) ?? continue
+        let nr = if small { c.x86[i] } else { c.x64[i] }
+        if nr < 0 { continue }
+        let at = 16 + r.arg * 8
+        let body: Vec<u64> = match r.when {
+            .Always => [answer(r.action)]
+            .Is { value } => [load(at), op(0x15, 0, 1, value), answer(r.action)]
+            .Bits { mask } => [load(at), op(0x45, 0, 1, mask), answer(r.action)]
+            .All { mask } => [load(at), op(0x54, 0, 0, mask), op(0x15, 0, 1, mask), answer(r.action)]
+        }
+        out.push(load(0))
+        out.push(op(0x15, 0, body.len(), nr.to_u32()))
+        out.append_move(move body)
+    }
+    out.push(answer(ALLOW))
+    out
+}
+
+priv fn never(call: str) -> Rule { Rule { call: call.clone(), arg: 0, when: .Always, action: EPERM } }
+
+/// The calls that would undo a protection, for each setting that is only a list of calls.
+priv fn deny(c: Calls, names_: Vec<str>) -> Vec<u64> {
+    let t = Table.new(ALLOW, ALLOW)
+    for n in names_ { let list: Vec<u64> = []; let _ = c.add(n, mut list, 0); for i in list { t.set(c, i, EPERM) } }
+    t.program()
+}
+
+/// An error by name or number, as an answer to a call. `kill` ends the program.
+priv fn action_of(s: str) -> Option<u32> {
+    if s == "kill" { return .Some(KILL) }
+    if number(s) is .Some(n) { return if n > 0 && n < 4096 { .Some(0x00050000 | n.to_u32()) } else { .None } }
+    let all: [str; 40] = ["EPERM", "ENOENT", "ESRCH", "EINTR", "EIO", "ENXIO", "E2BIG", "ENOEXEC", "EBADF", "ECHILD", "EAGAIN", "ENOMEM", "EACCES", "EFAULT", "ENOTBLK", "EBUSY", "EEXIST", "EXDEV", "ENODEV", "ENOTDIR", "EISDIR", "EINVAL", "ENFILE", "EMFILE", "ENOTTY", "ETXTBSY", "EFBIG", "ENOSPC", "ESPIPE", "EROFS", "EMLINK", "EPIPE", "EDOM", "ERANGE", "EDEADLK", "ENAMETOOLONG", "ENOLCK", "ENOSYS", "ENOTEMPTY", "ELOOP"]
+    for i in 0..40 { if all[i] == s { return .Some(0x00050000 | (i + 1).to_u32()) } }
+    match s { "EOPNOTSUPP" | "ENOTSUP" => .Some(0x0005005f), "EAFNOSUPPORT" => .Some(EAFNOSUPPORT), "EUCLEAN" => .Some(0x00050075), _ => .None }
+}
+
+/// Address families by name.
+priv fn family_of(s: str) -> Option<u32> {
+    match s {
+        "AF_UNIX" | "AF_LOCAL" => .Some(1), "AF_INET" => .Some(2), "AF_AX25" => .Some(3), "AF_IPX" => .Some(4), "AF_APPLETALK" => .Some(5), "AF_X25" => .Some(9), "AF_INET6" => .Some(10)
+        "AF_KEY" => .Some(15), "AF_NETLINK" => .Some(16), "AF_PACKET" => .Some(17), "AF_RDS" => .Some(21), "AF_PPPOX" => .Some(24), "AF_LLC" => .Some(26), "AF_CAN" => .Some(29), "AF_TIPC" => .Some(30)
+        "AF_BLUETOOTH" => .Some(31), "AF_ALG" => .Some(38), "AF_NFC" => .Some(39), "AF_VSOCK" => .Some(40), "AF_KCM" => .Some(41), "AF_QIPCRTR" => .Some(42), "AF_XDP" => .Some(44)
+        _ => .None
+    }
+}
+
+const SPACES: [(str, u32); 8] = [("cgroup", 0x02000000), ("ipc", 0x08000000), ("net", 0x40000000), ("mnt", 0x00020000), ("pid", 0x20000000), ("user", 0x10000000), ("uts", 0x04000000), ("time", 0x80)]
+
+/// All call filters of a unit, in the order they are loaded. What can't be understood is added to
+/// `bad`, and then the unit doesn't start.
+pub fn filters_of(u: Unit, mut bad: Vec<str>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let l: view Locks = u.locks
+    let any = l.calls.len() > 0 || l.families.len() > 0 || l.spaces.len() > 0 || l.archs.len() > 0 || l.no_wx || l.no_realtime || l.no_suid || l.personality || l.clock || l.modules || l.kernel_log || l.hostname || l.devices || l.log_calls.len() > 0
+    if !any { return out }
+    let c = Calls.read()
+    if l.archs.len() > 0 {
+        // Only programs of these kinds may make calls at all.
+        let native = has(l.archs, "native") || has(l.archs, "x86-64")
+        for a in l.archs { if !has(["native", "x86-64", "x86", "x32", "arm", "arm64", "aarch64", "ppc", "ppc64", "ppc64-le", "s390", "s390x", "riscv64", "loongarch64", "mips", "mips64", "mips-le", "mips64-le", "mips64-n32", "mips64-le-n32", "parisc", "parisc64", "ia64"], a) { bad.push("SystemCallArchitectures=$a") } }
+        out.push(only_kinds(!native, !has(l.archs, "x86")))
+    }
+    if l.calls.len() > 0 { if call_list(c, l.calls, l.call_error, mut bad) is .Some(p) { out.push(p) } }
+    if l.families.len() > 0 {
+        let not = l.families[0] == "~"
+        let list: Vec<u32> = []
+        for i in 0..l.families.len() {
+            let w = l.families[i].clone()
+            if w == "~" || w == "none" { continue }
+            if family_of(w) is .Some(n) { list.push(n) } else { bad.push("RestrictAddressFamilies=$w") }
+        }
+        out.push(family_program(c, list, not))
+    }
+    if l.spaces.len() > 0 {
+        let mask: u32 = 0
+        let not = l.spaces[0] == "~"
+        for w in l.spaces {
+            if w == "~" { continue }
+            let hit = false
+            for s in SPACES { if s.0 == w { mask = mask | s.1; hit = true } }
+            if !hit { bad.push("RestrictNamespaces=$w") }
+        }
+        let all: u32 = 0
+        for s in SPACES { all = all | s.1 }
+        let shut = if not { mask } else { all & ~mask }
+        // `clone3` hides its flags behind an address, so programs are sent back to `clone`. A type
+        // of 0 for `setns` means any.
+        let r: Vec<Rule> = [
+            Rule { call: "clone3", arg: 0, when: .Always, action: ENOSYS }
+            Rule { call: "clone", arg: 0, when: .Bits { mask: shut & ~0x80 }, action: EPERM }
+            Rule { call: "unshare", arg: 0, when: .Bits { mask: shut }, action: EPERM }
+            Rule { call: "setns", arg: 1, when: .Is { value: 0 }, action: EPERM }
+            Rule { call: "setns", arg: 1, when: .Bits { mask: shut }, action: EPERM }
+        ]
+        if shut != 0 { out.push(rules(c, r)) }
+    }
+    if l.no_wx {
+        let r: Vec<Rule> = []
+        for n in ["mmap", "mmap2"] { r.push(Rule { call: n.clone(), arg: 2, when: .All { mask: 6 }, action: EPERM }) }
+        for n in ["mprotect", "pkey_mprotect"] { r.push(Rule { call: n.clone(), arg: 2, when: .Bits { mask: 4 }, action: EPERM }) }
+        r.push(Rule { call: "shmat", arg: 2, when: .Bits { mask: 0x8000 }, action: EPERM })
+        // The old call of 32-bit programs takes everything behind one address, and `ipc` does too.
+        out.push(rules(c, r))
+        let t = Table.new(ALLOW, ALLOW)
+        for n in ["mmap", "ipc"] { if c.names.lookup(n) is .Some(i) && c.x86[i] >= 0 { t.x86[c.x86[i].to_u64()] = EPERM } }
+        out.push(t.program())
+    }
+    if l.no_realtime {
+        let r: Vec<Rule> = []
+        // SCHED_OTHER, BATCH and IDLE stay. The newer call hides its policy behind an address.
+        for n in [1u32, 2, 4, 6, 7] { for more in [0u32, 0x4000_0000] { r.push(Rule { call: "sched_setscheduler", arg: 1, when: .Is { value: n | more }, action: EPERM }) } }
+        r.push(never("sched_setattr"))
+        out.push(rules(c, r))
+    }
+    if l.no_suid {
+        let r: Vec<Rule> = []
+        for n in [("chmod", 1u32), ("fchmod", 1), ("fchmodat", 2), ("fchmodat2", 2), ("mkdir", 1), ("mkdirat", 2), ("mknod", 1), ("mknodat", 2), ("creat", 1)] { r.push(Rule { call: n.0.clone(), arg: n.1, when: .Bits { mask: 3072 }, action: EPERM }) }
+        r.push(Rule { call: "openat2", arg: 0, when: .Always, action: ENOSYS })
+        out.push(rules(c, r))
+        out.push(open_program(c))
+    }
+    if l.personality { out.push(personality_program(c)) }
+    if l.clock { out.push(deny(c, ["clock_settime", "clock_settime64", "clock_adjtime", "clock_adjtime64", "adjtimex", "settimeofday", "stime"])) }
+    if l.modules { out.push(deny(c, ["@module"])) }
+    if l.kernel_log { out.push(deny(c, ["syslog"])) }
+    if l.hostname { out.push(deny(c, ["sethostname", "setdomainname"])) }
+    if l.devices { out.push(deny(c, ["@raw-io"])) }
+    if l.log_calls.len() > 0 {
+        let not = l.log_calls[0] == "~"
+        let t = Table.new(if not { LOG } else { ALLOW }, if not { LOG } else { ALLOW })
+        for w in l.log_calls { if w != "~" { let list: Vec<u64> = []; if !c.add(w, mut list, 0) { continue }; for i in list { t.set(c, i, if not { ALLOW } else { LOG }) } } }
+        out.push(t.program())
+    }
+    out
+}
+
+/// Ends every program of the kinds that aren't listed, at its first call. x32 is a kind of its own.
+priv fn only_kinds(no64: bool, no32: bool) -> Vec<u64> {
+    [load(4), op(0x15, 0, 4, ARCH_64), load(0), op(0x35, 0, 1, 0x4000_0000), answer(KILL), answer(if no64 { KILL } else { ALLOW }), op(0x15, 0, 1, ARCH_32), answer(if no32 { KILL } else { ALLOW }), answer(KILL)]
+}
+
+/// `SystemCallFilter=`. The first line decides whether the list says what is allowed or what isn't.
+/// Later lines add to it, or with `~` the other way round.
+priv fn call_list(c: Calls, lines: Vec<str>, error: str, mut bad: Vec<str>) -> Option<Vec<u64>> {
+    let deny_ = lines[0].starts_with("~")
+    let common = if error.len() > 0 && error != "kill" { action_of(error) ?? { bad.push("SystemCallErrorNumber=$error"); KILL } } else { KILL }
+    // A call that nobody had heard of when the list was written doesn't exist for the program.
+    let t = if deny_ { Table.new(ALLOW, ALLOW) } else { Table.new(ENOSYS, ENOSYS) }
+    if !deny_ {
+        for i in 0..c.x64.len() { t.set(c, i, common) }
+        let base: Vec<u64> = []
+        let _ = c.add("@default", mut base, 0)
+        for i in base { t.set(c, i, ALLOW) }
+    }
+    for l in lines {
+        let not = l.starts_with("~")
+        for w in fields(if not { l[1..].clone() } else { l.clone() }) {
+            let colon = at_byte(w, ':')
+            let name = w[0..colon].clone()
+            let action = common
+            if colon < w.len() { let .Some(a) = action_of(w[colon + 1..].clone()) else { bad.push("SystemCallFilter=$w"); continue }; action = a }
+            let list: Vec<u64> = []
+            if !c.add(name, mut list, 0) {
+                // systemd passes over names it doesn't know. In a list of what is allowed that only
+                // allows less; in a list of what is forbidden it would allow more.
+                if deny_ && not || name.starts_with("@") { bad.push("SystemCallFilter=$w") }
+                continue
+            }
+            for i in list { t.set(c, i, if not { action } else if colon < w.len() { action } else { ALLOW }) }
+        }
+    }
+    .Some(t.program())
+}
+
+/// `socket` only for some families. 32-bit programs have a second door for it, which stays shut.
+priv fn family_program(c: Calls, list: Vec<u32>, not: bool) -> Vec<u64> {
+    let probe: Vec<u64> = [load(16)]
+    for n in list { probe.push(op(0x15, 0, 1, n)); probe.push(answer(if not { EAFNOSUPPORT } else { ALLOW })) }
+    probe.push(answer(if not { ALLOW } else { EAFNOSUPPORT }))
+    let s = c.names.lookup("socket") ?? 0
+    let old = c.names.lookup("socketcall") ?? 0
+    let a: Vec<u64> = [load(0), op(0x35, 0, 1, 0x4000_0000), answer(ENOSYS), op(0x15, 0, probe.len(), c.x64[s].to_u32())]
+    a.append_copy(probe)
+    a.push(answer(ALLOW))
+    let b: Vec<u64> = [load(0), op(0x15, 0, 1, c.x86[old].to_u32()), answer(EAFNOSUPPORT), op(0x15, 0, probe.len(), c.x86[s].to_u32())]
+    b.append_copy(probe)
+    b.push(answer(ALLOW))
+    let out: Vec<u64> = [load(4), op(0x15, 0, 1, ARCH_64), jump(3), op(0x15, 0, 1, ARCH_32), jump(1 + a.len()), answer(KILL)]
+    out.append_move(move a)
+    out.append_move(move b)
+    out
+}
+
+/// `open` and `openat` may not make a file with the bits that lend rights: that needs a test of two
+/// arguments, the flags and the mode.
+priv fn open_program(c: Calls) -> Vec<u64> {
+    let both: Vec<Vec<u64>> = []
+    for small in [false, true] {
+        let out: Vec<u64> = []
+        for n in [("open", 1u32, 2u32), ("openat", 2, 3)] {
+            let i = c.names.lookup(n.0) ?? continue
+            let nr = if small { c.x86[i] } else { c.x64[i] }
+            if nr < 0 { continue }
+            // Without O_CREAT or O_TMPFILE the mode means nothing.
+            let body: Vec<u64> = [load(16 + n.1 * 8), op(0x45, 0, 3, 0x400040), load(16 + n.2 * 8), op(0x45, 0, 1, 3072), answer(EPERM)]
+            out.push(load(0))
+            out.push(op(0x15, 0, body.len(), nr.to_u32()))
+            out.append_move(move body)
+        }
+        out.push(answer(ALLOW))
+        both.push(move out)
+    }
+    let out: Vec<u64> = [load(4), op(0x15, 0, 1, ARCH_64), jump(3), op(0x15, 0, 1, ARCH_32), jump(4 + both[0].len()), answer(KILL), load(0), op(0x35, 0, 1, 0x4000_0000), answer(ENOSYS)]
+    out.append_copy(both[0])
+    out.append_copy(both[1])
+    out
+}
+
+/// `personality` may only set what every program has at the start.
+priv fn personality_program(c: Calls) -> Vec<u64> {
+    let i = c.names.lookup("personality") ?? 0
+    let probe: Vec<u64> = [load(16), op(0x15, 0, 1, 0), answer(ALLOW), answer(EPERM)]
+    let a: Vec<u64> = [load(0), op(0x35, 0, 1, 0x4000_0000), answer(ENOSYS), op(0x15, 0, probe.len(), c.x64[i].to_u32())]
+    a.append_copy(probe)
+    a.push(answer(ALLOW))
+    let b: Vec<u64> = [load(0), op(0x15, 0, probe.len(), c.x86[i].to_u32())]
+    b.append_copy(probe)
+    b.push(answer(ALLOW))
+    let out: Vec<u64> = [load(4), op(0x15, 0, 1, ARCH_64), jump(3), op(0x15, 0, 1, ARCH_32), jump(1 + a.len()), answer(KILL)]
+    out.append_move(move a)
+    out.append_move(move b)
+    out
+}
+
+/// Loads one filter into this process, for good.
+pub fn load_filter(p: Vec<u64>) -> i32 needs { Sys, std.os.Libc } {
+    let q = p.clone()
+    let len = q.len()
+    let at = Sys.c_addr64(mut q, b"\0", 0)
+    let prog: [u64; 2] = [len, at]
+    let a = Sys.c_addr64(mut prog, b"\0", 0)
+    let r: i64 = try { Sys.c_syscall(317, 1, 0, a, 0, 0)? } catch { std.os.Errno { code } => code.to_i64() }
+    if q[0].black_box() == 0 && prog[0].black_box() == 0 { return 1 }
+    r.to_i32()
+}
+
+/// Runs a filter on one call, as the kernel would. Only the tests use it.
+priv fn try_filter(p: Vec<u64>, arch: u32, nr: u32, args: [u32; 6]) -> u32 {
+    let a: u32 = 0
+    let at: u64 = 0
+    while at < p.len() {
+        let i = p[at]
+        let code = i & 0xffff
+        let yes = i >> 16 & 255
+        let no = i >> 24 & 255
+        let k = (i >> 32).to_u32()
+        at += 1
+        match code {
+            0x20 => a = if k == 0 { nr } else if k == 4 { arch } else if k >= 16 && k < 64 && (k - 16) % 8 == 0 { args[((k - 16) / 8).to_u64()] } else { 0 }
+            0x54 => a = a & k
+            0x05 => at += k.to_u64()
+            0x15 => at += if a == k { yes } else { no }
+            0x35 => at += if a >= k { yes } else { no }
+            0x45 => at += if a & k != 0 { yes } else { no }
+            0x06 => return k
+            _ => return 0
+        }
+    }
+    1
+}
+
+priv fn locked(set: (mut Locks) -> ()) -> Vec<Vec<u64>> {
+    let u = Unit { name: "x.service", kind: .Service }
+    set(mut u.locks)
+    let bad: Vec<str> = []
+    let f = filters_of(u, mut bad)
+    if bad.len() > 0 { return [] }
+    f
+}
+
+/// The strictest answer of all filters.
+priv fn verdict_of(f: Vec<Vec<u64>>, arch: u32, nr: u32, args: [u32; 6]) -> u32 {
+    let worst = ALLOW
+    for p in f { let v = try_filter(p, arch, nr, args); if v == KILL { return KILL }; if v < worst { worst = v } }
+    worst
+}
+
+test "a list of allowed calls" {
+    let f = locked({ mut l => { l.calls.push("@system-service"); l.calls.push("~@privileged @resources"); l.call_error = "EPERM" } })
+    assert f.len() == 1
+    let none: [u32; 6] = [0; 6]
+    // read, mount, chown, a number far out, x32, and the same for 32 bit: read, mount
+    assert verdict_of(f, ARCH_64, 0, none) == ALLOW && verdict_of(f, ARCH_64, 165, none) == EPERM && verdict_of(f, ARCH_64, 92, none) == EPERM
+    assert verdict_of(f, ARCH_64, 9999, none) == ENOSYS && verdict_of(f, ARCH_64, 0x4000_0000, none) == ENOSYS
+    assert verdict_of(f, ARCH_32, 3, none) == ALLOW && verdict_of(f, ARCH_32, 21, none) == EPERM && verdict_of(f, 0xc00000b7, 0, none) == KILL
+}
+
+test "a list of forbidden calls, with an error of its own" {
+    let f = locked({ mut l => l.calls.push("~@mount reboot:kill uname:ENOENT") })
+    let none: [u32; 6] = [0; 6]
+    assert verdict_of(f, ARCH_64, 165, none) == KILL && verdict_of(f, ARCH_64, 169, none) == KILL && verdict_of(f, ARCH_64, 63, none) == 0x00050002 && verdict_of(f, ARCH_64, 0, none) == ALLOW
+    assert locked({ mut l => l.calls.push("~no_such_call") }).len() == 0
+}
+
+test "arguments decide" {
+    let af = locked({ mut l => { l.families.push("AF_UNIX"); l.families.push("AF_INET") } })
+    assert verdict_of(af, ARCH_64, 41, [1, 0, 0, 0, 0, 0]) == ALLOW && verdict_of(af, ARCH_64, 41, [16, 0, 0, 0, 0, 0]) == EAFNOSUPPORT && verdict_of(af, ARCH_64, 0, [16, 0, 0, 0, 0, 0]) == ALLOW
+    assert verdict_of(af, ARCH_32, 102, [1, 0, 0, 0, 0, 0]) == EAFNOSUPPORT && verdict_of(af, ARCH_32, 359, [2, 0, 0, 0, 0, 0]) == ALLOW
+    let wx = locked({ mut l => l.no_wx = true })
+    assert verdict_of(wx, ARCH_64, 9, [0, 1, 7, 0, 0, 0]) == EPERM && verdict_of(wx, ARCH_64, 9, [0, 1, 5, 0, 0, 0]) == ALLOW && verdict_of(wx, ARCH_64, 10, [0, 1, 5, 0, 0, 0]) == EPERM
+    let ns = locked({ mut l => { l.spaces.push("~"); l.spaces.push("user") } })
+    assert verdict_of(ns, ARCH_64, 272, [0x10000000, 0, 0, 0, 0, 0]) == EPERM && verdict_of(ns, ARCH_64, 272, [0x40000000, 0, 0, 0, 0, 0]) == ALLOW && verdict_of(ns, ARCH_64, 435, [0; 6]) == ENOSYS
+    let su = locked({ mut l => l.no_suid = true })
+    assert verdict_of(su, ARCH_64, 90, [0, 2541, 0, 0, 0, 0]) == EPERM && verdict_of(su, ARCH_64, 90, [0, 493, 0, 0, 0, 0]) == ALLOW
+    assert verdict_of(su, ARCH_64, 2, [0, 64, 2541, 0, 0, 0]) == EPERM && verdict_of(su, ARCH_64, 2, [0, 0, 2541, 0, 0, 0]) == ALLOW && verdict_of(su, ARCH_64, 257, [0, 0, 64, 2541, 0, 0]) == EPERM
+    let p = locked({ mut l => l.personality = true })
+    assert verdict_of(p, ARCH_64, 135, [0x40000, 0, 0, 0, 0, 0]) == EPERM && verdict_of(p, ARCH_64, 135, [0; 6]) == ALLOW
+    let one = locked({ mut l => l.archs.push("native") })
+    assert verdict_of(one, ARCH_64, 0, [0; 6]) == ALLOW && verdict_of(one, ARCH_32, 3, [0; 6]) == KILL && verdict_of(one, ARCH_64, 0x4000_0027, [0; 6]) == KILL
+}
