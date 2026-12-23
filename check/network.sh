@@ -83,6 +83,23 @@ iface dummy0 inet static
 X
 S
 sed 's/^exec 2>&1/exec > \/tmp\/o 2>\&1/' "$w/steps.sh" > "$w/run.sh"; echo 'cat /tmp/o > /dev/vdc; sync; systemctl poweroff' >> "$w/run.sh"
+# A server that only answers after the minute that the start waits: whoever asks has to be there still.
+cat > "$w/late.sh" <<'S'
+systemctl stop networking; ip netns add far; ip link add near type veth peer name srv netns far
+ip -n far addr add 10.9.0.1/24 dev srv; ip -n far link set srv up; printf 'auto near\niface near inet dhcp\n' > /etc/network/interfaces
+cat > /tmp/server.py <<'P'
+import socket, time
+time.sleep(70)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(1, 6, 1); s.setsockopt(1, 25, b"srv"); s.bind(("", 67))
+while True:
+    q = s.recv(2048); kind = {1: 2, 3: 5}.get(q[q.index(b"\x35\x01", 240) + 2])
+    if kind: s.sendto(b"\x02" + q[1:16] + bytes([10, 9, 0, 50, 10, 9, 0, 1]) + bytes(4) + q[28:240] + bytes([53, 1, kind, 54, 4, 10, 9, 0, 1, 51, 4, 0, 0, 2, 0, 1, 4, 255, 255, 255, 0, 3, 4, 10, 9, 0, 1, 255]), ("255.255.255.255", 68))
+P
+ip netns exec far python3 /tmp/server.py & systemctl restart networking
+echo "late $? $(systemctl is-active networking) $(ip -4 -br addr show near | grep -c 10.9.0)"; sleep 28
+echo "then $(systemctl is-active networking) $(ip -4 -br addr show near | grep -c 10.9.0.50) $(ip route | grep -c 'default via 10.9.0.1')"; systemctl poweroff
+S
+timeout 130 check/vm.sh "$dir" bsys "$w/late.sh" 120 quiet > "$w/late.log" 2>&1 &
 for k in debian bsys; do VM_OUT="$w/$k" VM_MORE="-netdev user,id=m,restrict=on -device virtio-net-pci,netdev=m,addr=0x14,mac=52:54:00:00:00:44" timeout 100 check/vm.sh "$dir" $k "$w/run.sh" 90 quiet > "$w/$k.log" 2>&1 & done; wait
 for k in debian bsys; do tr -d '\0' < "$w/$k" > "$w/$k.txt"; [ -s "$w/$k.txt" ] || { echo "$k said nothing"; tail -20 "$w/$k.log"; }; done
 python3 - "$w/debian.txt" "$w/bsys.txt" <<'P'
@@ -102,3 +119,5 @@ for n in a:
     if d and any(l.startswith('#log') for l in b.get(n, [])): print('       bsys says:', [l[5:] for l in b[n] if l.startswith('#log')])
     for w, l in d[:14]: print("      ", w, l[:170])
 P
+got=$(tr -d '\r' < "$w/late.log" | grep -aoE '(late|then) [0-9a-z ]+' | tr '\n' ' ')
+[ "$got" = "late 0 active 0 then active 1 1 " ] && echo "ok   a server that is late" || echo "BAD  a server that is late: $got"

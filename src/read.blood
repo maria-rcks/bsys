@@ -96,6 +96,8 @@ pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, s
     let files = log_files(dir)
     let shown = print_all(dir, files, w, host)
     if shown == 0 && !quiet && !w.follow { say("-- No entries --\n") }
+    // A search that finds nothing says so, as grep does.
+    if shown == 0 && !w.follow && (w.text.len() > 0 || w.rx is .Some(_)) { return 1 }
     if w.follow { follow(dir, w, host) }
     0
 }

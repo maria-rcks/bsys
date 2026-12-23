@@ -34,6 +34,11 @@ is "it says so when the kernel takes no limit" "$(journalctl -u odd --no-pager |
 printf '[Service]\nPAMName=login\nExecStart=/bin/sleep 1000\n' > /etc/systemd/system/pam.service; systemctl daemon-reload; systemctl start pam; sleep 0.3
 is "what bsys doesn't apply is in the log" "$(journalctl -u pam --no-pager | grep -c "bsys doesn't apply: PAMName")" 1
 
+# Scripts count lines, so a unit that doesn't exist keeps its place.
+is "answers come in the order asked for" "$(systemctl is-active nobody.service cron nothing.mount l1 | tr '\n' ' ')$(systemctl show -P Id nobody.service cron nothing.mount l1 | tr -s '\n' ' ')" "inactive active inactive active nobody.service cron.service nothing.mount l1.service "
+codes() { for l in "nobody" "nobody nothing.mount" "nobody l4" "l4 nobody" "cron nobody"; do systemctl $1 $l > /dev/null 2>&1; printf '%s ' $?; done; }; systemctl stop l4
+is "and the exit code tells unknown from stopped" "$(codes is-active)$(codes is-failed)$(codes status)" "4 4 3 3 0 4 4 1 1 1 4 4 4 3 4 "
+
 # Options.
 up() { [ ! -e /run/bsys/ending ] && echo up; }
 systemctl --dry-run poweroff; is "--dry-run ends nothing" "$? $(sleep 1; up)" "0 up"

@@ -481,25 +481,27 @@ fn Engine.waits_for(e: Engine, i: u64) -> Vec<u64> {
     out
 }
 
-/// Finds jobs that wait for each other in a circle, and lets one of them go first. A start has its
-/// circles cut before, so this only looks when something waits to stop.
+/// Finds jobs that wait for each other in a circle, and lets one of them go first. The start of one
+/// unit has its circles cut before, but several that are asked for one by one can still make one.
 pub fn Engine.unstick(mut e: Engine) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     let left: Vec<u64> = []
-    let any = false
-    for i in 0..e.r.len() { if e.r[i].job != .Idle && !e.r[i].began { left.push(i); if e.r[i].job != .Start { any = true } } }
-    if !any || e.queue.len() > 0 { return false }
+    let waits: Vec<bool> = [false for _ in 0..e.r.len()]
+    for i in 0..e.r.len() { if e.r[i].job != .Idle && !e.r[i].began { left.push(i); waits[i] = true } }
+    if left.len() < 2 || e.queue.len() > 0 { return false }
     // Whoever waits for nobody in here has a turn that will come. Those who stay are in a circle, or
     // behind one.
     loop {
         let stay: Vec<u64> = []
-        for i in left { for j in e.waits_for(i) { if left.contains(j) { stay.push(i); break } } }
+        for i in left { for j in e.waits_for(i) { if waits[j] { stay.push(i); break } } }
         if stay.len() == left.len() { break }
+        for i in left { waits[i] = false }
+        for i in stay { waits[i] = true }
         left = move stay
     }
     if left.len() == 0 { return false }
     // As many steps as there are jobs end inside the circle.
     let at = left[0]
-    for _ in 0..left.len() { for j in e.waits_for(at) { if left.contains(j) { at = j; break } } }
+    for _ in 0..left.len() { for j in e.waits_for(at) { if waits[j] { at = j; break } } }
     e.note(at, 4, "It waits for others that wait for it, so it goes first.")
     e.r[at].began = true
     if e.r[at].job == .Start { e.begin(at) } else if e.active(at) == .Active { e.end(at) } else { e.finish(at, .Done) }
@@ -599,7 +601,7 @@ pub fn Engine.finish(mut e: Engine, i: u64, how: JobEnd) needs { Sys, std.os.Lib
     for n in e.r[i].next { if e.r[n].job != .Idle { e.queue.push(n) } }
     for n in e.r[i].prev { if e.r[n].job != .Idle { e.queue.push(n) } }
     if job != .Start { return }
-    if how == .Dependency { e.note(i, 4, "Dependency failed for ${e.u[i].description}.") }
+    if how == .Dependency { e.note(i, 4, "Dependency failed for ${e.u[i].description}."); e.call_help(i) }
     if !ok {
         for n in e.r[i].needed.clone() { if e.r[n].job == .Start && !e.r[n].began { e.finish(n, .Dependency) } }
     }
@@ -802,6 +804,8 @@ fn Engine.device(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
     if e.r[i].sub != .Start { return }
     let path = "/${unescape_name(stem_of(e.u[i].name))}"
     // With the part for devices it also has to be known, and ready as the rules see it.
+    // A network card has a name that is no file. Whoever asks for it after it came means the card.
+    if after(path, "/sys/subsystem/net/devices/") is .Some(n) && !n.contains("/") { path = "/sys/class/net/$n" }
     let ready = exists(path) && (!exists("/run/udev/cold") || known_ready(path))
     if ready {
         e.u[i].load = .Loaded
@@ -1192,8 +1196,46 @@ fn Engine.lay_credentials(mut e: Engine, i: u64) -> str needs { Sys, std.os.Libc
 
 fn Engine.fail(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
     e.set(i, .Failed)
-    for n in e.u[i].on_failure.clone() { let j = e.id(n); let _ = e.want_start(j) }
+    e.call_help(i)
     e.settled(i)
+}
+
+/// Whether a person repairs this machine right now. Then nothing starts by itself that belongs to the
+/// usual system: that would end the emergency mode, because the two exclude each other.
+pub fn Engine.in_repair(e: Engine, j: u64) -> bool {
+    if e.u[j].load == .Loaded && !e.u[j].default_deps { return false }
+    for n in ["emergency.target", "rescue.target"] { if e.ids.lookup(n) is .Some(i) && (e.active(i) == .Active || e.active(i) == .Activating || e.r[i].job == .Start) { return true } }
+    false
+}
+
+/// Starts what a unit names for the case that it fails.
+fn Engine.call_help(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    if e.stopping { return }
+    for n in e.u[i].on_failure.clone() { let j = e.id(n); let _ = if e.u[i].failure_mode == "isolate" { e.isolate(j) } else { e.want_start(j) } }
+}
+
+/// Starts a unit and what it needs, and stops everything else. Slices, scopes, mounts and devices stay,
+/// and whoever says so for itself. Answers why not, or "".
+pub fn Engine.isolate(mut e: Engine, i: u64) -> str needs { Sys, std.os.Libc } {
+    e.ensure(i)
+    if e.u[i].load == .Loaded && !e.u[i].isolable { return "Operation refused, unit may not be isolated." }
+    let why = e.want_start(i)
+    if why.len() > 0 { return why }
+    let keep: Vec<bool> = [false for _ in 0..e.r.len()]
+    let todo: Vec<u64> = [i]
+    while (try todo.pop()).ok() is .Some(k) {
+        if keep[k] { continue }
+        keep[k] = true
+        for j in e.r[k].req { todo.push(j) }
+        for j in e.r[k].want { todo.push(j) }
+    }
+    for j in 0..keep.len() {
+        let usual = match e.u[j].kind { .Service | .Target | .Socket | .Timer | .Path => false, _ => true }
+        if keep[j] || (e.u[j].stays ?? usual) { continue }
+        let a = e.active(j)
+        if a == .Active || a == .Activating || a == .Reloading || e.r[j].job == .Start || e.r[j].job == .Restart { e.want_stop(j, .Stop) }
+    }
+    ""
 }
 
 /// A unit came to rest: its job ends, and those bound to it follow.
@@ -1468,6 +1510,7 @@ pub fn Engine.deadlines(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
                 .Timer => e.elapsed(i)
                 .Device => e.device(i)
                 .Path => e.look(i)
+                .Socket => if e.r[i].sub == .Listening { for f in e.r[i].fds { watch(e.ep, f, 4, i) } }
                 _ => ()
             }
         }
@@ -1477,6 +1520,7 @@ pub fn Engine.deadlines(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
             .AutoRestart => {
                 e.r[i].restarts = e.r[i].restarts + 1
                 e.note(i, 6, "Scheduled restart, counter is at ${e.r[i].restarts}.")
+                if e.in_repair(i) { e.r[i].deadline = later(10 * SEC); e.r[i].restarts = e.r[i].restarts - 1; continue }
                 let why = e.want_start(i)
                 if why.len() > 0 { e.note(i, 3, why); e.r[i].result = .Resources; e.fail(i) }
             }

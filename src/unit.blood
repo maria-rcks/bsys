@@ -49,7 +49,7 @@ pub struct Unit {
     name: str, kind: Kind, load: Load = .NotFound, error: str = "", fragment: str = "", dropins: Vec<str> = [], aliases: Vec<str> = []
     description: str = "", docs: Vec<str> = []
     required: Vec<str> = [], wants: Vec<str> = [], binds_to: Vec<str> = [], part_of: Vec<str> = [], requisite: Vec<str> = []
-    conflicts: Vec<str> = [], before: Vec<str> = [], after: Vec<str> = [], on_failure: Vec<str> = [], on_success: Vec<str> = []
+    conflicts: Vec<str> = [], before: Vec<str> = [], after: Vec<str> = [], on_failure: Vec<str> = [], failure_mode: str = "", isolable: bool = false, stays: Option<bool> = .None, on_success: Vec<str> = []
     upholds: Vec<str> = [], mounts_for: Vec<str> = [], also: Vec<str> = []
     wanted_by: Vec<str> = [], required_by: Vec<str> = [], alias: Vec<str> = [], default_instance: str = ""
     default_deps: bool = true, checks: Vec<Check> = [], no_manual_start: bool = false, no_manual_stop: bool = false, unneeded_stops: bool = false, on_good_end: str = "", on_bad_end: str = ""
@@ -299,7 +299,8 @@ priv fn linked(x: Index, name: str, what: str) -> Vec<str> needs { Sys, std.os.L
 /// A list that an empty value starts again.
 priv fn names(mut to: Vec<str>, value: str, name: str, f: Facts) {
     if value.len() == 0 { to.clear(); return }
-    for w in split_words(value, false, false) ?? [] {
+    // In a name, `\x2d` stays as it is written: it is part of it.
+    for w in split_words(value.replace("\\", "\\\\"), false, false) ?? [] {
         let n = expand(w, name, "", f)
         if good_name(n) { add_new(mut to, n) }
     }
@@ -577,7 +578,10 @@ priv fn unit_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) {
         "JobTimeoutSec" | "JobRunningTimeoutSec" => time(mut u.job_timeout, v)
         "SuccessAction" => u.on_good_end = v.clone()
         "FailureAction" => u.on_bad_end = v.clone()
-        "AllowIsolate" | "IgnoreOnIsolate" | "CollectMode" | "SourcePath" => ()
+        "AllowIsolate" => flag(mut u.isolable, v)
+        "IgnoreOnIsolate" => u.stays = yes_no(v)
+        "OnFailureJobMode" => u.failure_mode = v.clone()
+        "CollectMode" | "SourcePath" => ()
         _ => {
             let what = after(key, "Condition")
             let hard = what is .None
@@ -964,6 +968,13 @@ priv fn finish(mut u: Unit, f: Facts) {
         add_new(mut u.conflicts, "shutdown.target")
         add_new(mut u.before, "shutdown.target")
     }
+}
+
+test "names keep their backslashes" {
+    let f = Facts { system: true, uid: 0, gid: 0, user: "root", group: "root", home: "/root", shell: "/bin/sh", run_dir: "/run", state_dir: "/var/lib", cache_dir: "/var/cache", log_dir: "/var/log", conf_dir: "/etc", host: "h", machine: "m", boot: "b", release: "r", ram: 1, tasks: 1 }
+    let l: Vec<str> = []
+    names(mut l, "systemd-fsck@dev-disk-by\\x2duuid-a.service \"x y.service\" b.service", "n", f)
+    assert l[0] == "systemd-fsck@dev-disk-by\\x2duuid-a.service" && has(l, "b.service")
 }
 
 test "a service file becomes a unit" {

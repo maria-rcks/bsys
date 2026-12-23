@@ -7,7 +7,8 @@ priv struct NewGroup { name: str, gid: Option<u32> }
 priv struct Accounts { passwd: Vec<str>, group: Vec<str>, shadow: Vec<str>, gshadow: Vec<str>, uids: Set<u32>, gids: Set<u32>, users: Map<str, u32>, groups: Map<str, u32>, changed: bool }
 
 pub fn sysusers(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
-    let g = given(args)
+    let g = given(args.clone(), "--root --replace", "--inline --dry-run --version --no-pager")
+    if g.wrong("systemd-sysusers") { return 1 }
     let root = g.get("--root")
     if g.said("--version") { say("systemd 257 (bsys)\n"); return 0 }
     let texts: Vec<str> = []

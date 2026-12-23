@@ -58,18 +58,57 @@ pub fn run_program(args: Vec<str>) -> i32 needs { Sys, std.os.Libc } {
 }
 
 /// Splits options `--name=value` from the rest.
-pub struct Given { names: Vec<str>, values: Vec<str>, rest: Vec<str> }
+pub struct Given { names: Vec<str>, values: Vec<str>, rest: Vec<str>, bad: str }
 
-pub fn given(args: Vec<str>) -> Given {
-    let g = Given { names: [], values: [], rest: [] }
-    for a in args {
-        if !a.starts_with("--") || a == "--" { if a != "--" { g.rest.push(a.clone()) }; continue }
-        let e = at_byte(a, '=')
-        g.names.push(a[0..e].clone())
-        g.values.push(if e < a.len() { a[e + 1..].clone() } else { "" })
+/// Takes options apart. `takes` are those with a value, which stands behind `=` or is the next word;
+/// `plain` those without, and those that end in `=` may have one behind `=`. Names of the same thing
+/// stand together, as `--path|-p`. `bad` says what isn't known, and then the tool does nothing.
+pub fn given(move args: Vec<str>, takes: str, plain: str) -> Given {
+    let g = Given { names: [], values: [], rest: [], bad: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" { while i < args.len() { g.rest.push(args[i].clone()); i += 1 }; break }
+        if !a.starts_with("-") || a == "-" { g.rest.push(move a); continue }
+        let long = a.starts_with("--")
+        let e = if long { at_byte(a, '=') } else { std.num.min(a.len(), 2) }
+        let name = a[0..e].clone()
+        let value: Option<str> = if e < a.len() { .Some(a[if long { e + 1 } else { e }..].clone()) } else { .None }
+        if same_option(takes, name) is .Some(n) {
+            if value is .None {
+                if i >= args.len() { g.bad = "option '$name' requires an argument"; return g }
+                value = .Some(args[i].clone())
+                i += 1
+            }
+            g.names.push(n)
+            g.values.push(value ?? "")
+            continue
+        }
+        if !long && value is .Some(v) && same_option(plain, name) is .Some(n) {
+            // `-pu` is `-p -u`.
+            g.names.push(n)
+            g.values.push("")
+            let _ = args.insert(i, "-$v") ?? ()
+            continue
+        }
+        if value is .Some(v) && same_option(plain, "$name=") is .Some(n) { g.names.push(n[0..n.len() - 1].clone()); g.values.push(v.clone()); continue }
+        let n = same_option(plain, name) ?? same_option(plain, "$name=") ?? { g.bad = if value is .Some(_) && same_option(plain, name) is .Some(_) { "option '$name' doesn't allow an argument" } else { "bsys doesn't know the option '$a', so nothing was done" }; return g }
+        if value is .Some(_) { g.bad = "option '$name' doesn't allow an argument"; return g }
+        g.names.push(if n.ends_with("=") { n[0..n.len() - 1].clone() } else { n })
+        g.values.push("")
     }
     g
 }
+
+/// The first name of an option that is in a list of them.
+priv fn same_option(list: str, name: str) -> Option<str> {
+    for all in fields(list) { let n = all.split("|"); if has(n, name) { return .Some(n[0].clone()) } }
+    .None
+}
+
+/// Says what is wrong with the options. True when something is.
+pub fn Given.wrong(g: Given, tool: str) -> bool needs { Sys, std.os.Libc } { if g.bad.len() > 0 { complain("$tool: ${g.bad}") }; g.bad.len() > 0 }
 
 pub fn Given.said(g: Given, n: str) -> bool { has(g.names, n) }
 pub fn Given.get(g: Given, n: str) -> str { for i in 0..g.names.len() { if g.names[i] == n { return g.values[i].clone() } }; "" }
@@ -77,11 +116,13 @@ pub fn Given.all(g: Given, n: str) -> Vec<str> { let out: Vec<str> = []; for i i
 
 /// sysctl.d: `kernel.x = 1`, `net.ipv4.conf.*.y=2`, `-may.fail=3`, and `-a.b` to leave one out of a pattern.
 pub fn sysctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
-    let g = given(args)
+    let g = given(args.clone(), "--prefix", "--cat-config --no-pager")
+    if g.wrong("systemd-sysctl") { return 1 }
     let keys: Vec<str> = []
     let values: Vec<str> = []
     let bad = false
     let skip: Vec<str> = []
+    if g.said("--cat-config") { for f in settings_files("sysctl.d", "", g.rest) { say("# $f\n${read_text(f) ?? ""}\n") }; return 0 }
     for f in settings_files("sysctl.d", "", g.rest) {
         for l in lines_in(f) {
             let e = at_byte(l, '=')
@@ -140,12 +181,14 @@ pub fn spread(top: str, pattern: str) -> Vec<str> needs { Sys, std.os.Libc } {
 
 /// modules-load.d, and `modules_load=` on the kernel's command line.
 pub fn modules_load(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let g = given(args.clone(), "", "")
+    if g.wrong("systemd-modules-load") { return 1 }
     let all: Vec<str> = []
     for w in fields(read_text("/proc/cmdline") ?? "") {
         let v = after(w, "modules_load=") ?? after(w, "modules-load=") ?? continue
         for m in v.split(",") { if m.len() > 0 { add_new(mut all, m) } }
     }
-    for f in settings_files("modules-load.d", "", given(args).rest) { for l in lines_in(f) { add_new(mut all, l) } }
+    for f in settings_files("modules-load.d", "", g.rest) { for l in lines_in(f) { add_new(mut all, l) } }
     if all.len() == 0 { return 0 }
     let words_: Vec<str> = ["modprobe", "-a", "-b", "-q", "--"]
     words_.append_move(move all)
@@ -156,7 +199,8 @@ pub fn modules_load(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
 
 /// binfmt.d: how the kernel starts files of other kinds.
 pub fn binfmt(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
-    let g = given(args)
+    let g = given(args.clone(), "", "--unregister")
+    if g.wrong("systemd-binfmt") { return 1 }
     if g.said("--unregister") { let _ = poke("/proc/sys/fs/binfmt_misc/status", "-1"); return 0 }
     let bad = false
     if g.rest.len() == 0 { let _ = poke("/proc/sys/fs/binfmt_misc/status", "-1") }
@@ -224,8 +268,8 @@ pub fn check_disk(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
         if can_write("/") { return 0 }
         let r = ""
         for w in fields(read_text("/proc/cmdline") ?? "") { if after(w, "root=") is .Some(v) { r = v } }
-        if !r.starts_with("/dev/") { return 0 }
-        r
+        // By its number or name, as GRUB writes it.
+        root_node(r) ?? { complain("the root folder isn't checked: there is no disk for root=$r"); return 0 }
     }
     let real = dev.clone()
     for _ in 0..8 { let .Some(t) = readlink(real) else { break }; real = if t.starts_with("/") { t } else { clean_path("${dir_of(real)}/$t") } }
@@ -272,7 +316,8 @@ pub fn clean_path(p: str) -> str {
 
 /// Writes the machine's name to the disk when it lived in memory until now.
 pub fn machine_id_setup(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
-    let g = given(args)
+    let g = given(args.clone(), "--root", "--commit --print")
+    if g.wrong("systemd-machine-id-setup") { return 1 }
     let path = "${g.get("--root")}/etc/machine-id"
     if g.said("--commit") {
         let id = (read_text(path) ?? "").trim()
@@ -303,13 +348,13 @@ pub fn detect_virt(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
 
 /// `systemd-escape`: names for units from any text.
 pub fn escape_words(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
-    let g = given(args)
-    let path = g.said("--path") || has(args, "-p")
-    let back = g.said("--unescape") || has(args, "-u")
+    let g = given(args.clone(), "--suffix --template", "--path|-p --unescape|-u --mangle|-m")
+    if g.wrong("systemd-escape") { return 1 }
+    let path = g.said("--path")
+    let back = g.said("--unescape")
     let first = true
     for w in g.rest {
-        if w == "-p" || w == "-u" || w == "-m" { continue }
-        let o = if back { let t = unescape_name(w); if path { "/$t" } else { t } } else if g.said("--mangle") || has(args, "-m") { full_names([w.clone()], "service")[0].clone() } else { escape_name(w, path) }
+        let o = if back { let t = unescape_name(w); if path { "/$t" } else { t } } else if g.said("--mangle") { full_names([w.clone()], "service")[0].clone() } else { escape_name(w, path) }
         if g.said("--suffix") { o = "$o.${g.get("--suffix")}" }
         if g.said("--template") { let t = g.get("--template"); o = "${prefix_of(t)}@$o.${type_of(t)}" }
         if !first { say(" ") }
@@ -322,7 +367,8 @@ pub fn escape_words(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
 
 /// `systemd-notify`: tells the manager how a service is doing.
 pub fn notify(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
-    let g = given(args)
+    let g = given(args.clone(), "--status", "--ready --reloading --stopping --booted --no-block --pid=")
+    if g.wrong("systemd-notify") { return 1 }
     if g.said("--booted") { return if exists("/run/systemd/system") { 0 } else { 1 } }
     let text = ""
     if g.said("--ready") { text.push("READY=1\n") }

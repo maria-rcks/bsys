@@ -59,18 +59,15 @@ pub fn net_id(mut d: Dev) -> bool needs { Sys, std.os.Libc } {
         let label = sys_line("${p.dir}/label")
         if label.len() > 0 { d.put("ID_NET_LABEL_ONBOARD", label) }
     }
-    // The slot of the card itself, or of a bridge above it that carries nothing else.
-    let at = p.dir.clone()
-    while at.len() > 13 && base_of(at).contains(":") {
-        let mine = before(base_of(at), ".${base_of(at)[base_of(at).len() - 1..]}") ?? ""
-        for s in list("/sys/bus/pci/slots") {
-            if sys_line("/sys/bus/pci/slots/$s/address") != mine || number(s) is .None { continue }
-            if at != p.dir { let cards: u64 = 0; for x in list(at) { if x.contains(":") && exists("$at/$x/vendor") { cards += 1 } }; if cards > 1 { return true } }
-            let name = "$lead${domain}s$s$tail$usb"
-            if name.len() <= 15 { d.put("ID_NET_NAME_SLOT", name) }
-            return true
-        }
-        at = dir_of(at)
+    // The slot of the card itself. `4-2` is a second slot with the number 4, and 0 is none. A slot that
+    // belongs to a bridge above gives no name (systemd.net-naming-scheme(7), v255).
+    let mine = before(base_of(p.dir), ".${base_of(p.dir)[base_of(p.dir).len() - 1..]}") ?? ""
+    for s in list("/sys/bus/pci/slots") {
+        if sys_line("/sys/bus/pci/slots/$s/address") != mine { continue }
+        let n = number(s[0..at_byte(s, '-')].clone()) ?? 0
+        let name = "$lead${domain}s$n$tail$usb"
+        if n > 0 && name.len() <= 15 { d.put("ID_NET_NAME_SLOT", name) }
+        break
     }
     true
 }

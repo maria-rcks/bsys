@@ -35,6 +35,7 @@ pub extern service Sys {
     fn clock(id: i32, @ptr mut t: [i64]) -> i32 = "clock_gettime";
     fn dup2(from: i32, to: i32) -> i32 = "dup2";
     fn close(fd: i32) -> i32 = "close";
+    fn reboot(how: i32) -> i32 = "reboot";
 }
 
 priv const SIGCHLD: i32 = 17
@@ -117,6 +118,8 @@ priv fn run() -> u8 needs { Sys, std.sys.Env } {
     let none: [u64; 16] = [0; 16]
     let _ = Sys.sigfillset(mut all)
     let _ = Sys.sigprocmask(SIG_BLOCK, all, 0)
+    // Ctrl-Alt-Del: the kernel tells this process (SIGINT) instead of pulling the plug.
+    if first { let _ = Sys.reboot(0) }
     if !first && Sys.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 { return 1 }
     // Both ends stay open here, so a new manager continues where the last one stopped reading.
     let ends: [i32; 2] = [-1, -1]

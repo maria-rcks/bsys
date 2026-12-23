@@ -20,16 +20,20 @@
 | the same, while bsys's manager is killed about 20 times | 999 of 1,000, in ten runs of ten |
 | `check/archive_units.py`: all 2,320 system units of Debian's archive read by both | 24,550 of 24,742 values the same |
 | `check/escape.py`: a program tries to break out in 121 ways, locked in by 66 units, under both | nothing gets out of bsys that systemd stops. bsys stops 12 more |
-| `check/unsafe.sh`: the refusal, dynamic users, credentials | 13 of 13 |
+| `check/unsafe.sh`: the refusal, dynamic users, credentials | 14 of 14 |
 | `check/like_setup.py`: all `sysusers.d` and `tmpfiles.d` files of the archive applied by both | 400 of 400 accounts and 503 of 508 files the same. The 5 are one link that differs only with `--root` |
 | `check/crash.py`: connections during 38 kills of the manager | 7,432 made, none refused, 6 cut, slowest answer 5 ms |
-| `check/broken.sh`: order in a circle, nonsense units, manager and log killed, a memory hog, a processor hog, a jumping clock, a full disk | 20 of 20 |
+| `check/broken.sh`: order in a circle, nonsense units, manager and log killed, a memory hog, a processor hog, a jumping clock, a full disk | 21 of 21 |
 | `check/power.sh`: power cut 2.4 to 5.6 s after the start, while services restart | came back 8 of 8 times |
 | `check/packages.sh`: redis, memcached, at, postgresql-common, mariadb, haproxy installed, installed again and removed by apt | 48 of 48 |
 | `check/without.sh`: process 1 of a container with its own control groups, without inotify, without /sys, control groups, inotify and named pipes, without signalfd and `rt_sigtimedwait`, without `clone3`, and without epoll, where it stops with one sentence. At rest a missing call keeps no processor busy. Without `/sys` the network part gets an address by hand and one from a DHCP server. Each prepares its next start | 70 of 70 |
-| `check/asked.sh`: limits as systemd sets them, options that change what a command does, planned shutdowns, patterns, and an end of the machine while services wait for each other in a circle | 45 of 45. The limits are the same under systemd, but for one: 257 showed changed limits only later than right after a reload, 255 at once |
+| `check/asked.sh`: limits as systemd sets them, options that change what a command does, planned shutdowns, patterns, and an end of the machine while services wait for each other in a circle | 47 of 47. Exit codes and the order of answers are those of the real `systemctl` in 41 cases. The limits are the same under systemd, but for one: 257 showed changed limits only later than right after a reload, 255 at once |
 | `check/paths.sh`: path units, which systemd answers the same | 14 of 14. A path starts its unit after 9 to 20 ms, and nothing wakes the manager while it waits |
 | `check/patterns.py`: random patterns, compared with Python | 4,499 of 4,500 the same. The last one is too much for Python |
+| `check/tools.sh`: the small tools with their options, clock times, circles, and somebody who holds all connections | 26 of 26, and systemd answers the 22 that it can the same |
+| `check/repair.sh`: a missing disk, one that may be missing, a broken one, `emergency` and `rescue` on the kernel's line, and a restart from there | 9 of 9. A log line that wakes syslog doesn't end emergency mode |
+| `check/network.sh`: the same configurations through bsys and through Debian's `ifup` | 7 of 7 end the same. A server that answers only after 70 s is still heard |
+| `check/devices.sh`: every device of one machine, by bsys and by systemd's udev with the same rules | 706 of 706 records and 428 of 428 nodes and links the same |
 | `check/logins.sh`: su, SSH, sessions, a login without D-Bus, the user's services, lingering, bus activation, syslog | 25 of 25, 22 of them as on stock Debian |
 
 ## Numbers
@@ -82,13 +86,14 @@ An earlier version of this page had 67 ms against 78 s. That was journalctl 255,
 - Parts of systemd that Debian ships in the same package and bsys has no answer for yet: `busctl`, `systemd-run`, `systemd-analyze`, networkd, sleep and hibernation, the EFI variables.
 - Taking over a screen and devices for desktops (`TakeControl`, `TakeDevice`).
 - **Devices:** the rules files are still those of Debian's package udev, as data. The database of hardware names (`*_FROM_DATABASE`), stable MAC addresses for virtual interfaces and alternative interface names are missing. Compared only on virtual machines so far, not on real hardware.
-- **The start disk** (`bsys start-disk`) knows plain disks and partitions with ext4, xfs and btrfs. It refuses encrypted disks, LVM, RAID and network disks, for which Debian's stays. The package doesn't install it by itself, and it ran only on virtual machines.
+- **The start disk** (`bsys start-disk`) knows plain disks and partitions with ext4, xfs and btrfs. It looks at the disk itself before it writes anything, and with `--anyway` skips that. It refuses encrypted disks, LVM, RAID and network disks, for which Debian's stays. The package doesn't install it by itself, and it ran only on virtual machines.
 - **Network:** only `/etc/network/interfaces`, and of it `loopback`, `dhcp`, `static` and `manual` for IPv4, `auto`, `static` and `manual` for IPv6. Everything else goes to `ifup`. networkd's files and netplan are not read. `ifdown` on an address that bsys got from a server still starts `dhclient`.
 - systemd's client library is still loaded by three of Debian's own programs: `dbus-daemon`, `rsyslogd` and `agetty`.
 - **The login module** (`pam_bsys.so`) does what a login needs: session, type, class, seat and the user's folder. It doesn't read the other settings of systemd's user records, such as limits for one user.
 - Without control groups a stop reaches only a service's own process, not what that one started. Without named pipes what services print is not kept. bsys says both on the console when it starts.
 - Automounts are skipped. Path units with a pattern in the name of a folder are looked at twice a second; all others wait for the kernel's word.
-- `isolate` and a real emergency mode, `edit`.
+- `systemctl edit`.
+- **Emergency mode** starts when a disk of `/etc/fstab` is missing or can't be repaired, and by `emergency` or `rescue` on the kernel's line. It has not run with bloodos's dead man's switch yet.
 - Up to two seconds of log are lost in a power cut.
 
 ## What is hard
@@ -112,14 +117,14 @@ The entry test is in `BOUNDARY.md` of the bos repository: `os/check/check.sh`, `
 
 Two gaps in bsys that this test will hit, both untested:
 
-- **Emergency mode.** A missing disk in `/etc/fstab` has to lead there, and bloodos's dead man's switch has to run in it. bsys only starts `emergency.target` beside everything else, and has no `isolate`.
+- **Emergency mode.** A missing disk in `/etc/fstab` has to lead there, and bloodos's dead man's switch has to run in it. bsys has both now; the test with bloodos is still to come.
 - **The old system's disk after a take-over** (`/run/bloodos/host`). The running system is a file on it. At the end bsys makes only `/` read-only, not a disk below it that can't be unmounted.
 
 What its image uses, by the list of its agent. "In the code" means only that bsys reads the setting; none of it has run with that image.
 
-- **First, because a gap can leave a machine out of reach:** emergency mode when a local mount fails, with timers that go on in it (`IgnoreOnIsolate=` is read, but there is no `isolate`). `systemctl reboot` and `reboot --force` from there. `RuntimeWatchdogSec=` and `RebootWatchdogSec=` (missing). A `/run` that comes from the start disk stays, and the disk at `/run/bloodos/host` is never unmounted (untested).
-- **Missing altogether:** `x-systemd.device-timeout`, `StandardOutput=journal+console`, `system.conf.d`, `user.conf.d`, `sleep.conf.d`, `environment.d`, `systemd-run`, limits on slices, and the parts for networkd's files, `networkctl`, `systemd-networkd-wait-online`, names (resolved) and time (timesyncd).
-- **In the code:** `fstab` with labels, bind mounts and `nofail`, an `uninitialized` machine-id, lingering users, `LoadCredential=`, timers with `Persistent=` and `RandomizedDelaySec=`, `IOSchedulingClass=`, memory and processor settings, `Delegate=`, `systemctl` with `--global`, `--no-block`, `--failed` and `mask`.
+- **First, because a gap can leave a machine out of reach:** emergency mode when a local mount fails, with timers that go on in it (built, not tested with that image). `systemctl reboot` and `reboot --force` from there. `RuntimeWatchdogSec=` and `RebootWatchdogSec=` (missing). A `/run` that comes from the start disk stays, and the disk at `/run/bloodos/host` is never unmounted (untested).
+- **Missing altogether:** `StandardOutput=journal+console`, `system.conf.d`, `user.conf.d`, `sleep.conf.d`, `environment.d`, `systemd-run`, and the parts for networkd's files, `networkctl`, `systemd-networkd-wait-online`, names (resolved) and time (timesyncd).
+- **In the code:** `fstab` with labels, bind mounts, `nofail` and `x-systemd.device-timeout`, limits on slices, an `uninitialized` machine-id, lingering users, `LoadCredential=`, timers with `Persistent=` and `RandomizedDelaySec=`, `IOSchedulingClass=`, memory and processor settings, `Delegate=`, `systemctl` with `--global`, `--no-block`, `--failed` and `mask`.
 - **Packages:** the hooks `DPkg::Pre-Invoke` (takes the snapshot; without it there is no undo) and `Post-Invoke`, `dpkg-query --admindir`, `apt-mark showmanual`, pins, `--force-confold`, and a readable `/var/lib/dpkg/status`.
 - **Going back and forth:** an undo brings back the old manager, but not `/home`, `/var/log` and `/var/lib/bloodos`. What bsys writes there must let systemd start afterwards, and the other way round (untested). `/sbin/init` belongs to bsys's own package, which excludes `systemd-sysv`. If both are ever to be installed together, the link needs a `dpkg-divert`, and a test that reinstalls `systemd-sysv`.
 - **Beside it:** rootless podman with a divided group and the user's D-Bus, `dbus-broker`, and T3 Code's own user unit, which updates and restarts itself.

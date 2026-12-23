@@ -11,15 +11,18 @@ const NOTIFY: u32 = 6
 const CALLER: u32 = 7
 const GROUPS: u32 = 8
 const LOGIN_DOOR: u32 = 9
+const BUTTON: u32 = 10
 
 /// Somebody who asked for something and waits for the answer.
-pub struct Caller { fd: i32, text: std.bytes.Bytes, open: Vec<u64>, out: str, bad: bool, asked: bool }
+pub struct Caller { uid: u32, since: u64, fd: i32, text: std.bytes.Bytes, open: Vec<u64>, out: str, bad: bool, asked: bool }
 
 pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, login: i32, listener: i32, held: str, held_until: u64, told: bool, settle_at: u64
     /// A planned end of the machine: by the wall clock, and how.
     later_at: u64, later: str
     /// The start of the machine is over, and the next one is prepared. Users' managers prepare nothing.
     over: bool
+    /// Input devices with a button of the machine that is listened to.
+    buttons: Vec<(str, i32)>
 }
 
 pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.Env } {
@@ -76,6 +79,12 @@ pub fn run_folder(system: bool) -> str needs { Sys, std.sys.Env } {
 pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let system = Sys.c_getuid() == 0 && !has(args, "--user")
     let first = "default.target"
+    // Words on the kernel's line lead elsewhere, when somebody has to repair a machine.
+    if system && Sys.c_getppid() == 1 && env("BSYS_RUN") is .None { for w in kernel_words(read_text("/proc/cmdline") ?? "") {
+        if w == "--" { break }
+        if after(w, "systemd.unit=") is .Some(u) && u.len() > 0 { first = u.clone() }
+        first = match w { "emergency" | "-b" => "emergency.target", "rescue" | "single" | "s" | "S" | "1" => "rescue.target", "2" | "3" | "4" => "multi-user.target", "5" => "graphical.target", _ => first }
+    } }
     for a in args { if !a.starts_with("--") { first = a.clone() } }
     let run = run_folder(system)
     // As the manager of a whole machine, not beside another one.
@@ -103,7 +112,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
     let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, voice: -1, unsaid: [], told: Map.new(), sliced: Set.new(), news: [], vars: [], spared: number((read_text("/proc/self/oom_score_adj") ?? "0").trim()) is .None, one_bin: link_info("/bin") is .Some(b) && b.is_link(), page: std.bytes.Bytes.with_capacity(2048) }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
-    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, login: -1, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC, later_at: 0, later: "", over: !boot || exists("$run/settled") }
+    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, login: -1, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC, later_at: 0, later: "", buttons: [], over: !boot || exists("$run/settled") }
 
     watch(ep, s.e.ino, GROUPS, 0)
     let _ = Sys.c_fcntl(3, 2, 1)
@@ -127,6 +136,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     s.start_logger()
     s.e.sockets_changed = true
     if back && boot { let _ = poke("/proc/self/oom_score_adj", "-900"); s.e.spared = true }
+    if back && boot { s.find_buttons() }
     if back { s.e.log_line(5, "The manager is back, with ${s.e.u.len()} units") } else {
         let lacks: Vec<str> = []
         if !exists("/sys/kernel") { lacks.push("/sys (devices are not looked at)") }
@@ -190,6 +200,59 @@ fn Server.start_logger(mut s: Server) needs { Sys, std.os.Libc } {
     if s.boot { args.push("--machine") }
     s.logger = neighbour(args, [])
     let _ = replace_file("${s.e.run}/logger", "${s.logger}", 420, false)
+}
+
+/// Listens to the machine's own buttons: input devices that the rules mark as `power-switch`. A cloud
+/// stops a machine this way.
+fn Server.find_buttons(mut s: Server) needs { Sys, std.os.Libc } {
+    for n in list("/sys/class/input") {
+        if !n.starts_with("event") || s.buttons.find_index({ b => b.0 == n }) is .Some(_) { continue }
+        let p = after(real_under("", "/sys/class/input/$n"), "/sys") ?? continue
+        if !has(read_db(p).tags, "power-switch") { continue }
+        let fd = open("/dev/input/$n", O_RDONLY | O_NONBLOCK, 0)
+        if fd < 0 { continue }
+        // Keyboards have the mark too. Only these keys may wake this process, not every letter.
+        for kind in [1u32, 4] {
+            let keys = std.bytes.Bytes.zeroed(96)
+            if kind == 1 { for c in [116u64, 356, 408] { keys.set(c / 8, keys.byte(c / 8) | (1u64 << c % 8).to_u8()) } }
+            let mask: [u64; 2] = [kind.to_u64() | 96 << 32, Sys.c_addr(mut keys.slice_mut(0, 96), b"\0", 0)]
+            let _ = Sys.c_ioctl(fd, 0x40104593, Sys.c_addr64(mut mask, b"\0", 0))
+            if keys.len() != 96 || mask[0].black_box() == 0 { return }
+        }
+        s.buttons.push((n.clone(), fd))
+        watch(s.e.ep, fd, BUTTON, fd.to_u64())
+    }
+}
+
+/// A button was pressed. /etc/systemd/logind.conf says what that means.
+fn Server.pressed(mut s: Server, fd: i32) needs { Sys, std.os.Libc } {
+    // struct input_event: the time in 16 bytes, then kind, code and value.
+    let b = std.bytes.Bytes.zeroed(24 * 16)
+    loop {
+        let n = read(fd, mut b.slice_mut(0, 24 * 16))
+        if n == 0 - EAGAIN.to_i64() { return }
+        if n < 24 { unwatch(s.e.ep, fd); close(fd); s.buttons.retain { x => x.1 != fd }; return }
+        for k in 0..n.to_u64() / 24 {
+            if std.bytes.load_u16_le(b, k * 24 + 16) != 1 || std.bytes.load_u32_le(b, k * 24 + 20) != 1 { continue }
+            // 116 and 356 are for off, 408 for a restart.
+            let code = std.bytes.load_u16_le(b, k * 24 + 18)
+            let key = if code == 116 || code == 356 { "HandlePowerKey" } else if code == 408 { "HandleRebootKey" } else { continue }
+            let what = if key == "HandlePowerKey" { "poweroff" } else { "reboot" }
+            for f in logind_files() { for l in lines_in(f) { if after(l, "$key=") is .Some(v) { what = v.trim().clone() } } }
+            // A desktop may want to ask first.
+            for h in list("/run/systemd/inhibit") { let t = read_text("/run/systemd/inhibit/$h") ?? ""; if t.contains("handle-power-key") && t.contains("MODE=block") { what = "ignore" } }
+            s.e.log_line(5, "$key was pressed: $what")
+            if has(["poweroff", "reboot", "halt", "kexec"], what) { s.end_all(what); return }
+        }
+        continue()
+    }
+}
+
+/// logind.conf and its folders, in the order in which they are read.
+priv fn logind_files() -> Vec<str> needs { Sys, std.os.Libc } {
+    let out: Vec<str> = ["/usr/lib/systemd/logind.conf", "/etc/systemd/logind.conf"]
+    out.append_move(settings_files("systemd/logind.conf.d", "", []))
+    out.filter { f => exists(f) }
 }
 
 /// Finds the part for logins and D-Bus that runs already. Otherwise somebody has to watch its door.
@@ -403,6 +466,10 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             for l in std.mem.replace(mut s.e.news, []) { if s.listener >= 0 && write(s.listener, l) != 0 { close(s.listener); s.listener = -1 } }
         }
         if !s.told && s.boot && s.e.prepare() { ms = 0 }
+        // Who comes in and says nothing has to go again.
+        let quiet_: Vec<i32> = []
+        for c in s.callers { if !c.asked { if c.since + 10 * SEC <= now { quiet_.push(c.fd) } else if ms < 0 || ms > 1000 { ms = 1000 } } }
+        for fd in quiet_ { unwatch(s.e.ep, fd); close(fd); s.callers.retain { c => c.fd != fd } }
         // Before it sleeps for long with work left, a look at whether that work can ever begin.
         if (ms < 0 || ms > 50) && s.e.unstick() { ms = 0 }
         let n = rested(Sys.c_epoll_wait(s.e.ep, mut ev, 64, ms))
@@ -422,6 +489,7 @@ fn Server.event(mut s: Server, kind: u32, id: u64) needs { Sys, std.os.Libc, std
         SIGNALS => s.read_signals()
         DOOR => s.greet()
         LOGIN_DOOR => s.start_bus()
+        BUTTON => s.pressed(id.to_i32())
         KNOCK => if id < s.e.u.len() { s.e.knock(id, -1) }
         REPORT => if id < s.e.u.len() { s.e.reported(id) }
         NOTIFY => s.read_notes()
@@ -498,8 +566,15 @@ fn Server.greet(mut s: Server) needs { Sys, std.os.Libc } {
     loop {
         let fd: i32 = try { Sys.c_accept(s.door, 0, 0, O_CLOEXEC | O_NONBLOCK)? } catch { std.os.Errno { .. } => -1 }
         if fd < 0 { return }
-        if s.callers.len() >= 256 { close(fd); continue() }
-        s.callers.push(Caller { fd, text: std.bytes.Bytes.new(), open: [], out: "", bad: false, asked: false })
+        let who: [i32; 3] = [0, -1, -1]
+        let size_: [u32; 1] = [12]
+        let _ = Sys.c_getsockopt(fd, 1, 17, mut who, mut size_)
+        let uid = who[1].to_u32()
+        // Anybody may ask, but nobody can take all places: root always finds one.
+        let same: u64 = 0
+        for c in s.callers { if c.uid == uid { same += 1 } }
+        if uid != 0 && uid != s.e.f.uid && (same >= 16 || s.callers.len() >= 192) || s.callers.len() >= 512 { close(fd); continue() }
+        s.callers.push(Caller { uid, since: mono(), fd, text: std.bytes.Bytes.new(), open: [], out: "", bad: false, asked: false })
         watch(s.e.ep, fd, CALLER, fd.to_u64())
         continue()
     }
@@ -556,8 +631,9 @@ fn Server.change(mut s: Server, k: u64, verb: str, args: Vec<str>) needs { Sys, 
         "devices" => {
             for a in args {
                 let name = a[1..].clone()
-                if a.starts_with("!") { if good_name(name) { let i = s.e.id(name); let why = s.e.want_start(i); if why.len() > 0 { s.e.log_line(4, "A device asks for $name: $why") } } } else { s.e.device_news(name, a.starts_with("+")) }
+                if a.starts_with("!") { if good_name(name) { let i = s.e.id(name); s.e.ensure(i); if s.e.in_repair(i) { continue }; let why = s.e.want_start(i); if why.len() > 0 { s.e.log_line(4, "A device asks for $name: $why") } } } else { s.e.device_news(name, a.starts_with("+")) }
             }
+            s.find_buttons()
             s.callers[k].out = "0\n"
             return
         }
@@ -593,6 +669,12 @@ fn Server.change(mut s: Server, k: u64, verb: str, args: Vec<str>) needs { Sys, 
             return
         }
         "show-environment" => { let t = "0\n"; for v in s.e.vars { t.push("$v\n") }; s.callers[k].out = t; return }
+        "isolate" => {
+            let i = s.e.id(args[0])
+            let why = s.e.isolate(i)
+            s.callers[k].out = if why.len() > 0 { "1\nFailed to start ${args[0]}: $why\n" } else { "0\n" }
+            return
+        }
         "reset-failed" => {
             for i in 0..s.e.u.len() {
                 if args.len() > 0 && !has(args, s.e.u[i].name) { continue }
@@ -688,21 +770,31 @@ fn Server.jobs(s: Server) -> str {
 /// Properties of units, as `Name=value` lines with an empty line between units. Without names:
 /// every unit that is loaded.
 fn Server.show(mut s: Server, args: Vec<str>) -> str needs { Sys, std.os.Libc } {
-    let list: Vec<u64> = []
-    if args.len() == 0 { for i in 0..s.e.u.len() { if s.e.r[i].loaded { list.push(i) } } }
+    // In the order asked for, and a name without a unit keeps its place: scripts count lines.
+    let list: Vec<Option<u64>> = []
+    if args.len() == 0 { for i in 0..s.e.u.len() { if s.e.r[i].loaded { list.push(.Some(i)) } } }
+    let gone: Vec<str> = []
     let b = std.bytes.Bytes.with_capacity(args.len() * 1500 + 16)
     for a in args {
         if !good_name(a) { continue }
         // A question about something that doesn't exist leaves nothing behind.
         if s.e.ids.lookup(a) is .None && !s.e.x.files.contains(a) && !(template_of(a) is .Some(t) && s.e.x.files.contains(t)) && kind_of(a) != .Device && kind_of(a) != .Slice {
-            b.push_str("Id=$a\nNames=$a\nDescription=$a\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\n\n")
+            gone.push(a.clone())
+            list.push(.None)
             continue
         }
         let i = s.e.id(a)
         s.e.ensure(i)
-        list.push(i)
+        list.push(.Some(i))
     }
-    for i in list {
+    let past: u64 = 0
+    for at in list {
+        let .Some(i) = at else {
+            let a = gone[past].clone()
+            past += 1
+            b.push_str("Id=$a\nNames=$a\nDescription=$a\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\n\n")
+            continue
+        }
         let u: view Unit = s.e.u[i]
         let r: view Run = s.e.r[i]
         let names: Vec<str> = [u.name.clone()]

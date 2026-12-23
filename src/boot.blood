@@ -19,6 +19,10 @@ pub fn early() needs { Sys, std.os.Libc } {
     put_mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "mode=0620,gid=5")
     put_mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV | MS_STRICTATIME, "mode=0755,size=20%,nr_inodes=800k")
     put_mount("cgroup2", "/sys/fs/cgroup", "cgroup2", MS_NOSUID | MS_NOEXEC | MS_NODEV, "nsdelegate,memory_recursiveprot")
+    // Without this one AppArmor loads no profile, and what should be confined runs free.
+    if exists("/sys/kernel/security") { put_mount("securityfs", "/sys/kernel/security", "securityfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, "") }
+    // What the kernel wrote down in its last moment before a crash.
+    if exists("/sys/fs/pstore") { put_mount("pstore", "/sys/fs/pstore", "pstore", MS_NOSUID | MS_NOEXEC | MS_NODEV, "") }
     if exists("/sys/firmware/efi") { put_mount("efivarfs", "/sys/firmware/efi/efivars", "efivarfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, "") }
     // What is mounted here later shows up in containers and services too. Programs count on that.
     let _ = bind("none", "/", MS_REC | 1 << 20)

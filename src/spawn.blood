@@ -37,6 +37,19 @@ pub fn spawn_into(u: Unit, c: Command, s: Start, dir: i32) -> i32 needs { Sys, s
     pid.to_i32()
 }
 
+/// The day after which an account is closed is the eighth word of its line in /etc/shadow, in days since
+/// 1970. The seventh is how long it may go on after its password has run out.
+pub fn has_expired(name: str) -> bool needs { Sys, std.os.Libc } {
+    let today = wall() / SEC / 86400
+    for l in raw_lines("/etc/shadow") {
+        let f = l.split(":")
+        if f.len() < 8 || f[0] != name { continue }
+        if number(f[7]) is .Some(d) && d <= today { return true }
+        if number(f[2]) is .Some(last) && last > 0 && number(f[4]) is .Some(most) && number(f[6]) is .Some(more) && today > last + most + more { return true }
+    }
+    false
+}
+
 /// Says why a program didn't start, on its own error output, and answers systemd's exit status.
 pub fn stop_with(status: i32, what: str, code: i32) -> i32 needs { Sys, std.os.Libc } {
     complain("bsys: $what (error $code)")
@@ -56,6 +69,10 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
     let who = if u.user.len() > 0 { find_user(u.user) ?? return stop_with(217, "there is no user ${u.user}", 0) } else { move root }
     let gid = who.gid
     if u.group.len() > 0 { gid = find_group(u.group) ?? return stop_with(216, "there is no group ${u.group}", 0) }
+
+    // Whoever may not log in anymore runs no services either. PAM says so for a login, and nobody asks
+    // it here.
+    if u.pam.len() > 0 && has_expired(who.name) { return stop_with(224, "the account ${who.name} has expired", 0) }
 
     // Input and output. The log pipe is opened for reading too: then writing to it never fails,
     // not even while nobody reads.

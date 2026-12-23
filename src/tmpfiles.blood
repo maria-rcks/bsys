@@ -17,7 +17,8 @@ priv struct Place { dir: i32, name: str }
 fn Place.path(p: Place) -> str { "/proc/self/fd/${p.dir}/${p.name}" }
 
 pub fn tmpfiles(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
-    let g = given(args)
+    let g = given(args.clone(), "--root --prefix --exclude-prefix --replace", "--create --clean --remove --boot --cat-config --dry-run --graceful --no-pager --version -E")
+    if g.wrong("systemd-tmpfiles") { return 1 }
     let w = Work { root: g.get("--root"), create: g.said("--create"), clean: g.said("--clean"), remove: g.said("--remove"), boot: g.said("--boot"), rules: [], bad: false, quiet: false, dry: g.said("--dry-run") }
     if g.said("--version") { say("systemd 257 (bsys)\n"); return 0 }
     if g.said("--cat-config") { for f in settings_files("tmpfiles.d", w.root, g.rest) { say("# $f\n${read_text(f) ?? ""}\n") }; return 0 }
@@ -35,7 +36,7 @@ pub fn tmpfiles(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let facts_ = facts(true, "/run/bsys")
     let only = g.all("--prefix")
     let not = g.all("--exclude-prefix")
-    if g.said("-E") || has(args, "-E") { for p in ["/dev", "/proc", "/run", "/sys"] { not.push(p.clone()) } }
+    if g.said("-E") { for p in ["/dev", "/proc", "/run", "/sys"] { not.push(p.clone()) } }
     for f in files {
         if f != "-" && !exists(f) { complain("Failed to open '$f', ignoring: No such file or directory"); w.bad = true; continue }
         for l in lines_in(f) {
@@ -57,7 +58,7 @@ pub fn tmpfiles(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     if w.remove { for r in w.rules.clone() { w.take_away(r) } }
     if w.clean { for r in w.rules.clone() { w.tidy(r) } }
     if w.create { for r in w.rules.clone() { w.make(r) } }
-    if w.bad { 73 } else { 0 }
+    if w.bad && !g.said("--graceful") { 73 } else { 0 }
 }
 
 priv fn under(path: str, top: str) -> bool { let t = before(top, "/") ?? top.clone(); path == t || path.starts_with("$t/") || t.len() == 0 }

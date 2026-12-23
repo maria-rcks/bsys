@@ -206,9 +206,6 @@ priv fn udev_trigger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
         match args[i] { "-n" | "--dry-run" => dry = true, "-v" | "--verbose" => loud = true, "-w" | "--settle" => settle = true, _ => if !args[i].starts_with("-") { who.push(args[i].clone()) } }
         i += 1
     }
-    // The daemon has only just looked at everything, all by itself.
-    let whole = who.len() + subs.len() + not_subs.len() + attrs.len() + props.len() + tags.len() + names.len() + parent.len() == 0
-    if whole && action == "add" && !dry && !loud && (info("/run/udev/cold") is .None || info("/run/udev/cold") is .Some(c) && wall() * 1000 < c.mtime_ns + 10 * NSEC) { return if settle { udev_settle([]) } else { 0 } }
     let l: Vec<str> = []
     if who.len() > 0 { for w in who { l.push(device_path(w) ?? { complain("Failed to open the device '$w': No such device"); return 1 }) } } else { every_device("/devices", mut l) }
     for p in l {

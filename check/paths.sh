@@ -34,4 +34,4 @@ if pgrep -xf '/usr/lib/bsys/bsys manager' >/dev/null; then
   sleep 4; m=/proc/$(pgrep -xf '/usr/lib/bsys/bsys manager')/status; a=$(awk '/^voluntary/ {print $2}' $m); sleep 5; b=$(awk '/^voluntary/ {print $2}' $m)
   if [ $((b - a)) -le 3 ]; then echo "ok   nothing wakes the manager while paths only wait ($((b - a)) times in 5 s)"; else echo "BAD  the manager woke $((b - a)) times in 5 s"; fi
 fi
-echo "=== end"; systemctl poweroff
+echo "=== end"; sleep 0.5; systemctl poweroff

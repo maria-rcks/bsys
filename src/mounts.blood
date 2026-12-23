@@ -33,7 +33,7 @@ pub fn mount_here(what: str, at: str, fs: str, options: str) -> i32 needs { Sys,
         if flag_of(w) is .Some(f) { flags = flags & ~f.1 | f.0; continue }
         // These are written down for `umount`, or need a loop device, or belong to a user.
         let name = w[0..at_byte(w, '=')].clone()
-        if has(["user", "users", "owner", "group", "loop", "offset", "sizelimit", "encryption", "uhelper", "helper", "subvol", "subvolid", "shared", "private", "slave", "unbindable", "rshared", "rprivate", "rslave", "runbindable", "mand", "nomand"], name) || w.contains("\"") { return NOT_HERE }
+        if has(["user", "users", "owner", "group", "loop", "offset", "sizelimit", "encryption", "uhelper", "helper", "shared", "private", "slave", "unbindable", "rshared", "rprivate", "rslave", "runbindable", "mand", "nomand"], name) || w.contains("\"") { return NOT_HERE }
         rest.push(w.clone())
     }
     let again = flags & 32 != 0

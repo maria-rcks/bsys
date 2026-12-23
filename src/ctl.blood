@@ -151,6 +151,11 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
     let verb = if c.words.len() > 0 { c.words[0].clone() } else { "list-units" }
     let names: Vec<str> = if c.words.len() > 0 { c.words.slice(1, c.words.len()) } else { [] }
     let ends = has(["poweroff", "reboot", "halt", "kexec", "exit"], verb)
+    // Another system's files can be changed, but nothing runs there.
+    if c.root.len() > 0 && !has(["enable", "disable", "reenable", "mask", "unmask", "preset", "preset-all", "link", "add-wants", "add-requires", "is-enabled", "get-default", "set-default", "list-unit-files", "cat", "daemon-reload"], verb) {
+        complain("systemctl: '$verb' can't be used with --root, so nothing was done")
+        return 1
+    }
     if ends && names.len() > 0 { complain("Too many arguments."); return 1 }
     if !ends && c.dry { complain("systemctl: --dry-run only works with commands that end the machine, so nothing was done"); return 1 }
     if c.when_.len() > 0 && (!ends || verb == "exit") { complain("systemctl: --when only works with poweroff, reboot, halt and kexec, so nothing was done"); return 1 }
@@ -188,7 +193,9 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
             for v in std.sys.Env.vars_bytes() { let k = std.text.from_utf8_lossy(v.key); if names.len() == 0 || has(names, k) { list_.push("$k=${std.text.from_utf8_lossy(v.value)}") } }
             c.simple("set-environment", list_)
         }
-        "log-level" | "service-log-level" | "isolate" => { complain("systemctl: bsys does not have `$verb` yet"); 1 }
+        "isolate" => { if names.len() != 1 { complain("systemctl isolate needs exactly one unit"); return 1 }; c.simple("isolate", full_names(names, "target")) }
+        "rescue" | "emergency" | "default" => c.simple("isolate", ["$verb.target"])
+        "log-level" | "service-log-level" => { complain("systemctl: bsys does not have `$verb` yet"); 1 }
         _ => { complain("Unknown command verb '$verb'."); 1 }
     }
 }
@@ -290,7 +297,7 @@ fn plan_end(run: str, how: str, when_: str) -> u8 needs { Sys, std.os.Libc } {
         return a.code
     }
     let now = wall()
-    let at: Option<u64> = if after(when_, "+") is .Some(t) { if span(t, 60 * SEC) is .Some(d) && d < 366 * 86400 * SEC { .Some(now + d) } else { .None } } else if read_calendar(when_) is .Some(k) { k.next(now) } else { .None }
+    let at: Option<u64> = if after(when_, "+") is .Some(t) { if span(t, 60 * SEC) is .Some(d) && d < 366 * 86400 * SEC { .Some(now + d) } else { .None } } else if read_calendar(when_) is .Some(k) { if k.next(now / SEC) is .Some(t) { .Some(t * SEC) } else { .None } } else { .None }
     let .Some(time_) = at else { complain("'$when_' is no time that bsys knows, so nothing was done. Use now, +10min or 23:30"); return 1 }
     let .Some(a) = ask(run, "later", [how.clone(), "$time_"]) else { return no_manager() }
     if a.text.len() > 0 { complain(a.text.trim_end()) }
@@ -312,9 +319,10 @@ fn Ctl.is_state(c: Ctl, names: Vec<str>, good: Vec<str>) -> u8 needs { Sys, std.
         if has(good, s) { any = true }
     }
     if any { return 0 }
-    if has(good, "failed") { return 1 }
-    // Unknown units are told apart from those that are only stopped.
-    if all.len() == 1 && all[0].get("LoadState") == "not-found" { 4 } else { 3 }
+    // Units that don't exist at all are told apart from those in another state.
+    let known = false
+    for p in all { if p.get("LoadState") != "not-found" { known = true } }
+    if !known { 4 } else if has(good, "failed") { 1 } else { 3 }
 }
 
 fn Ctl.index(c: Ctl) -> Index needs { Sys, std.os.Libc, std.sys.Env } {
@@ -459,7 +467,7 @@ fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.E
         let p: view Props = all[i]
         let id = p.get("Id")
         let active = p.get("ActiveState")
-        if p.get("LoadState") == "not-found" && active == "inactive" { complain("Unit $id could not be found."); code = 4; continue }
+        if p.get("LoadState") == "not-found" && active == "inactive" { complain("Unit $id could not be found."); if code == 0 { code = 4 }; continue }
         let dot = match active { "active" | "reloading" | "activating" => "●", "failed" => "×", _ => "○" }
         let out = "$dot $id - ${p.get("Description")}\n"
         let st = file_state(x, c.f, id)
@@ -780,6 +788,7 @@ fn Ctl.set_default(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.
 
 fn Ctl.state_word(c: Ctl) -> str needs { Sys, std.os.Libc } {
     let .Some(all) = c.fetch([]) else { return "offline" }
+    for p in all { if (p.get("Id") == "emergency.target" || p.get("Id") == "rescue.target") && p.get("ActiveState") == "active" { return "maintenance" } }
     for p in all { if p.get("ActiveState") == "failed" { return "degraded" } }
     for p in all { if p.get("Job").len() > 0 { return "starting" } }
     "running"

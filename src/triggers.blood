@@ -177,6 +177,14 @@ priv fn words16(s: str) -> Option<Vec<u16>> {
 /// Somebody knocks: the service starts, or with `Accept=yes` one instance for this connection.
 pub fn Engine.knock(mut e: Engine, i: u64, fd: i32) needs { Sys, std.os.Libc, std.sys.Env } {
     if e.r[i].sub != .Listening || !e.r[i].fds.contains(fd) && e.r[i].fds.len() == 0 { return }
+    let for_ = if e.u[i].accept { i } else { e.id(e.u[i].socket_service.clone()) }
+    e.ensure(for_)
+    if e.in_repair(for_) {
+        // They wait at the door until the machine is well again.
+        for f in e.r[i].fds { unwatch(e.ep, f) }
+        e.r[i].due = mono() + 5 * SEC
+        return
+    }
     if !e.u[i].accept {
         for f in e.r[i].fds { unwatch(e.ep, f) }
         e.set(i, .Triggered)
@@ -318,6 +326,8 @@ fn Engine.elapsed(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
         let _ = replace_file(p, "", 420, false)
     }
     let j = e.id(e.u[i].timer_unit.clone())
+    e.ensure(j)
+    if e.in_repair(j) { e.arm(i); return }
     let why = e.want_start(j)
     if why.len() > 0 { e.note(i, 3, "Can't start what it is for: $why") }
     e.arm(i)
@@ -381,6 +391,8 @@ pub fn Engine.look(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
     let free = e.active(j) == .Inactive && e.r[j].job == .Idle
     if heard && free && !hit { e.r[i].due = 0 }
     if !hit || !free { return }
+    e.ensure(j)
+    if e.in_repair(j) { e.r[i].due = mono() + 5 * SEC; return }
     let why = e.want_start(j)
     if why.len() > 0 { e.note(i, 3, "Can't start what it is for: $why") }
 }

@@ -204,7 +204,8 @@ priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
     if pid > 0 {
         close(ends[1])
         let p: [u32; 2] = [ends[0].to_u32(), 1]
-        if Sys.c_poll(mut p, 1, 60000) <= 0 { complain("bsys-net: no server gave an address within a minute. It goes on asking."); return 1 }
+        // That is no failure: the end of a failed service would also end the one that goes on asking.
+        if Sys.c_poll(mut p, 1, 60000) <= 0 { complain("bsys-net: no server gave an address within a minute. It goes on asking.") }
         let _ = hooks(whole, [], "start", "post-up", "if-up.d")
         return code
     }
@@ -219,7 +220,8 @@ priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
         let all = true
         let next: u64 = std.u64.MAX
         for c in clients { if !c.done { all = false }; next = std.num.min(next, c.next) }
-        if all && !told { told = true; let _ = write(ends[1], "x"); close(ends[1]) }
+        // The one that waited for this may have gone after its minute. That must not end this one too.
+        if all && !told { told = true; let _ = Sys.c_signal(13, 1); let _ = write(ends[1], "x"); let _ = Sys.c_signal(13, 0); close(ends[1]) }
         let p: Vec<u32> = [events.fd.to_u32(), 1]
         for c in clients { p.push(c.fd.to_u32()); p.push(1) }
         let now = mono()

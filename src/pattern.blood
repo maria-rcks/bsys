@@ -65,9 +65,10 @@ fn PatternReader.row(mut r: PatternReader) -> Vec<Step> {
         if c == '*' { least = 0; most = std.u64.MAX; r.at += 1 }
         else if c == '+' { most = std.u64.MAX; r.at += 1 }
         else if c == '?' { least = 0; r.at += 1 }
-        else if c == '{' && r.see(1) >= '0' && r.see(1) <= '9' {
+        else if c == '{' && (r.see(1) >= '0' && r.see(1) <= '9' || r.see(1) == ',' && r.see(2) >= '0' && r.see(2) <= '9') {
             r.at += 1
-            least = r.count()
+            // `{,3}` is up to three.
+            least = if r.see(0) == ',' { 0 } else { r.count() }
             most = least
             if r.see(0) == ',' { r.at += 1; most = if r.see(0) == '}' { std.u64.MAX } else { r.count() } }
             if r.see(0) != '}' || most < least || least > 1000 || most != std.u64.MAX && most > 1000 { r.bad = true; break }

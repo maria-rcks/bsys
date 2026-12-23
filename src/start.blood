@@ -43,23 +43,46 @@ priv fn is_disk_driver(path: str) -> bool {
     false
 }
 
-/// `bsys start-disk [--kernel VERSION] [--root FOLDER] [--type FS] FILE`
+/// Why this start disk couldn't open the root folder that `what` names, or "". A name like UUID= says
+/// nothing about what lies below it, so the disk itself is looked at.
+priv fn why_not_plain(what: str) -> str needs { Sys, std.os.Libc } {
+    let node = what.clone()
+    if !what.starts_with("/dev/") || what.starts_with("/dev/disk/") {
+        node = root_node(what) ?? return "there is no disk $what here, so nobody can tell what kind it is"
+    } else if after(what, "/dev/") is .Some(n) && n.contains("/") { return "$what looks like a volume of LVM" }
+    let real = base_of(real_under("", node))
+    if real.starts_with("dm-") { return "$what is an encrypted disk or a volume of LVM" }
+    if real.starts_with("md") { return "$what is a RAID" }
+    if !(real.starts_with("sd") || real.starts_with("vd") || real.starts_with("nvme") || real.starts_with("mmcblk") || real.starts_with("xvd") || real.starts_with("hd") || real.starts_with("loop") || real.starts_with("nbd")) { return "$what is on $real, which is no kind of disk that it knows" }
+    // btrfs says in its first block how many disks belong together.
+    let b = std.bytes.Bytes.zeroed(4096)
+    let fd = open(node, O_RDONLY, 0)
+    let n: i64 = if fd >= 0 { try { Sys.c_pread(fd, mut b.slice_mut(0, 4096), 65536)? } catch { std.os.Errno { .. } => -1 } } else { -1 }
+    close(fd)
+    if n == 4096 && std.bytes.eq(b.view_range(64, 72), b"_BHRfS_M") && std.bytes.load_u64_le(b, 136) > 1 { return "$what is spread over ${std.bytes.load_u64_le(b, 136)} disks by btrfs" }
+    ""
+}
+
+/// `bsys start-disk [--kernel VERSION] [--root FOLDER] [--type FS] [--anyway] FILE`. With `--anyway` it
+/// also writes one for a root folder that it can't look at from here.
 pub fn make_start_disk(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     let version = (read_text("/proc/sys/kernel/osrelease") ?? "").trim()
     let top = ""
     let fs = ""
     let file = ""
+    let anyway = false
     let i: u64 = 0
     while i < args.len() {
         match args[i] {
             "--kernel" => { i += 1; if i < args.len() { version = args[i].clone() } }
             "--root" => { i += 1; if i < args.len() { top = args[i].clone() } }
             "--type" => { i += 1; if i < args.len() { fs = args[i].clone() } }
-            _ => file = args[i].clone()
+            "--anyway" => anyway = true
+            _ => { if args[i].starts_with("-") || file.len() > 0 { complain("bsys start-disk: '${args[i]}' is not understood, so nothing was written"); return 2 }; file = args[i].clone() }
         }
         i += 1
     }
-    if file.len() == 0 { complain("usage: bsys start-disk [--kernel VERSION] [--root FOLDER] [--type FS] FILE"); return 2 }
+    if file.len() == 0 { complain("usage: bsys start-disk [--kernel VERSION] [--root FOLDER] [--type FS] [--anyway] FILE"); return 2 }
     let dir = "$top/usr/lib/modules/$version"
     if !exists("$dir/modules.dep") { complain("bsys: there are no modules for the kernel $version"); return 1 }
     // What this doesn't know how to open stays with the start disk of the distribution.
@@ -69,6 +92,13 @@ pub fn make_start_disk(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
         if e.what.starts_with("/dev/mapper/") || e.what.starts_with("/dev/md") || e.what.starts_with("/dev/dm-") || has(["nfs", "nfs4", "zfs", "overlay"], e.fs) || e.what.contains(":/") { complain("bsys: ${e.at} is on ${e.what}, which this start disk can't open"); return 3 }
     }
     if top.len() == 0 { for x in kernel_words(read_text("/proc/cmdline") ?? "") { if after(x, "root=/dev/disk/by-id/") is .Some(_) || after(x, "root=/dev/disk/by-path/") is .Some(_) || after(x, "root=/dev/mapper/") is .Some(_) || after(x, "cryptdevice=") is .Some(_) { complain("bsys: the kernel is told $x, which this start disk doesn't know"); return 3 } } }
+    if !anyway {
+        let what = ""
+        for e in read_fstab("$top/etc/fstab") { if e.at == "/" { what = e.what.clone() } }
+        if what.len() == 0 && top.len() == 0 { for x in kernel_words(read_text("/proc/cmdline") ?? "") { if after(x, "root=") is .Some(v) { what = v } } }
+        let why = if what.len() == 0 { "nothing in $top/etc/fstab says where the root folder is" } else { why_not_plain(what) }
+        if why.len() > 0 { complain("bsys: $why. This start disk might not start that machine, so none was written. Keep the one of the distribution, or say --anyway"); return 3 }
+    }
     if lines_in("$top/etc/crypttab").len() > 0 { complain("bsys: /etc/crypttab has entries, and this start disk can't open encrypted disks"); return 3 }
     if fs.len() == 0 || fs == "auto" { fs = "ext4" }
 
@@ -186,7 +216,7 @@ priv fn Early.look(mut e: Early) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// The words of the kernel's command line. Double quotes keep blanks together, anywhere in a word.
-priv fn kernel_words(s: str) -> Vec<str> {
+pub fn kernel_words(s: str) -> Vec<str> {
     let out: Vec<str> = []
     let b: [u8] = s
     let w = std.bytes.Bytes.new()
@@ -201,7 +231,7 @@ priv fn kernel_words(s: str) -> Vec<str> {
 test "words of the kernel" { assert join(kernel_words("a \"root=LABEL=my root\" b=\"c d\"  e\n"), "|") == "a|root=LABEL=my root|b=c d|e" }
 
 /// The node that `root=` means, once it is there.
-priv fn root_node(what: str) -> Option<str> needs { Sys, std.os.Libc } {
+pub fn root_node(what: str) -> Option<str> needs { Sys, std.os.Libc } {
     if what.starts_with("/dev/") && !what.starts_with("/dev/disk/") { return if info(what) is .Some(i) && i.mode & 0xf000 == 0x6000 { .Some(what.clone()) } else { .None } }
     let key = ""
     let v = ""

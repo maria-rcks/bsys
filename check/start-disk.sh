@@ -25,7 +25,7 @@ fs() { # TYPE FILE
   printf 'label: gpt\nstart=2048, size=737280, uuid=%s, name="the root"\n' $P | sfdisk -q "$2"
   dd if="$w/fs" of="$2" bs=1M seek=1 conv=notrunc status=none; rm "$w/fs"
 }
-for t in ext4 xfs btrfs; do fs $t "$w/$t.img"; out/bsys start-disk --kernel "$v" --root "$root" --type $t "$w/$t.start" >/dev/null; done
+for t in ext4 xfs btrfs; do fs $t "$w/$t.img"; out/bsys start-disk --kernel "$v" --root "$root" --type $t --anyway "$w/$t.start" >/dev/null; done
 n=0
 try() { # NAME TYPE DEVICE WANTED WORDS...
   local name=$1 t=$2 dev=$3 want=$4; shift 4; n=$((n + 1))

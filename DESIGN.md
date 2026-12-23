@@ -27,7 +27,7 @@ A Blood program ends when an index is out of range. Here that ends one part for 
 
 ## Choices
 
-- **An option is followed or refused.** `systemctl` never takes a word that it then ignores. What a unit file asks for and bsys doesn't do is in the log when the unit starts.
+- **An option is followed or refused.** `systemctl` and the small tools never take a word that they then ignore. Before one is refused, look at what Debian's own scripts use: refusing `--preset-mode=enable-only` once left every new package switched off. What a unit file asks for and bsys doesn't do is in the log when the unit starts.
 - **Patterns** for `journalctl -g` are read by 400 lines of our own (`src/pattern.blood`), which only answer whether a line matches. Blood's package for them would have made the program 340 KB larger.
 - **What the kernel lacks is said once**, on the console and in the log, and bsys goes on: without `/sys`, control groups, inotify, signalfd, `rt_sigtimedwait` or named pipes. Where `clone3` is refused, `clone` makes the process, and it moves into its group by itself before anything else runs. Only epoll it can't do without: then process 1 says so and starts nothing. No call that waits is repeated without a pause after an error. Without pipes the manager's own words reach the log through the journal's socket, and warnings go to the console too, one line for each unit in ten minutes.
 - **The log is plain text**, one line for each record, with a small index that tells which services and times are in each 256 KB. A search skips what can't match and uses all processors. `grep` works too, when nothing else does.
@@ -48,7 +48,7 @@ The build measures these and fails when one is over ([build/budget.sh](build/bud
 
 | What | At most |
 |---|---|
-| the program | 2750 KB |
+| the program | 2800 KB |
 | the module for PAM | 120 KB |
 | process 1 on disk | 130 KB |
 | memory of its own | 500 KB |
@@ -56,7 +56,7 @@ The build measures these and fails when one is over ([build/budget.sh](build/bud
 
 Memory with its code depends on the kernel and the file system below: they map up to 64 KB around each page that is needed. The same program took 1,914 and 1,958 KB on two machines, and an earlier one 2,200 and 2,343. That is why this limit has more room than the others. When it grows, `build/order.sh` is the first thing to run: after new code for limits it brought 2,395 KB back to 1,958.
 
-The program was 3100 KB before it took the place of udev's daemon and `udevadm` (0.6 MB, and a library of 4.5 MB that systemd's programs share). The start disk took 80 KB and the network 120 KB. The network takes the place of `dhclient` (2.8 MB). At 3700 KB, `build/small.py` began to ask the compiler for small code wherever no long text goes through, and the limit went from 3750 to 2750 KB.
+The program was 3100 KB before it took the place of udev's daemon and `udevadm` (0.6 MB, and a library of 4.5 MB that systemd's programs share). The start disk took 80 KB and the network 120 KB. The network takes the place of `dhclient` (2.8 MB). At 3700 KB, `build/small.py` began to ask the compiler for small code wherever no long text goes through, and the limit went from 3750 to 2750 KB. Limits, patterns, emergency mode with `isolate`, the machine's buttons and the lists of known options took it to 2757 KB, and the limit to 2800.
 
 The module for PAM is a library of its own, because `sshd` and `su` load it. It asks `bsys bus` for a session over `/run/bsys/login`. The manager holds that door until D-Bus is up or the first one logs in, and starts `bsys bus` then. A login therefore needs neither D-Bus nor a library of systemd.
 

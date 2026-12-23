@@ -19,7 +19,8 @@ for t in sysinit basic shutdown; do printf '[Unit]\nDefaultDependencies=no\n' > 
 BSYS_RUN="$w/run" BSYS_LOG="$w/log" SYSTEMD_UNIT_PATH="$w/units" out/init out/bsys manager a.target >/dev/null 2>&1 & p=$!
 sleep 3
 own=0; all=0; n=0
-for q in $p $(pgrep -P $p); do
+children() { local f; for f in /proc/[0-9]*/stat; do awk -v p="$1" '{sub(/^.*\) /, ""); if ($2 == p) {split(FILENAME, n, "/"); print n[3]}}' "$f" 2>/dev/null; done; }
+for q in $p $(children $p); do
   [ "$(readlink /proc/$q/exe)" = "$(realpath out/bsys)" ] || [ $q = $p ] || continue
   a=$(awk '/^Pss_Anon:/ {print $2}' /proc/$q/smaps_rollup); t=$(awk '/^Pss:/ {print $2}' /proc/$q/smaps_rollup); own=$((own + a)); all=$((all + t)); n=$((n + 1))
 done
