@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make the disk on which every init system runs the same services.
 
-usage (as root): bench/vm/image.py DEBIAN_FOLDER INITS_FOLDER OUT
+usage (as root): bench/vm/image.py DEBIAN_FOLDER INITS_FOLDER OUT [real]
 INITS_FOLDER holds what the other systems' own `make install` made: root-dinit, root-s6, root-openrc,
 root-systemd, runit, busybox, and the two programs `first` and `ready`.
 
@@ -10,13 +10,17 @@ SSH server. All systems do the same before them: mount /dev/pts, /dev/shm and th
 make the root folder writable, set the name, start the loopback network. Each keeps the output of
 each service in the way its own manual shows, but not in the `plain` cases. busybox has no way to.
 With `-hang` there is one service more, whose start never ends.
+With the word `real` it is another disk, with twelve servers of Debian from bench/vm/real.sh. bsys and
+systemd read Debian's own unit files for them. The others run the same commands as the same users,
+but none of the protection that the unit files ask for, because they have no way to.
 """
 import os, pathlib, shutil, subprocess, sys
 
 here = pathlib.Path(__file__).resolve().parent.parent.parent
 base, inits, out = map(pathlib.Path, sys.argv[1:4])
 root = out / "root"
-COUNTS = [(0, ""), (20, ""), (200, ""), (20, "-plain"), (200, "-plain"), (20, "-hang")]
+REAL = "ssh cron rsyslog atd chrony nginx redis-server memcached haproxy postgresql mariadb".split() if sys.argv[4:] == ["real"] else []
+COUNTS = [(6, "-real")] if REAL else [(0, ""), (20, ""), (200, ""), (20, "-plain"), (200, "-plain"), (20, "-hang")]
 
 
 def sh(*a, **k):
@@ -79,6 +83,23 @@ put("bench/ssh.sh", """#!/bench/bb/busybox sh
 exec /usr/sbin/sshd -D
 """, 0o755)
 WAIT = "/bench/bb/busybox sleep 100000"
+if REAL:
+    pg = next((root / "etc/postgresql").iterdir()).name
+    name, text = None, {}
+    for l in (here / "bench/vm/real.sh").read_text().splitlines():
+        if l.startswith("=== "):
+            name = l[4:]
+            text[name] = ""
+        elif name:
+            text[name] += l + "\n"
+    for name, t in text.items():
+        put(f"bench/real/{name}", "#!/bin/sh\n" + t.replace("@PG@", pg), 0o755)
+    put("bench/ssh.sh", "#!/bin/sh\n" + text["ssh"], 0o755)
+    # A front that answers by itself, so that it counts alone.
+    cfg = (root / "etc/haproxy/haproxy.cfg").read_text()
+    if "bench" not in cfg:
+        put("etc/haproxy/haproxy.cfg", cfg + "\nfrontend bench\n\tbind 127.0.0.1:8080\n\thttp-request return status 200\n")
+    link("usr/lib/bsys/bin/systemd-tmpfiles", "../../bsys/bsys")
 
 
 def case(init, n, kind, args, **files):
@@ -103,8 +124,12 @@ for l in (here / "units/system").read_text().splitlines():  # bsys's own units, 
 
 for n, kind in COUNTS:
     plain, hang = kind == "-plain", kind == "-hang"
-    ids = range(n)
+    ids = range(0 if REAL else n)
     all_ = [f"bb-{i}" for i in ids]
+    # Name and command of everything besides SSH, for those that don't read unit files.
+    runs = [(x, f"/bench/real/{x}") for x in REAL if x != "ssh"] + [(f"bb-{i}", f"/bench/ready {i}") for i in ids]
+    if REAL:
+        all_ = [x for x, _ in runs]
 
     # systemd and bsys read the same units. Only the parts of an early start that the others do too.
     for init in ("systemd", "bsys"):
@@ -129,6 +154,18 @@ for n, kind in COUNTS:
                 link(f"{d}/sysinit.target.wants/{u}", f"../{u}")
             for u in ("systemd-journald.socket", "systemd-journald-dev-log.socket"):
                 link(f"{d}/sockets.target.wants/{u}", f"../{u}")
+        if REAL:
+            for u in "remote-fs remote-fs-pre local-fs-pre network-online network-pre nss-lookup nss-user-lookup time-sync time-set".split():
+                put(f"{d}/{u}.target", f"[Unit]\nDescription={u}\n")
+            for u in ["postgresql@.service"] + [f"{x}.service" for x in REAL]:
+                put(f"{d}/{u}", (root / UNITS.lstrip("/") / u).read_text())
+            for x in REAL:
+                link(f"{d}/multi-user.target.wants/{x}.service", f"../{x}.service")
+            link(f"{d}/postgresql.service.wants/postgresql@{pg}-main.service", "../postgresql@.service")
+            for u in ("syslog.socket", "systemd-tmpfiles-setup.service"):
+                put(f"{d}/{u}", own[u].replace("/usr/bin/systemd-tmpfiles", "/usr/lib/bsys/bin/systemd-tmpfiles") if init == "bsys" and u in own else (root / UNITS.lstrip("/") / u).read_text())
+            link(f"{d}/sysinit.target.wants/systemd-tmpfiles-setup.service", "../systemd-tmpfiles-setup.service")
+            continue
         put(f"{d}/ssh.service", "[Unit]\nAfter=network.target\n[Service]\nExecStart=/bench/ssh.sh\nKillMode=process\n")
         link(f"{d}/multi-user.target.wants/ssh.service", "../ssh.service")
         for i in ids:
@@ -144,7 +181,9 @@ for n, kind in COUNTS:
     put(f"{d}/early", "type = scripted\ncommand = /bench/early.sh\nrestart = false\noptions = starts-rwfs\n")
     put(f"{d}/ssh", "type = process\ncommand = /bench/ssh.sh\ndepends-on = early\nrestart = true\n")
     for i in ids:
-        put(f"{d}/bb-{i}", f"type = process\ncommand = /bench/ready {i}\ndepends-on = early\nrestart = true\n" + ("" if plain else f"logfile = /var/log/dinit-bb-{i}.log\n"))
+        pass
+    for x, cmd in runs:
+        put(f"{d}/{x}", f"type = process\ncommand = {cmd}\ndepends-on = early\nrestart = true\n" + ("" if plain else f"logfile = /var/log/dinit-{x}.log\n"))
     if hang:
         put(f"{d}/hang", f"type = scripted\ncommand = {WAIT}\ndepends-on = early\nstart-timeout = 0\n")
 
@@ -155,10 +194,10 @@ for n, kind in COUNTS:
     put(f"{d}/etc/2", "#!/bin/sh\nexec env - PATH=$PATH runsvdir -P /bench/cur/sv\n", 0o755)
     put(f"{d}/etc/3", "#!/bin/sh\nsv -w10 force-stop /bench/cur/sv/*\nsv exit /bench/cur/sv/*\nexec /bench/bb/busybox mount -o remount,ro /\n", 0o755)
     put(f"{d}/etc/stopit", "", 0o0), put(f"{d}/etc/reboot", "", 0o0)
-    for x, cmd in [("ssh", "/bench/ssh.sh")] + [(f"bb-{i}", f"/bench/ready {i}") for i in ids] + ([("hang", WAIT)] if hang else []):
+    for x, cmd in [("ssh", "/bench/ssh.sh")] + runs + ([("hang", WAIT)] if hang else []):
         put(f"{d}/sv/{x}/run", f"#!/bin/sh\nexec 2>&1\nexec {cmd}\n", 0o755)
         link(f"{d}/sv/{x}/supervise", f"/run/runit/{x}")
-        if not plain and x.startswith("bb"):
+        if not plain and x not in ("ssh", "hang"):
             put(f"{d}/sv/{x}/log/run", "#!/bin/sh\nexec svlogd -tt .\n", 0o755)
             link(f"{d}/sv/{x}/log/supervise", f"/run/runit/{x}.log")
 
@@ -177,8 +216,8 @@ for n, kind in COUNTS:
             put(f"{src}/{x}-log/dependencies.d/early", "")
     put(f"{src}/early/type", "oneshot\n"), put(f"{src}/early/up", "/bench/early.sh\n")
     s6("ssh", "/bench/ssh.sh", False)
-    for i in ids:
-        s6(f"bb-{i}", f"/bench/ready {i}", not plain)
+    for x, cmd in runs:
+        s6(x, cmd, not plain)
     put(f"{src}/all/type", "bundle\n")
     for x in all_ or ["ssh"]:
         put(f"{src}/all/contents.d/{x}", "")
@@ -197,7 +236,7 @@ for n, kind in COUNTS:
     put(f"{d}/s6-init/scripts/rc.shutdown", "#!/bin/sh\nexec s6-rc -v0 -bDa change\n", 0o755)
 
     d = case("openrc", n, kind, "EINFO_QUIET=YES\n/usr/sbin/openrc-init", binds="/bench/cur/init.d /etc/init.d\n/bench/cur/runlevels /etc/runlevels", off="/usr/sbin/openrc-shutdown -p now", stop_one="/usr/sbin/rc-service bb-0 stop", start_one="/usr/sbin/rc-service bb-0 start", stop_all="/usr/sbin/openrc idle", start_all="/usr/sbin/openrc default")
-    if not n and not kind:
+    if (n, kind) == COUNTS[0]:
         shutil.rmtree(root / "etc/openrc-init.d", ignore_errors=True)
         sh("cp", "-a", "--no-preserve=ownership", inits / "root-openrc/etc/init.d", root / "etc/openrc-init.d")
         s = (root / "etc/rc.conf").read_text()
@@ -210,13 +249,14 @@ for n, kind in COUNTS:
     rl("sysinit", "cgroups"), rl("boot", "root", "hostname", "loopback"), rl("shutdown", "savecache", "killprocs", "mount-ro")
     rl("default", "ssh", *all_, *(["hang"] if hang else [])), rl("idle", "ssh")
     put(f"{d}/init.d/ssh", '#!/usr/sbin/openrc-run\nsupervisor=supervise-daemon\ncommand=/bench/ssh.sh\npidfile=/run/ssh.pid\ndepend() { need net; }\n', 0o755)
-    for i in ids:
-        put(f"{d}/init.d/bb-{i}", f"#!/usr/sbin/openrc-run\nsupervisor=supervise-daemon\ncommand=/bench/ready\ncommand_args={i}\npidfile=/run/bb-{i}.pid\n" + ("" if plain else f"output_log=/var/log/rc-bb-{i}.log\nerror_log=/var/log/rc-bb-{i}.log\n"), 0o755)
+    for x, cmd in runs:
+        c = cmd.split()
+        put(f"{d}/init.d/{x}", f"#!/usr/sbin/openrc-run\nsupervisor=supervise-daemon\ncommand={c[0]}\ncommand_args={' '.join(c[1:])}\npidfile=/run/rc-{x}.pid\n" + ("" if plain else f"output_log=/var/log/rc-{x}.log\nerror_log=/var/log/rc-{x}.log\n"), 0o755)
     if hang:
         put(f"{d}/init.d/hang", f"#!/usr/sbin/openrc-run\nstart() {{ {WAIT}; }}\n", 0o755)
 
     d = case("busybox", n, kind, "/bench/bb/init", binds="/bench/cur/inittab /etc/inittab", off="/bench/bb/busybox poweroff",
-             inittab="::sysinit:/bench/early.sh\n" + (f"::once:{WAIT}\n" if hang else "") + "".join(f"::respawn:/bench/ready {i}\n" for i in ids) + "::respawn:/bench/ssh.sh\n::shutdown:/bench/bb/busybox mount -o remount,ro /")
+             inittab="::sysinit:/bench/early.sh\n" + (f"::once:{WAIT}\n" if hang else "") + "".join(f"::respawn:{c}\n" for _, c in runs) + "::respawn:/bench/ssh.sh\n::shutdown:/bench/bb/busybox mount -o remount,ro /")
 put("etc/inittab", "")
 link("bench/bb/init", "busybox")
 (root / "bench/none").mkdir()

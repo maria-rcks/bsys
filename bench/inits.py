@@ -22,6 +22,10 @@ CASES = {
     "first": (20, "", 4, 2048, "do=boot", [], "new"),
     "power-cut": (20, "", 4, 2048, "do=boot", [], "cut"),
     "hang": (20, "-hang", 4, 2048, "do=boot", [], ""),
+    "real": (6, "-real", 4, 2048, "do=boot ask=1", [], ""),
+    "real-slow-disk": (6, "-real", 4, 2048, "do=boot ask=1", ["throttle"], ""),
+    "real-first": (6, "-real", 4, 2048, "do=boot ask=1", [], "new"),
+    "real-2-cpu": (6, "-real", 2, 2048, "do=boot ask=1", [], ""),
     "trace": (20, "", 4, 2048, "do=trace", [], ""),
     "full-20": (20, "", 4, 2048, "do=full", [], ""),
     "full-200": (200, "", 4, 2048, "do=full", [], ""),
@@ -73,7 +77,7 @@ def before(images, init, n, kind):
     if not seen.exists():
         new = seen.with_suffix(".new")
         disk(new, pathlib.Path(images) / "disk.img", "raw")
-        case = next(k for k, c in CASES.items() if (c[0], c[1]) == (n, kind) and not c[6] and not c[5] and c[4] == "do=boot")
+        case = next(k for k, c in CASES.items() if (c[0], c[1]) == (n, kind) and not c[6] and not c[5] and c[4].startswith("do=boot") and c[2] == 4)
         for _ in range(2):
             boot(images, new, init, case, 60, words="stay=8")
         os.replace(new, seen)
@@ -131,7 +135,7 @@ def table(res):
             print(line)
 
 
-WORDS = {"bare": "SSH and nothing else", "20": "20 services", "200": "200 services", "20-plain": "20 services, output not kept", "200-plain": "200 services, output not kept", "slow-disk": "20 services, slow disk (25 MB/s, 400 requests/s)", "1-cpu": "20 services, 1 processor", "2-cpu": "20 services, 2 processors", "16-cpu": "20 services, 16 processors", "512-mb": "20 services, 512 MB of memory", "first": "20 services, very first start", "power-cut": "20 services, after a power cut", "hang": "20 services and one that hangs in its start"}
+WORDS = {"real": "twelve servers of Debian", "real-slow-disk": "the same, slow disk", "real-first": "the same, very first start", "real-2-cpu": "the same, 2 processors", "bare": "SSH and nothing else", "20": "20 services", "200": "200 services", "20-plain": "20 services, output not kept", "200-plain": "200 services, output not kept", "slow-disk": "20 services, slow disk (25 MB/s, 400 requests/s)", "1-cpu": "20 services, 1 processor", "2-cpu": "20 services, 2 processors", "16-cpu": "20 services, 16 processors", "512-mb": "20 services, 512 MB of memory", "first": "20 services, very first start", "power-cut": "20 services, after a power cut", "hang": "20 services and one that hangs in its start"}
 
 
 def markdown(res):

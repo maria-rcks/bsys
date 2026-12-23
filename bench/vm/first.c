@@ -51,6 +51,18 @@ static int ssh_answers(void) {
   int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(22), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   char b[4]; int ok = !connect(s, (void *)&a, sizeof a) && recv(s, b, 4, 0) == 4 && !memcmp(b, "SSH-", 4); close(s); return ok;
 }
+/* Real servers, each asked in its own language. Only the answer of one that works counts: a database
+   that still starts says so, and that is no answer. */
+static const struct { int port, size; const char *say; int at; const char *want; } asks[] = {
+  {80, 18, "GET / HTTP/1.0\r\n\r\n", 0, "HTTP/1.1 200"}, {6379, 6, "PING\r\n", 0, "+PONG"}, {11211, 9, "version\r\n", 0, "VERSION"}, {8080, 18, "GET / HTTP/1.0\r\n\r\n", 0, "HTTP/1.1 200"},
+  {5432, 41, "\0\0\0\x29\0\3\0\0user\0postgres\0database\0postgres\0\0", 0, "R"}, {3306, 0, "", 4, "\x0a"}};
+static int server_answers(int k) {
+  int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(asks[k].port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct timeval t = {0, 300000}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
+  char b[64]; int n = strlen(asks[k].want), all = asks[k].at + n, got = 0, r;
+  if (!connect(s, (void *)&a, sizeof a) && send(s, asks[k].say, asks[k].size, MSG_NOSIGNAL) == asks[k].size) while (got < all && (r = recv(s, b + got, all - got, 0)) > 0) got += r;
+  close(s); return got == all && !memcmp(b + asks[k].at, asks[k].want, n);
+}
 /* What belongs to the init system: every process but the services, SSH and the witness. */
 struct cost { long pss, procs, wakes; double cpu; char names[1500]; };
 static struct cost weigh(int names) {
@@ -94,7 +106,9 @@ static void witness(double born, int n, const char *what) {
   }
   if (write(100, "x", 1)) {} close(100);
   long forks = stat_of("processes "); double cpu = busy(), last = 0, ssh = 0; int left = n; struct hello h;
+  int ask = atoi(word("ask", "0")), done[8] = {0};
   while ((left || !ssh) && now() < born + 60000) {
+    for (int k = 0; ask && k < n; k++) if (!done[k] && server_answers(k)) { done[k] = 1; left--; last = now(); out("ANSWER port=%d at=%.2f\n", asks[k].port, last - born); }
     if (hear(&h, 1)) { pids[h.index] = h.pid; left--; if (h.at > last) last = h.at; continue; }
     if (!ssh && ssh_answers()) ssh = now();
   }
