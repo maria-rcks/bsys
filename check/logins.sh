@@ -7,6 +7,7 @@ call() { dbus-send --system --print-reply --dest="$1" "$2" "$3" "${@:4}" 2>&1; }
 sleep 1
 is "the manager has its name on the bus" "$(call org.freedesktop.DBus / org.freedesktop.DBus.NameHasOwner string:org.freedesktop.systemd1 | grep -c true)" 1
 t=$(ms timeout 20 su -s /bin/sh nobody -c true); is "su works at once ($t ms)" "$([ "$t" -lt 1500 ] && echo yes)" yes
+mkdir -p /etc/environment.d /home/dev/.config/environment.d /etc/systemd/user.conf.d; printf 'COLOR=blue\nPLACE=${HOME}/here\n' > /etc/environment.d/50-a.conf; printf 'COLOR=${COLOR}-green\nNOTE="two words"\n' > /home/dev/.config/environment.d/60-b.conf; printf '[Manager]\nDefaultLimitNOFILE=2048:4096\n' > /etc/systemd/user.conf.d/50-t.conf; chown -R dev /home/dev/.config
 mkdir -p /home/dev/.ssh; ssh-keygen -q -t ed25519 -N '' -f /root/k; cat /root/k.pub > /home/dev/.ssh/authorized_keys; chown -R dev /home/dev/.ssh
 in_as() { timeout 25 ssh -i /root/k -o StrictHostKeyChecking=no -o LogLevel=ERROR dev@localhost "$@"; }
 t=$(ms in_as true); is "ssh logs in ($t ms)" "$([ "$t" -lt 3000 ] && echo yes)" yes
@@ -23,6 +24,8 @@ is "the user's own manager answers" "$(in_as 'systemctl --user is-system-running
 in_as 'mkdir -p ~/.config/systemd/user; printf "[Service]\nExecStart=/bin/sh -c \"echo mine; exec sleep 1000\"\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/mine.service; systemctl --user daemon-reload; systemctl --user enable --now mine.service' 2>/dev/null
 is "and runs a service of the user" "$(in_as 'systemctl --user is-active mine.service')" active
 sleep 0.3 # the login just before closes its session a few ms after it ends
+p=$(in_as 'systemctl --user show -P MainPID mine.service'); is "with the variables and limits of environment.d and user.conf" "$(tr '\0' '\n' < /proc/$p/environ | grep -E '^(COLOR|PLACE|NOTE)=' | sort | tr '\n' ' ')$(awk '/^Max open files/ {print $4 "-" $5}' /proc/$p/limits)" "COLOR=blue-green NOTE=two words PLACE=/home/dev/here 2048-4096"
+sleep 0.3
 is "loginctl sees it" "$(of_dev)" 1
 is "the user's own services run" "$(systemctl is-active user@1000.service)" active
 wait; sleep 1; is "the session's unit ends with it" "$(systemctl list-units 'session-*' --plain --no-legend | grep -c running)" 0

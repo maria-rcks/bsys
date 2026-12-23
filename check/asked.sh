@@ -41,6 +41,16 @@ is "and the exit code tells unknown from stopped" "$(codes is-active)$(codes is-
 
 is "the manager goes first, its services as usual" "$(ps -o ni= -p "$(pgrep -xf '/usr/lib/bsys/bsys manager')" | tr -d ' ') $(ps -o ni= -p "$(systemctl show -P MainPID l1)" | tr -d ' ') $(ps -o ni= -p "$(pgrep -of ^bsys-log)" | tr -d ' ')" "-20 0 0"
 
+# What system.conf and its folders say for all services.
+mkdir -p /etc/systemd/system.conf.d; printf '[Manager]\nDefaultLimitNOFILE=4096:8192\nDefaultTasksMax=123\nDefaultTimeoutStopSec=17\nDefaultTimeoutStartSec=18\nDefaultRestartSec=3\nDefaultEnvironment=KIND=usual\n' > /etc/systemd/system.conf.d/50-t.conf
+unit u1.service <<<$'[Service]\nExecStart=/bin/sleep 1000'; unit u2.service <<<$'[Service]\nExecStart=/bin/sleep 1000\nLimitNOFILE=99\nTasksMax=7\nTimeoutStopSec=5\nEnvironment=KIND=own'; unit u3.service <<<$'[Service]\nType=oneshot\nExecStart=/bin/true'; systemctl daemon-reload; systemctl start u1 u2
+said() { local p=$(systemctl show -P MainPID $1); echo "$(awk '/^Max open files/ {print $4 "-" $5}' /proc/$p/limits) $(of $S/$1.service/pids.max) $(systemctl show -P TimeoutStopUSec $1) $(tr '\0' '\n' < /proc/$p/environ | grep ^KIND)"; }
+is "defaults for all services" "$(said u1) $(systemctl show -P TimeoutStartUSec u1)" "4096-8192 123 17s KIND=usual 18s"
+is "a unit's own word counts more" "$(said u2)" "99-99 7 5s KIND=own"
+is "a service that runs once may take its time" "$(systemctl show -P TimeoutStartUSec u3)" infinity
+rm /etc/systemd/system.conf.d/50-t.conf; systemctl daemon-reload; systemctl restart u1
+is "and they go away again" "$(said u1 | cut -d' ' -f2,3)" "$((most * 15 / 100)) 1min"
+
 # Options.
 up() { [ ! -e /run/bsys/ending ] && echo up; }
 systemctl --dry-run poweroff; is "--dry-run ends nothing" "$? $(sleep 1; up)" "0 up"

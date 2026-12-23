@@ -243,6 +243,59 @@ pub fn value_of(vars: Vec<str>, name: str) -> str {
     ""
 }
 
+/// `$A`, `${A}`, `${A:-x}` if A is empty and `${A:+x}` if it isn't, from `vars` and else from this process.
+pub fn with_vars(s: str, vars: Vec<str>) -> str needs { std.sys.Env } {
+    let b: [u8] = s
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let next = i
+        while next < b.len() && b[next] != '$' { next += 1 }
+        out.push(s[i..next])
+        if next == b.len() { break }
+        i = next + 1
+        let curly = i < b.len() && b[i] == '{'
+        let from = if curly { i + 1 } else { i }
+        let to = name_end(b, from)
+        let end = to
+        if curly { while end < b.len() && b[end] != '}' { end += 1 } }
+        if to == from || curly && end == b.len() { out.push("\u{24}"); continue }
+        let name = s[from..to].clone()
+        let v = value_of(vars, name)
+        if v.len() == 0 { v = env(name) ?? "" }
+        let more = if curly { s[to..end].clone() } else { "" }
+        if after(more, ":-") is .Some(x) { if v.len() == 0 { v = x } } else if after(more, ":+") is .Some(x) { if v.len() > 0 { v = x } }
+        out.push(v)
+        i = if curly { end + 1 } else { to }
+    }
+    out
+}
+
+/// What environment.d says for a user's services: the system's folders and `home`, by the names of the files.
+pub fn home_vars(home: str) -> Vec<str> needs { Sys, std.os.Libc, std.sys.Env } {
+    // The name before the path, so that they sort by name.
+    let own = list("$home/environment.d").filter { n => n.ends_with(".conf") }
+    let files: Vec<str> = ["$n/$home/environment.d/$n" for n in own]
+    for f in settings_files("environment.d", "", []) { let n = base_of(f); if !has(own, n) { files.push("$n/$f") } }
+    files.sort()
+    let vars: Vec<str> = []
+    for f in files {
+        let new_: Vec<str> = []
+        read_env(read_text(f[at_byte(f, '/') + 1..].clone()) ?? "", mut new_)
+        for v in new_ { put(mut vars, with_vars(v, vars)) }
+    }
+    vars
+}
+
+test "variables of environment.d" {
+    provide { std.sys.SystemEnv } {
+        let v: Vec<str> = ["A=x", "E="]
+        assert with_vars("P=\u{24}A/b:\u{24}{A}c", v) == "P=x/b:xc"
+        assert with_vars("\u{24}{E:-none} \u{24}{A:-none} \u{24}{A:+set} \u{24}{E:+set}.", v) == "none x set ."
+        assert with_vars("5\u{24} \u{24}", v) == "5\u{24} \u{24}" && with_vars("\u{24}{A", v) == "\u{24}{A"
+    }
+}
+
 /// The lines of an EnvironmentFile: `A=b`, `A="b c"`, `export` is not allowed, `#` comments.
 pub fn read_env(text: str, mut vars: Vec<str>) {
     let sets: Vec<str> = []

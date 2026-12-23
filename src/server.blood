@@ -48,7 +48,7 @@ pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.
         log_dir: if system { "/var/log" } else { "${env("XDG_STATE_HOME") ?? "$home/.local/state"}/log" }
         conf_dir: if system { "/etc" } else { env("XDG_CONFIG_HOME") ?? "$home/.config" }
         host: up, machine: machine, boot: id, release: release
-        ram: memory_of_machine(), tasks: most_tasks()
+        ram: memory_of_machine(), tasks: most_tasks(), usual: usual_settings(system, if system { "" } else { env("XDG_CONFIG_HOME") ?? "$home/.config" })
     }
 }
 
@@ -137,6 +137,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     watch(ep, signals, SIGNALS, 0)
 
     let back = s.restore()
+    if !system && !back { for v in home_vars(s.e.f.conf_dir) { put(mut s.e.vars, v) } }
     let plan = fields(read_text("$run/later") ?? "")
     if plan.len() == 2 { s.later = plan[0].clone(); s.later_at = number(plan[1]) ?? 0 }
     if s.door < 0 { s.door = door("$run/control", 1, 438) }
@@ -264,6 +265,26 @@ priv fn conf_files(name: str) -> Vec<str> needs { Sys, std.os.Libc } {
     let out: Vec<str> = ["/usr/lib/systemd/$name", "/etc/systemd/$name"]
     out.append_move(settings_files("systemd/$name.d", "", []))
     out.filter { f => exists(f) }
+}
+
+/// The defaults for units in system.conf or user.conf, as settings of a unit. `home` is where a user has their own.
+pub fn usual_settings(system: bool, home: str) -> Vec<Setting> needs { Sys, std.os.Libc } {
+    let out: Vec<Setting> = []
+    let files = conf_files(if system { "system.conf" } else { "user.conf" })
+    if home.len() > 0 {
+        if exists("$home/systemd/user.conf") { files.push("$home/systemd/user.conf") }
+        for n in list("$home/systemd/user.conf.d") { if n.ends_with(".conf") { files.push("$home/systemd/user.conf.d/$n") } }
+    }
+    for p in files { for l in lines_in(p) {
+        let .Some(d) = after(l, "Default") else { continue }
+        let k = at_byte(d, '=')
+        if k == d.len() { continue }
+        let key = d[0..k].trim().clone()
+        let known = key.starts_with("Limit") || has(["TasksMax", "TimeoutStartSec", "TimeoutStopSec", "RestartSec", "Environment", "OOMPolicy"], key)
+        let start = key.starts_with("StartLimit")
+        if known || start { out.push(Setting { section: if start { "Unit" } else { "" }, key, value: d[k + 1..].trim().clone() }) }
+    } }
+    out
 }
 
 /// What system.conf says about the machine's watchdog. Without a word it is only used for a restart.

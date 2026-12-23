@@ -235,6 +235,12 @@ pub fn load_unit(x: Index, f: Facts, name: str) -> Unit needs { Sys, std.os.Libc
     let extra3: Vec<str> = linked(x, name, "upholds")
     u.upholds.append_move(move extra3)
     if u.load == .NotFound && (u.kind == .Slice || u.kind == .Target && u.wants.len() > 0) { u.load = .Loaded }
+    for s in f.usual {
+        let own = match u.kind { .Service => "Service", .Socket => "Socket", _ => "" }
+        if s.section == "Unit" { apply(mut u, s, f) } else if own.len() > 0 { apply(mut u, Setting { section: own, key: s.key.clone(), value: s.value.clone() }, f) }
+    }
+    // A default is no word of the unit's own: a service that runs once may still take its time.
+    u.timeout_said = false
     for s in sets { apply(mut u, s, f) }
     for o in odd { u.odd.push(o.clone()) }
     // Labels of a guard that this kernel doesn't run mean nothing, here as with systemd.

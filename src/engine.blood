@@ -176,6 +176,7 @@ fn Engine.tie(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
 
 /// Reads all files again. What runs keeps running, with its new settings from the next step on.
 pub fn Engine.reload(mut e: Engine) needs { Sys, std.os.Libc } {
+    e.f.usual = usual_settings(e.f.system, if e.f.system { "" } else { e.f.conf_dir.clone() })
     e.x = read_index(e.x.paths)
     for i in 0..e.r.len() {
         e.r[i].prev.clear(); e.r[i].next.clear(); e.r[i].req.clear(); e.r[i].want.clear(); e.r[i].needed.clear(); e.r[i].bound.clear(); e.r[i].parts.clear(); e.r[i].foes.clear()

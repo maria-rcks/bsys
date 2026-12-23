@@ -121,6 +121,8 @@ pub struct Facts {
     host: str, machine: str, boot: str, release: str
     /// What percentages are of: the memory in bytes, and the most tasks this machine can have.
     ram: u64, tasks: u64
+    /// What system.conf or user.conf says for all units that say nothing themselves.
+    usual: Vec<Setting> = []
 }
 
 pub fn prefix_of(name: str) -> str {

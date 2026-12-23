@@ -27,7 +27,7 @@
 | `check/power.sh`: power cut 2.4 to 5.6 s after the start, while services restart | came back 8 of 8 times |
 | `check/packages.sh`: redis, memcached, at, postgresql-common, mariadb, haproxy installed, installed again and removed by apt | 48 of 48 |
 | `check/without.sh`: process 1 of a container with its own control groups, without inotify, without /sys, control groups, inotify and named pipes, without signalfd and `rt_sigtimedwait`, without `clone3`, and without epoll, where it stops with one sentence. At rest a missing call keeps no processor busy. Without `/sys` the network part gets an address by hand and one from a DHCP server. Each prepares its next start | 70 of 70 |
-| `check/asked.sh`: limits as systemd sets them, options that change what a command does, planned shutdowns, patterns, and an end of the machine while services wait for each other in a circle | 48 of 48. Exit codes and the order of answers are those of the real `systemctl` in 41 cases. The limits are the same under systemd, but for one: 257 showed changed limits only later than right after a reload, 255 at once |
+| `check/asked.sh`: limits as systemd sets them, options that change what a command does, planned shutdowns, patterns, and an end of the machine while services wait for each other in a circle | 52 of 52. Exit codes and the order of answers are those of the real `systemctl` in 41 cases. The limits are the same under systemd, but for one: 257 showed changed limits only later than right after a reload, 255 at once |
 | `check/paths.sh`: path units, which systemd answers the same | 14 of 14. A path starts its unit after 9 to 20 ms, and nothing wakes the manager while it waits |
 | `check/patterns.py`: random patterns, compared with Python | 4,499 of 4,500 the same. The last one is too much for Python |
 | `check/tools.sh`: the small tools with their options, clock times, circles, and somebody who holds all connections | 26 of 26, and systemd answers the 22 that it can the same |
@@ -36,7 +36,7 @@
 | `check/host.sh`: a system that is a file on another disk, as after a take-over | 6 of 6. The disk below is clean when the machine is off. Under Debian its journal is left open |
 | `check/network.sh`: the same configurations through bsys and through Debian's `ifup` | 7 of 7 end the same. A server that answers only after 70 s is still heard |
 | `check/devices.sh`: every device of one machine, by bsys and by systemd's udev with the same rules | 706 of 706 records and 428 of 428 nodes and links the same |
-| `check/logins.sh`: su, SSH, sessions, a login without D-Bus, the user's services, lingering, bus activation, syslog | 25 of 25, 22 of them as on stock Debian |
+| `check/logins.sh`: su, SSH, sessions, a login without D-Bus, the user's services, lingering, bus activation, syslog | 26 of 26. 23 of them are as on stock Debian |
 
 ## Numbers
 
@@ -125,7 +125,8 @@ Two things that this test needs. Both work in the checks here, neither has run w
 What its image uses, by the list of its agent. "In the code" means only that bsys reads the setting; none of it has run with that image.
 
 - **First, because a gap can leave a machine out of reach:** emergency mode when a local mount fails, with timers that go on in it (built, not tested with that image). `systemctl reboot` and `reboot --force` from there. `RuntimeWatchdogSec=` and `RebootWatchdogSec=` (built). A `/run` that comes from the start disk stays, and the disk at `/run/bloodos/host` stays until the end (tested with a disk like it).
-- **Missing altogether:** all other settings of `system.conf.d`, `user.conf.d`, `sleep.conf.d`, `environment.d`, `systemd-run`, and the parts for networkd's files, `networkctl`, `systemd-networkd-wait-online`, names (resolved) and time (timesyncd).
+- **From `system.conf.d` and `user.conf.d`** come the watchdog and the defaults for all units (`DefaultLimit...=`, `DefaultTasksMax=`, times, restarts, `DefaultEnvironment=`), checked beside systemd, and from `environment.d` the variables of a user's services. Other settings there are not read. bsys can't sleep, so `sleep.conf.d` has nothing to forbid.
+- **Missing altogether:** `systemd-run`, and the parts for networkd's files, `networkctl`, `systemd-networkd-wait-online`, names (resolved) and time (timesyncd).
 - **In the code:** `fstab` with labels, bind mounts, `nofail` and `x-systemd.device-timeout`, limits on slices, an `uninitialized` machine-id, lingering users, `LoadCredential=`, timers with `Persistent=` and `RandomizedDelaySec=`, `IOSchedulingClass=`, memory and processor settings, `Delegate=`, `systemctl` with `--global`, `--no-block`, `--failed` and `mask`.
 - **Packages:** the hooks `DPkg::Pre-Invoke` (takes the snapshot; without it there is no undo) and `Post-Invoke`, `dpkg-query --admindir`, `apt-mark showmanual`, pins, `--force-confold`, and a readable `/var/lib/dpkg/status`.
 - **Going back and forth:** an undo brings back the old manager, but not `/home`, `/var/log` and `/var/lib/bloodos`. What bsys writes there must let systemd start afterwards, and the other way round (untested). `/sbin/init` belongs to bsys's own package, which excludes `systemd-sysv`. If both are ever to be installed together, the link needs a `dpkg-divert`, and a test that reinstalls `systemd-sysv`.
