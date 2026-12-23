@@ -2,7 +2,7 @@
 namespace bsys
 
 @derive(Copy, Eq)
-pub enum Kind { Service, Socket, Target, Timer, Path, Slice, Scope, Mount, Other }
+pub enum Kind { Service, Socket, Target, Timer, Path, Slice, Scope, Mount, Device, Other }
 
 @derive(Copy, Eq)
 pub enum Load { Loaded, NotFound, Masked, Bad }
@@ -37,14 +37,14 @@ pub struct Unit {
     conflicts: Vec<str> = [], before: Vec<str> = [], after: Vec<str> = [], on_failure: Vec<str> = [], on_success: Vec<str> = []
     upholds: Vec<str> = [], mounts_for: Vec<str> = [], also: Vec<str> = []
     wanted_by: Vec<str> = [], required_by: Vec<str> = [], alias: Vec<str> = [], default_instance: str = ""
-    default_deps: bool = true, checks: Vec<Check> = [], no_manual_start: bool = false, no_manual_stop: bool = false, unneeded_stops: bool = false
+    default_deps: bool = true, checks: Vec<Check> = [], no_manual_start: bool = false, no_manual_stop: bool = false, unneeded_stops: bool = false, on_good_end: str = "", on_bad_end: str = ""
     limit_span: u64 = 10_000_000, limit_count: u64 = 5, job_timeout: u64 = 18446744073709551615
     // Service
     how: How = .Simple, how_set: bool = false, remain: bool = false, bus_name: str = "", pid_file: str = ""
     condition: Vec<Command> = [], start_pre: Vec<Command> = [], start: Vec<Command> = [], start_post: Vec<Command> = []
     reload: Vec<Command> = [], stop: Vec<Command> = [], stop_post: Vec<Command> = []
     again: Again = .No, again_after: u64 = 100_000, ok_status: Vec<str> = [], never_again: Vec<str> = [], force_again: Vec<str> = []
-    start_timeout: u64 = 90_000_000, stop_timeout: u64 = 90_000_000, run_max: u64 = 18446744073709551615, watchdog: u64 = 0
+    start_timeout: u64 = 90_000_000, timeout_said: bool = false, stop_timeout: u64 = 90_000_000, run_max: u64 = 18446744073709551615, watchdog: u64 = 0
     notify_from: str = "", sockets: Vec<str> = []
     kill_mode: KillMode = .Group, kill_signal: i32 = 15, final_signal: i32 = 9, send_hup: bool = false, send_kill: bool = true, reload_signal: i32 = 1
     // How a program runs
@@ -65,6 +65,8 @@ pub struct Unit {
     // Timer and path
     rules: Vec<TimerRule> = [], timer_unit: str = "", persistent: bool = false, random_delay: u64 = 0, accuracy: u64 = 60_000_000
     watches: Vec<Listen> = [], make_dir: bool = false
+    // Mount and swap
+    what: str = "", where_: str = "", fs: str = "", options: str = ""
     /// Settings that are read but not applied yet. `status` and `bsys check` show them.
     not_applied: Vec<str> = [], odd: Vec<str> = []
 }
@@ -129,7 +131,9 @@ pub fn kind_of(name: str) -> Kind {
         "path" => .Path
         "slice" => .Slice
         "scope" => .Scope
-        "mount" | "automount" | "swap" | "device" => .Mount
+        "mount" | "swap" => .Mount
+        "device" => .Device
+        "automount" => .Scope
         _ => .Other
     }
 }
@@ -404,6 +408,16 @@ priv fn apply(mut u: Unit, s: Setting, f: Facts) {
         "Slice" | "Scope" => if !share_setting(mut u, s.key, v) { u.not_applied.push(s.key.clone()) }
         "Timer" => timer_setting(mut u, s.key, v, n, f)
         "Path" => path_setting(mut u, s.key, v, n, f)
+        "Mount" | "Swap" => match s.key {
+            "What" => u.what = expand(v, n, u.fragment, f)
+            "Where" => u.where_ = expand(v, n, u.fragment, f)
+            "Type" => u.fs = v
+            "Options" => u.options = expand(v, n, u.fragment, f)
+            "TimeoutSec" => time(mut u.start_timeout, v)
+            "Priority" => u.options = if u.options.len() > 0 { "${u.options},pri=$v" } else { "pri=$v" }
+            "DirectoryMode" | "SloppyOptions" | "LazyUnmount" | "ForceUnmount" | "ReadWriteOnly" => ()
+            _ => u.not_applied.push(s.key.clone())
+        }
         _ => u.not_applied.push("[${s.section}] ${s.key}")
     }
 }
@@ -431,6 +445,8 @@ priv fn unit_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) {
         "StartLimitIntervalSec" | "StartLimitInterval" => time(mut u.limit_span, v)
         "StartLimitBurst" => u.limit_count = number(v) ?? u.limit_count
         "JobTimeoutSec" | "JobRunningTimeoutSec" => time(mut u.job_timeout, v)
+        "SuccessAction" => u.on_good_end = v.clone()
+        "FailureAction" => u.on_bad_end = v.clone()
         "AllowIsolate" | "IgnoreOnIsolate" | "CollectMode" | "SourcePath" => ()
         _ => {
             let what = after(key, "Condition")
@@ -473,8 +489,8 @@ priv fn service_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool
         "ExecStopPost" => ok = commands(mut u.stop_post, v, n, fr, f)
         "Restart" => u.again = match v { "no" => .No, "always" => .Always, "on-success" => .OnSuccess, "on-failure" => .OnFailure, "on-abnormal" => .OnAbnormal, "on-abort" => .OnAbort, "on-watchdog" => .OnWatchdog, _ => u.again }
         "RestartSec" => time(mut u.again_after, v)
-        "TimeoutSec" => { time(mut u.start_timeout, v); time(mut u.stop_timeout, v); if u.start_timeout == 0 { u.start_timeout = std.u64.MAX }; if u.stop_timeout == 0 { u.stop_timeout = std.u64.MAX } }
-        "TimeoutStartSec" => { time(mut u.start_timeout, v); if u.start_timeout == 0 { u.start_timeout = std.u64.MAX } }
+        "TimeoutSec" => { u.timeout_said = true; time(mut u.start_timeout, v); time(mut u.stop_timeout, v); if u.start_timeout == 0 { u.start_timeout = std.u64.MAX }; if u.stop_timeout == 0 { u.stop_timeout = std.u64.MAX } }
+        "TimeoutStartSec" => { u.timeout_said = true; time(mut u.start_timeout, v); if u.start_timeout == 0 { u.start_timeout = std.u64.MAX } }
         "TimeoutStopSec" => { time(mut u.stop_timeout, v); if u.stop_timeout == 0 { u.stop_timeout = std.u64.MAX } }
         "RuntimeMaxSec" => { time(mut u.run_max, v); if u.run_max == 0 { u.run_max = std.u64.MAX } }
         "WatchdogSec" => { time(mut u.watchdog, v); if u.watchdog == std.u64.MAX { u.watchdog = 0 } }
@@ -658,6 +674,43 @@ priv fn path_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) {
     }
 }
 
+/// A mount is a small job: `mount` at the start, `umount` at the stop, by the usual programs, so
+/// that every kind of file system with a helper of its own works.
+priv fn finish_mount(mut u: Unit, f: Facts) {
+    let swap = type_of(u.name) == "swap"
+    if u.where_.len() == 0 && !swap { u.where_ = "/${unescape_name(stem_of(u.name))}"; if u.name == "-.mount" { u.where_ = "/" } }
+    if u.load != .Loaded { return }
+    u.how = .Oneshot
+    u.how_set = true
+    u.remain = true
+    if swap {
+        let a: Vec<str> = ["swapon"]
+        if u.options.len() > 0 { a.push("-o"); a.push(u.options.clone()) }
+        a.push(u.what.clone())
+        u.start = [Command { path: "/usr/sbin/swapon", args: move a, may_fail: false, raw_env: true, full_rights: true }]
+        u.stop = [Command { path: "/usr/sbin/swapoff", args: ["swapoff", u.what.clone()], may_fail: false, raw_env: true, full_rights: true }]
+    } else {
+        let a: Vec<str> = ["mount", u.what.clone(), u.where_.clone()]
+        if u.fs.len() > 0 { a.push("-t"); a.push(u.fs.clone()) }
+        if u.options.len() > 0 { a.push("-o"); a.push(u.options.clone()) }
+        u.start = [Command { path: "/usr/bin/mount", args: move a, may_fail: false, raw_env: true, full_rights: true }]
+        u.stop = [Command { path: "/usr/bin/umount", args: ["umount", u.where_.clone()], may_fail: false, raw_env: true, full_rights: true }]
+        if u.where_ != "/" { u.mounts_for.push(dir_of(u.where_)) }
+    }
+    // The disk must be there first.
+    if u.what.starts_with("/dev/") {
+        let d = "${escape_name(u.what, true)}.device"
+        add_new(mut u.binds_to, d)
+        add_new(mut u.after, d)
+    }
+    if !u.default_deps { return }
+    let net = has(["nfs", "nfs4", "cifs", "sshfs", "ceph", "glusterfs", "9p"], u.fs) || has(u.options.split(","), "_netdev")
+    if !swap { add_new(mut u.after, if net { "remote-fs-pre.target" } else { "local-fs-pre.target" }) }
+    add_new(mut u.before, if swap { "swap.target" } else if net { "remote-fs.target" } else { "local-fs.target" })
+    add_new(mut u.conflicts, "umount.target")
+    add_new(mut u.before, "umount.target")
+}
+
 priv fn bad(mut u: Unit, why: str) {
     if u.load == .Loaded { u.load = .Bad; u.error = why.clone() }
 }
@@ -667,6 +720,8 @@ priv fn bad(mut u: Unit, why: str) {
 priv fn finish(mut u: Unit, f: Facts) {
     let stem = stem_of(u.name)
     let n = u.name.clone()
+    if u.description.len() == 0 { u.description = n.clone() }
+    if u.kind == .Mount { finish_mount(mut u, f) }
     if u.load != .Loaded { return }
     let modes: Vec<Folder> = u.folders.filter { d => d.name.len() == 0 }
     u.folders.retain { d => d.name.len() > 0 }
@@ -675,8 +730,8 @@ priv fn finish(mut u: Unit, f: Facts) {
         if !u.how_set && u.bus_name.len() > 0 { u.how = .Dbus }
         if !u.how_set && u.start.len() == 0 && u.bus_name.len() == 0 { u.how = .Oneshot }
         // A oneshot has no limit unless its file sets one; until then its work may take as long as it takes.
-        if u.how == .Oneshot && u.start_timeout == 90 * SEC { u.start_timeout = std.u64.MAX }
-        if u.start.len() == 0 && u.stop.len() == 0 && !u.remain { bad(mut u, "it has no ExecStart=, ExecStop= or RemainAfterExit=") }
+        if u.how == .Oneshot && !u.timeout_said { u.start_timeout = std.u64.MAX }
+        if u.start.len() == 0 && u.stop.len() == 0 && !u.remain && u.on_good_end.len() == 0 { bad(mut u, "it has no ExecStart=, ExecStop= or RemainAfterExit=") }
         if u.start.len() > 1 && u.how != .Oneshot { bad(mut u, "it has more than one ExecStart=, which only Type=oneshot may have") }
         if u.start.len() == 0 && u.how != .Oneshot && u.stop.len() > 0 { bad(mut u, "it has no ExecStart=, which only Type=oneshot may leave out") }
         if u.how == .Dbus && u.bus_name.len() == 0 { bad(mut u, "it is Type=dbus without BusName=") }
@@ -711,18 +766,10 @@ priv fn finish(mut u: Unit, f: Facts) {
             for r in u.rules { if r.calendar.len() > 0 { add_new(mut u.after, "time-set.target"); add_new(mut u.after, "time-sync.target"); break } }
         }
     }
-    if u.kind == .Target && u.default_deps {
-        // A target is reached after everything it asks for.
-        let all: Vec<str> = []
-        for d in u.wants { all.push(d.clone()) }
-        for d in u.required { all.push(d.clone()) }
-        for d in all { if !has(u.before, d) { add_new(mut u.after, d) } }
-    }
     if u.default_deps && (u.kind == .Service || u.kind == .Socket || u.kind == .Target || u.kind == .Timer || u.kind == .Path) && u.name != "shutdown.target" {
         add_new(mut u.conflicts, "shutdown.target")
         add_new(mut u.before, "shutdown.target")
     }
-    if u.description.len() == 0 { u.description = n.clone() }
 }
 
 test "a service file becomes a unit" {
@@ -739,4 +786,13 @@ test "a service file becomes a unit" {
     assert u.folders.len() == 1 && u.folders[0].mode == 448 && u.caps_bound == .Some(33)
     assert u.not_applied.len() == 1 && has(u.after, "network.target") && has(u.after, "basic.target") && has(u.conflicts, "shutdown.target")
     assert u.checks.len() == 1 && u.checks[0].not && !u.checks[0].hard
+}
+
+/// Parts of systemd that bsys does itself. Their units exist, so that others can wait for them, but
+/// start nothing.
+const OWN_PARTS: [str; 9] = ["systemd-journald.service", "systemd-journald.socket", "systemd-journald-dev-log.socket", "systemd-journald-audit.socket", "systemd-journal-flush.service", "systemd-journal-catalog-update.service", "syslog.socket", "systemd-journald@.service", "systemd-update-done.service"]
+
+pub fn is_own_part(name: str) -> bool {
+    for n in OWN_PARTS { if n == name { return true } }
+    false
 }

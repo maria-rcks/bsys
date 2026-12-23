@@ -13,7 +13,7 @@ const CALLER: u32 = 7
 /// Somebody who asked for something and waits for the answer.
 pub struct Caller { fd: i32, text: std.bytes.Bytes, open: Vec<u64>, out: str, bad: bool, asked: bool }
 
-pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool }
+pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool }
 
 pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.Env } {
     let uid = Sys.c_getuid()
@@ -56,19 +56,24 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let first = "default.target"
     for a in args { if !a.starts_with("--") { first = a.clone() } }
     let run = run_folder(system)
+    // As the manager of a whole machine, not beside another one.
+    let boot = system && Sys.c_getppid() == 1 && env("BSYS_RUN") is .None
+    let fresh = boot && !exists("$run/state")
+    if fresh { early() }
     if mkdirs("$run/log", 493) != 0 { complain("bsys: can't use $run"); return 1 }
     // Nothing this process opens may leak into services, and a closed connection is no reason to end.
     let _ = Sys.c_signal(13, 1)
     let _ = Sys.c_umask(0)
     let ep = Sys.c_epoll_create(O_CLOEXEC)
     let f = facts(system, run)
+    if fresh { run_generators(ep) }
     let x = read_index(unit_paths(system, f))
     let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
     let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
-    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false }
+    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "" }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
-    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot: false }
+    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk") }
 
     let _ = Sys.c_fcntl(3, 2, 1)
     let _ = Sys.c_fcntl(3, 4, O_NONBLOCK.to_i64())
@@ -136,7 +141,9 @@ fn Server.neighbour(s: Server, args: Vec<str>, keep: Vec<i32>) -> i32 needs { Sy
 fn Server.start_logger(mut s: Server) needs { Sys, std.os.Libc } {
     let old = number((read_text("${s.e.run}/logger") ?? "").trim()) ?? 0
     if s.logger < 0 && old > 1 && old < 1 << 30 && (read_text("/proc/$old/cmdline") ?? "").starts_with("bsys-log") { s.logger = old.to_i32(); return }
-    s.logger = s.neighbour(["bsys-log", "log", "${s.e.run}/log", s.log_dir.clone(), s.e.f.boot.clone()], [])
+    let args: Vec<str> = ["bsys-log", "log", "${s.e.run}/log", s.log_dir.clone(), s.e.f.boot.clone()]
+    if s.boot { args.push("--machine") }
+    s.logger = s.neighbour(args, [])
     let _ = replace_file("${s.e.run}/logger", "${s.logger}", 420, false)
 }
 
@@ -260,6 +267,13 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     loop {
         s.e.step()
         s.answer()
+        if s.boot && !s.disk && s.e.ids.lookup("local-fs.target") is .Some(i) && s.e.active(i) == .Active {
+            // From here on the log can live on the disk.
+            s.disk = true
+            let _ = replace_file("${s.e.run}/disk", "", 420, false)
+            if s.logger > 0 { let _ = send(s.logger, 12) }
+        }
+        if s.e.wish.len() > 0 && s.ending.len() == 0 { let w = s.e.wish.clone(); s.end_all(w) }
         if s.ending.len() > 0 && s.finished() { return 0 }
         let now = mono()
         if s.e.sockets_changed && s.keep_at == 0 { s.keep_at = now + 50_000 }
@@ -336,26 +350,10 @@ fn Server.signal_fd(s: Server) -> i32 needs { Sys, std.os.Libc } {
 /// Messages of `sd_notify`, with the kernel's word on who sent them.
 fn Server.read_notes(mut s: Server) needs { Sys, std.os.Libc, std.sys.Env } {
     let text = std.bytes.Bytes.zeroed(4096)
-    let extra = std.bytes.Bytes.zeroed(1024)
-    loop {
-        let part: [u64; 2] = [Sys.c_addr(mut text.slice_mut(0, 4096), b"\0", 0), 4096]
-        let m: [u64; 7] = [0, 0, Sys.c_addr64(mut part, b"\0", 0), 1, Sys.c_addr(mut extra.slice_mut(0, 1024), b"\0", 0), 1024, 0]
-        let n: i64 = try { Sys.c_recvmsg(s.notify, mut m, 0x40000040)? } catch { std.os.Errno { .. } => -1 }
-        if n < 0 || part[1].black_box() == 0 { return }
-        let pid: u64 = 0
-        let at: u64 = 0
-        while at + 16 <= m[5] && at + 16 <= 1024 {
-            let len = std.bytes.load_u64_le(extra, at)
-            let kind = std.bytes.load_u32_le(extra, at + 12)
-            if len < 16 || at + len > 1024 { break }
-            if kind == 2 && len >= 28 { pid = std.bytes.load_u32_le(extra, at + 16).to_u64() }
-            // Files that came along. `sd_notify_barrier` waits until they are closed.
-            if kind == 1 { let k = at + 16; while k + 4 <= at + len { close(std.bytes.load_u32_le(extra, k).to_i32()); k += 4 } }
-            at += (len + 7) / 8 * 8
-        }
-        let t = std.text.from_utf8_lossy(text.view_range(0, std.num.min(n.to_u64(), 4096)))
-        if s.owner(pid) is .Some(i) { s.e.told_by(i, pid.to_i32(), t) }
-        continue()
+    while receive(s.notify, mut text) is .Some(m) {
+        close(m.file)
+        let t = std.text.from_utf8_lossy(text.view_range(0, m.len))
+        if s.owner(m.pid) is .Some(i) { s.e.told_by(i, m.pid.to_i32(), t) }
     }
 }
 
@@ -524,11 +522,16 @@ fn Server.show(mut s: Server, args: Vec<str>) -> str needs { Sys, std.os.Libc } 
         for a in u.aliases { names.push(a.clone()) }
         b.push_str("Id=${u.name}\nNames=${join(names, " ")}\nDescription=${u.description}\n")
         b.push_str("LoadState=${match u.load { .Loaded => "loaded", .NotFound => "not-found", .Masked => "masked", .Bad => "bad-setting" }}\nLoadError=${u.error}\n")
-        b.push_str("ActiveState=${r.sub.active().word()}\nSubState=${r.sub.word()}\nResult=${r.result.word()}\nFragmentPath=${u.fragment}\nDropInPaths=${join(u.dropins, " ")}\n")
-        b.push_str("Documentation=${join(u.docs, " ")}\nJob=${if r.job == .Idle { "" } else { "${i + 1}" }}\nJobType=${r.job.word()}\n")
+        let sub = if u.kind == .Mount && r.sub == .Exited { if u.name.ends_with(".swap") { "active" } else { "mounted" } } else if u.kind == .Device && r.sub == .Live { "plugged" } else { r.sub.word() }
+        b.push_str("ActiveState=${r.sub.active().word()}\nSubState=$sub\nResult=${r.result.word()}\nFragmentPath=${u.fragment}\nDropInPaths=${join(u.dropins, " ")}\n")
+        b.push_str("Documentation=${join(quoted(u.docs), " ")}\nJob=${if r.job == .Idle { "" } else { "${i + 1}" }}\nJobType=${r.job.word()}\n")
         b.push_str("StateChangeTimestampMonotonic=${r.changed}\nActiveEnterTimestampMonotonic=${r.active_at}\nActiveExitTimestampMonotonic=${r.active_end}\nInactiveEnterTimestampMonotonic=${r.inactive_at}\nInactiveExitTimestampMonotonic=${r.inactive_end}\n")
         b.push_str("ConditionResult=${if r.skipped.len() == 0 { "yes" } else { "no" }}\nSkipped=${r.skipped}\n")
-        for d in [("Requires", u.required.clone()), ("Requisite", u.requisite.clone()), ("Wants", u.wants.clone()), ("BindsTo", u.binds_to.clone()), ("PartOf", u.part_of.clone()), ("Conflicts", u.conflicts.clone()), ("Before", u.before.clone()), ("After", u.after.clone()), ("OnFailure", u.on_failure.clone())] { b.push_str("${d.0}=${join(d.1, " ")}\n") }
+        for d in [("Requires", u.required.clone()), ("Requisite", u.requisite.clone()), ("Wants", u.wants.clone()), ("BindsTo", u.binds_to.clone()), ("PartOf", u.part_of.clone()), ("Conflicts", u.conflicts.clone()), ("OnFailure", u.on_failure.clone())] {
+            let real: Vec<str> = [real_name(s.e.x, n) for n in d.1]
+            b.push_str("${d.0}=${join(real, " ")}\n")
+        }
+        b.push_str("Before=${s.e.names(r.next)}\nAfter=${s.e.names(r.prev)}\nRequiredBy=${s.e.names(r.needed)}\n")
         if u.kind == .Service {
             b.push_str("Type=${how_word(u.how)}\nRestart=${again_word(u.again)}\nMainPID=${std.num.max(r.main, 0)}\nControlPID=${std.num.max(r.control, 0)}\nExecMainPID=${r.last_main}\nExecMainCode=${r.end_kind}\nExecMainStatus=${r.end_code}\nNRestarts=${r.restarts}\nStatusText=${r.text}\n")
             b.push_str("RestartUSec=${show_span(u.again_after)}\nTimeoutStartUSec=${show_span(u.start_timeout)}\nTimeoutStopUSec=${show_span(u.stop_timeout)}\nRemainAfterExit=${if u.remain { "yes" } else { "no" }}\nUser=${u.user}\nGroup=${u.group}\n")
@@ -542,6 +545,9 @@ fn Server.show(mut s: Server, args: Vec<str>) -> str needs { Sys, std.os.Libc } 
     }
     std.text.from_utf8_lossy(b)
 }
+
+/// Words with quotes where they hold more than plain characters, as systemd shows lists.
+priv fn quoted(list: Vec<str>) -> Vec<str> { [if w.contains("(") || w.contains(" ") { "\"$w\"" } else { w.clone() } for w in list] }
 
 pub fn how_word(h: How) -> str { match h { .Simple => "simple", .Exec => "exec", .Forking => "forking", .Oneshot => "oneshot", .Notify => "notify", .NotifyReload => "notify-reload", .Dbus => "dbus", .Idle => "idle" } }
 pub fn again_word(a: Again) -> str { match a { .No => "no", .Always => "always", .OnSuccess => "on-success", .OnFailure => "on-failure", .OnAbnormal => "on-abnormal", .OnAbort => "on-abort", .OnWatchdog => "on-watchdog" } }
@@ -559,6 +565,8 @@ fn Server.end_all(mut s: Server, how: str) needs { Sys, std.os.Libc } {
         if a == .Inactive || a == .Failed { if s.e.r[i].job != .Idle { s.e.finish(i, .Canceled) }; continue }
         if s.e.r[i].job != .Idle && s.e.r[i].job != .Stop { s.e.finish(i, .Canceled) }
         if s.e.r[i].job == .Stop { continue }
+        // What everything else lies on goes last, by hand.
+        if s.e.u[i].kind == .Mount && has(["/", "/usr", "/etc", "/var", "/run", "/tmp", "/run/lock"], s.e.u[i].where_) { s.e.r[i].job = .Idle; s.e.set(i, .Dead); continue }
         s.e.r[i].asked_stop = true
         s.e.r[i].job = .Stop
         s.e.r[i].began = a == .Deactivating
@@ -575,8 +583,9 @@ fn Server.finished(mut s: Server) -> bool needs { Sys, std.os.Libc } {
     for i in 0..s.e.u.len() { if s.e.u[i].kind == .Service && s.e.r[i].main > 0 { let _ = poke("${s.e.r[i].group}/cgroup.kill", "1") } }
     s.killed = true
     sleep_ms(20)
-    if s.logger > 0 { let _ = send(s.logger, 15) }
+    if s.logger > 0 { let _ = send(s.logger, 15); sleep_ms(20) }
     if s.keeper > 0 { let _ = send(s.keeper, 9) }
+    if s.boot { last_steps(s.ending) }
     for n in ["state", "keeper", "logger", "control", "notify"] { let _ = unlink("${s.e.run}/$n") }
     true
 }

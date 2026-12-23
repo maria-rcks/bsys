@@ -33,6 +33,7 @@ pub shareable extern service Sys {
     fn c_pipe2(@ptr mut ends: [i32], flags: i32) -> i32 = "pipe2";
     fn c_getdents(fd: i32, mut b: [u8]) -> i64 = "getdents";
     fn c_getpid() -> i32 = "getpid";
+    fn c_getppid() -> i32 = "getppid";
     fn c_getuid() -> u32 = "getuid";
     fn c_getgid() -> u32 = "getgid";
     fn c_setsid() -> i32 = "setsid";
@@ -72,8 +73,10 @@ pub shareable extern service Sys {
     fn c_localtime(@ptr t: [i64], @ptr mut tm: [i32]) -> u64 = "localtime_r";
     fn c_mktime(@ptr mut tm: [i32]) -> i64 = "mktime";
     fn c_gethostname(mut b: [u8]) -> i32 = "gethostname";
+    fn c_sethostname(b: [u8]) -> i32 = "sethostname";
     fn c_uname(@ptr mut b: [u8]) -> i32 = "uname";
     fn c_sync() = "sync";
+    fn c_ioctl(fd: i32, op: i32, ...arg: u64) -> i32 = "ioctl";
     fn c_reboot(how: i32) -> i32 = "reboot";
     fn c_mount(@ptr from: [u8], @ptr to: [u8], @ptr kind: [u8], flags: u64, @ptr data: [u8]) -> i32 fails { std.os.Errno } = "mount";
     fn c_umount(@ptr path: [u8], flags: i32) -> i32 = "umount2";
@@ -341,6 +344,39 @@ pub fn unix_address(path: str) -> std.bytes.Bytes {
         a.push_byte(0)
     }
     a
+}
+
+/// A message on a unix datagram socket: its length, who sent it by the kernel's word, and a file
+/// that came along, or -1.
+@derive(Copy)
+pub struct Letter { len: u64, pid: u64, file: i32 }
+
+pub fn receive(fd: i32, mut text: std.bytes.Bytes) -> Option<Letter> needs { Sys, std.os.Libc } {
+    let room = text.len()
+    let extra = std.bytes.Bytes.zeroed(1024)
+    let part: [u64; 2] = [Sys.c_addr(mut text.slice_mut(0, room), b"\0", 0), room]
+    let m: [u64; 7] = [0, 0, Sys.c_addr64(mut part, b"\0", 0), 1, Sys.c_addr(mut extra.slice_mut(0, 1024), b"\0", 0), 1024, 0]
+    // Without waiting, and with close-on-exec for what comes along.
+    let n: i64 = try { Sys.c_recvmsg(fd, mut m, 0x40000040)? } catch { std.os.Errno { .. } => -1 }
+    if n < 0 || part[1].black_box() != room { return .None }
+    let l = Letter { len: std.num.min(n.to_u64(), room), pid: 0, file: -1 }
+    let at: u64 = 0
+    while at + 16 <= m[5] && at + 16 <= 1024 {
+        let len = std.bytes.load_u64_le(extra, at)
+        let kind = std.bytes.load_u32_le(extra, at + 12)
+        if len < 16 || len > 1024 || at + len > 1024 { break }
+        if kind == 2 && len >= 28 { l.pid = std.bytes.load_u32_le(extra, at + 16).to_u64() }
+        if kind == 1 {
+            let k = at + 16
+            while k + 4 <= at + len {
+                close(l.file)
+                l.file = std.bytes.load_u32_le(extra, k).to_i32()
+                k += 4
+            }
+        }
+        at += (len + 7) / 8 * 8
+    }
+    .Some(l)
 }
 
 pub fn say(text: str) needs { Sys, std.os.Libc } { let _ = write(1, text) }

@@ -10,7 +10,7 @@ Package {
             "setgroups", "setresuid", "setresgid", "setrlimit", "getrlimit", "sigfillset", "sigemptyset", "sigaddset", "sigprocmask", "signal", "signalfd",
             "epoll_create1", "epoll_ctl", "epoll_wait", "inotify_init1", "inotify_add_watch",
             "socket", "bind", "listen", "accept4", "connect", "shutdown", "setsockopt", "getsockopt", "recvmsg", "sendmsg", "getsockname",
-            "clock_gettime", "nanosleep", "poll", "localtime_r", "mktime", "tzset", "gethostname", "uname", "sync", "reboot", "mount", "umount2", "ioctl", "isatty",
+            "clock_gettime", "nanosleep", "poll", "localtime_r", "mktime", "tzset", "gethostname", "sethostname", "uname", "sync", "reboot", "mount", "umount2", "ioctl", "isatty",
             "mmap", "munmap", "memmove", "strlen", "getenv", "getauxval", "__errno_location",
         ]
     }

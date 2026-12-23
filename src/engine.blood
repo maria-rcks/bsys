@@ -50,6 +50,8 @@ pub struct Engine {
     /// Process number to unit * 2, plus 1 for a control process.
     pids: Map<u64, u64>
     queue: Vec<u64>, done: Vec<Done>, killing: Vec<u64>, ep: i32, log: i32, state: i32, slots: u64, sockets_changed: bool, stopping: bool
+    /// What a unit's SuccessAction= or FailureAction= asked for: "poweroff", "reboot" and so on.
+    wish: str
 }
 
 pub fn Active.word(a: Active) -> str {
@@ -119,6 +121,7 @@ pub fn Engine.ensure(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
     let aliases = e.u[i].aliases.clone()
     let u = load_unit(e.x, e.f, e.u[i].name)
     u.aliases = move aliases
+    if e.run == "/run/bsys" && is_own_part(u.name) { u.kind = .Target; u.load = .Loaded; u.checks = [] }
     e.u[i] = move u
     e.tie(i)
 }
@@ -131,6 +134,15 @@ fn Engine.tie(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
     for n in u.requisite { let j = e.id(n); e.r[i].req.push(j); e.r[j].needed.push(i) }
     for n in u.binds_to { let j = e.id(n); e.r[i].req.push(j); e.r[j].needed.push(i); e.r[j].bound.push(i) }
     for n in u.part_of { let j = e.id(n); e.r[j].parts.push(i) }
+    // Whatever lies on a mount waits for it, and for the mounts above it.
+    for p in u.mounts_for {
+        let at = p.clone()
+        while at.len() > 1 {
+            let n = "${escape_name(at, true)}.mount"
+            if e.x.files.contains(n) && n != u.name { let j = e.id(n); e.r[i].prev.push(j); e.r[j].next.push(i); e.r[i].req.push(j); e.r[j].needed.push(i) }
+            at = dir_of(at)
+        }
+    }
     for n in u.wants { let j = e.id(n); e.r[i].want.push(j) }
     for n in u.upholds { let j = e.id(n); e.r[i].want.push(j) }
     for n in u.conflicts { let j = e.id(n); e.r[i].foes.push(j); e.r[j].foes.push(i) }
@@ -210,7 +222,8 @@ pub fn Engine.want_start(mut e: Engine, root: u64) -> str needs { Sys, std.os.Li
         if old >= next.1 { continue }
         e.ensure(i)
         if e.u[i].load != .Loaded {
-            if e.u[i].kind == .Mount || e.u[i].kind == .Slice || e.u[i].kind == .Scope { continue }
+            if e.u[i].kind == .Device { if old == 0 { set.push(i); mark.insert(i, next.1) }; continue }
+            if e.u[i].kind == .Slice || e.u[i].kind == .Scope || e.u[i].kind == .Mount && is_mount(e.u[i].where_) { continue }
             if next.1 == 2 { return e.why_not(i) }
             continue
         }
@@ -218,6 +231,17 @@ pub fn Engine.want_start(mut e: Engine, root: u64) -> str needs { Sys, std.os.Li
         mark.insert(i, next.1)
         for j in e.r[i].req { todo.push((j, next.1)) }
         for j in e.r[i].want { todo.push((j, 1)) }
+    }
+    // A target is reached after everything it asks for, except what says it comes later itself.
+    for i in set.clone() {
+        if e.u[i].kind != .Target || !e.u[i].default_deps { continue }
+        let deps = e.r[i].req.clone()
+        deps.append_copy(e.r[i].want)
+        for j in deps {
+            if !e.u[j].default_deps || e.u[j].load != .Loaded && e.u[j].kind != .Device || e.r[i].next.contains(j) || e.r[i].prev.contains(j) { continue }
+            e.r[i].prev.push(j)
+            e.r[j].next.push(i)
+        }
     }
     e.cut_circles(mut set, mark)
     // What can't run beside the new ones stops.
@@ -256,6 +280,14 @@ pub fn Engine.why_not(e: Engine, i: u64) -> str {
 
 priv fn drop_value(mut v: Vec<u64>, x: u64) { v.retain { p => p != x } }
 priv fn keep_recent(mut v: Vec<u64>, now: u64, span_: u64) { v.retain { t => now - t < span_ } }
+
+/// The names of units by number, each once.
+pub fn Engine.names(e: Engine, list: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    let seen: Set<u64> = Set.new()
+    for i in list { if seen.insert(i) { out.push(e.u[i].name.clone()) } }
+    join(out, " ")
+}
 
 /// Finds orders that bite their own tail (a after b after a) and leaves out a unit that is only
 /// wanted. When all of them are needed, the last order found is ignored for this start.
@@ -458,7 +490,11 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
     }
     e.r[i].result = .Success
     match e.u[i].kind {
-        .Service => {
+        .Service | .Mount => {
+            if e.u[i].kind == .Mount {
+                if is_mount(e.u[i].where_) && !has(e.u[i].options.split(","), "remount") { e.set(i, .Exited); e.finish(i, .Done); return }
+                if e.u[i].where_.len() > 0 { let _ = mkdirs(e.u[i].where_, 493) }
+            }
             e.r[i].main = -1
             e.r[i].control = -1
             e.r[i].end_kind = 0
@@ -467,7 +503,6 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
             e.r[i].ready = false
             e.r[i].group = e.g.make(e.u[i])
             e.r[i].deadline = later(e.u[i].start_timeout)
-            let _ = try Sys.c_mkfifo(cstr("${e.run}/log/${e.u[i].name}").view_of(), 384)
             if e.u[i].start_pre.len() > 0 || e.u[i].how != .Simple { e.note(i, 6, "Starting ${e.u[i].description}...") }
             e.go(i, .Condition)
         }
@@ -482,6 +517,12 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
             e.set(i, .Listening)
             e.note(i, 6, "Listening on ${e.u[i].description}.")
             e.finish(i, .Done)
+        }
+        .Device => {
+            e.set(i, .Start)
+            // Its deadline is the one of a job for a device that never comes.
+            e.r[i].deadline = later(std.num.min(e.u[i].job_timeout, 90 * SEC))
+            e.device(i)
         }
         .Timer => {
             e.set(i, .Waiting)
@@ -500,6 +541,18 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
             e.finish(i, .Done)
         }
     }
+}
+
+/// A device unit is up as soon as its file is there.
+fn Engine.device(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    if e.r[i].sub != .Start { return }
+    let path = "/${unescape_name(stem_of(e.u[i].name))}"
+    if exists(path) {
+        e.r[i].deadline = 0
+        e.r[i].due = 0
+        e.set(i, .Live)
+        e.finish(i, .Done)
+    } else { e.r[i].due = mono() + 30_000 }
 }
 
 /// The first test before the start that isn't met.
@@ -569,6 +622,7 @@ fn Engine.run_next(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env 
 }
 
 fn Engine.start_facts(e: Engine, i: u64, sub: Sub) -> Start {
+    let _ = try Sys.c_mkfifo(cstr("${e.run}/log/${e.u[i].name}").view_of(), 384)
     let vars: Vec<str> = []
     if e.r[i].main > 0 { vars.push("MAINPID=${e.r[i].main}") }
     if sub == .Stop || sub == .StopPost {
@@ -640,7 +694,7 @@ fn Engine.running(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env }
 fn Engine.end(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
     e.r[i].asked_stop = true
     match e.u[i].kind {
-        .Service => {
+        .Service | .Mount => {
             let sub = e.r[i].sub
             if sub == .AutoRestart { e.dead(i); return }
             e.note(i, 6, "Stopping ${e.u[i].description}...")
@@ -743,6 +797,8 @@ fn Engine.dead(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
         e.save(i)
         return
     }
+    let wish = if good { e.u[i].on_good_end.clone() } else { e.u[i].on_bad_end.clone() }
+    if wish.len() > 0 && wish != "none" && (e.wish.len() == 0) { e.wish = wish[0..at_byte(wish, '-')].clone() }
     if good { e.set(i, .Dead); e.settled(i) } else { e.fail(i) }
 }
 
@@ -1003,6 +1059,7 @@ pub fn Engine.deadlines(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
             match e.u[i].kind {
                 .Service => if e.r[i].sub == .Start && e.r[i].control < 0 { e.find_main(i) }
                 .Timer => e.elapsed(i)
+                .Device => e.device(i)
                 .Path => e.look(i)
                 _ => ()
             }
@@ -1015,6 +1072,13 @@ pub fn Engine.deadlines(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
                 e.note(i, 6, "Scheduled restart, counter is at ${e.r[i].restarts}.")
                 let why = e.want_start(i)
                 if why.len() > 0 { e.r[i].result = .Resources; e.fail(i) }
+            }
+            .Start if e.u[i].kind == .Device => {
+                e.note(i, 4, "It did not appear in time.")
+                e.r[i].due = 0
+                e.r[i].result = .Timeout
+                e.set(i, .Dead)
+                e.finish(i, .Timeout)
             }
             .Condition | .StartPre | .Start | .StartPost => {
                 e.note(i, 4, "The start took too long. Stopping it.")

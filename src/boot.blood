@@ -1,0 +1,129 @@
+/// The first and the last seconds of a machine: what must exist before any service can, and what
+/// is left to do when the last one is gone.
+namespace bsys
+
+const MS_NOEXEC: u64 = 8
+const MS_STRICTATIME: u64 = 1 << 24
+
+priv fn put_mount(from: str, to: str, fs: str, flags: u64, options: str) needs { Sys, std.os.Libc } {
+    let _ = mkdirs(to, 493)
+    if exists("/proc/self/mountinfo") && is_mount(to) { return }
+    let _ = try { Sys.c_mount(cstr(from).view_of(), cstr(to).view_of(), cstr(fs).view_of(), flags, cstr(options).view_of())? } catch { std.os.Errno { .. } => -1 }
+}
+
+/// Mounts the kernel's own file systems, names the machine and brings up its loopback.
+pub fn early() needs { Sys, std.os.Libc } {
+    put_mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, "")
+    put_mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, "")
+    put_mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_STRICTATIME, "mode=0755")
+    put_mount("tmpfs", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV | MS_STRICTATIME, "mode=1777")
+    put_mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "mode=0620,gid=5")
+    put_mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV | MS_STRICTATIME, "mode=0755,size=20%,nr_inodes=800k")
+    put_mount("cgroup2", "/sys/fs/cgroup", "cgroup2", MS_NOSUID | MS_NOEXEC | MS_NODEV, "nsdelegate,memory_recursiveprot")
+    put_mount("bpf", "/sys/fs/bpf", "bpf", MS_NOSUID | MS_NOEXEC | MS_NODEV, "mode=0700")
+    if exists("/sys/firmware/efi") { put_mount("efivarfs", "/sys/firmware/efi/efivars", "efivarfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, "") }
+    // The mark by which programs know that services are managed this way.
+    for d in ["/run/systemd/system", "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late", "/run/systemd/journal", "/run/lock"] { let _ = mkdirs(d, 493) }
+    let name = (read_text("/etc/hostname") ?? "").trim()
+    if name.len() == 0 { name = "localhost" }
+    let _ = Sys.c_sethostname(name)
+    machine_id()
+    loopback()
+    for l in [("/dev/fd", "/proc/self/fd"), ("/dev/stdin", "/proc/self/fd/0"), ("/dev/stdout", "/proc/self/fd/1"), ("/dev/stderr", "/proc/self/fd/2")] { let _ = symlink(l.1, l.0) }
+    // Out of memory in one group must not become out of everything.
+    let _ = poke("/proc/self/oom_score_adj", "-900")
+}
+
+/// A machine keeps one random name of 32 digits. An empty file or none means it has none yet.
+priv fn machine_id() needs { Sys, std.os.Libc } {
+    let id = (read_text("/etc/machine-id") ?? "").trim()
+    if id.len() == 32 { return }
+    let id2 = (read_text("/proc/sys/kernel/random/uuid") ?? "").trim().replace("-", "")
+    if id2.len() != 32 { return }
+    if replace_file("/etc/machine-id", "$id2\n", 292, true) == 0 { return }
+    // The disk is still read-only: it lives in memory for now, and `finish_disk` writes it down.
+    let _ = replace_file("/run/machine-id", "$id2\n", 292, false)
+    let _ = bind("/run/machine-id", "/etc/machine-id", MS_BIND)
+}
+
+priv fn loopback() needs { Sys, std.os.Libc } {
+    let fd: i32 = try { Sys.c_socket(2, 2 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { return }
+    // struct ifreq: the name in 16 bytes, then the flags UP and RUNNING.
+    let r = std.bytes.Bytes.zeroed(40)
+    r.set(0, 'l')
+    r.set(1, 'o')
+    r.set(16, 0x41)
+    let at = Sys.c_addr(mut r.slice_mut(0, 40), b"\0", 0)
+    let _ = Sys.c_ioctl(fd, 0x8914, at)
+    if r.byte(0).black_box() == 'l' { close(fd) }
+}
+
+/// Generators are small programs that write unit files for what isn't one: fstab, SysV scripts,
+/// consoles. All run at once, with ten seconds for all of them.
+pub fn run_generators(ep: i32) needs { Sys, std.os.Libc, std.sys.Env } {
+    let seen: Vec<str> = []
+    let pids: Vec<i32> = []
+    for d in ["/run/systemd/system-generators", "/etc/systemd/system-generators", "/usr/local/lib/systemd/system-generators", "/usr/lib/systemd/system-generators"] {
+        for n in list(d) {
+            if has(seen, n) { continue }
+            seen.push(n.clone())
+            let p = "$d/$n"
+            if Sys.c_access(cstr(p).view_of(), 1) != 0 || (readlink(p) ?? "") == "/dev/null" { continue }
+            let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
+            let at = Sys.c_addr64(mut a, b"\0", 0)
+            let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+            if pid == 0 {
+                let w = CWords.new([p.clone(), "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late"])
+                let e = CWords.new(["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "SYSTEMD_SCOPE=system", "SYSTEMD_IN_INITRD=0", "SYSTEMD_FIRST_BOOT=0"])
+                let _ = Sys.c_setsid()
+                let _ = try Sys.c_execve(cstr(p).view_of(), w.at.view_of(), e.at.view_of())
+                if w.alive() && e.alive() { Sys.c_exit(127) }
+            }
+            if pid > 0 && a[4].black_box() == 17 { pids.push(pid.to_i32()) }
+        }
+    }
+    let end = mono() + 10 * SEC
+    while pids.len() > 0 && mono() < end {
+        let left: Vec<i32> = []
+        for p in pids { let st: i32 = 0; if Sys.c_waitpid(p, mut st, 1) == 0 { left.push(p) } }
+        pids = move left
+        if pids.len() > 0 { sleep_ms(1) }
+    }
+    for p in pids { let _ = send(p, 9) }
+    let _ = ep
+}
+
+/// Every service is gone. The rest of the processes goes, the disks are written, and the machine
+/// ends the way it was asked to.
+pub fn last_steps(how: str) needs { Sys, std.os.Libc } {
+    let _ = try { Sys.c_kill(-1, 15)? } catch { std.os.Errno { .. } => 0 }
+    let end = mono() + 3 * SEC
+    while mono() < end && others() { sleep_ms(10) }
+    let _ = try { Sys.c_kill(-1, 9)? } catch { std.os.Errno { .. } => 0 }
+    Sys.c_sync()
+    // From the last mount back to the first. What can't go away becomes read-only.
+    for _ in 0..3 {
+        let places: Vec<str> = []
+        for l in (read_text("/proc/self/mountinfo") ?? "").split("\n") { let f = fields(l); if f.len() > 4 { places.push(f[4].replace("\\040", " ")) } }
+        let left = false
+        while (try places.pop()).ok() is .Some(p) {
+            if p == "/" || p == "/proc" || p == "/dev" || p == "/sys" || p.starts_with("/proc/") || p.starts_with("/sys/") || p.starts_with("/dev/") || p == "/run" { continue }
+            if Sys.c_umount(cstr(p).view_of(), 0) != 0 { left = true }
+        }
+        if !left { break }
+    }
+    let _ = try { Sys.c_mount(b"\0", b"/\0", b"\0", 32 | MS_RDONLY, b"\0")? } catch { std.os.Errno { .. } => -1 }
+    Sys.c_sync()
+    let _ = Sys.c_reboot(match how { "reboot" | "kexec" => 0x01234567, "halt" => 0xcdef0123u32.to_i32(), _ => 0x4321fedc })
+}
+
+/// Whether any process but this one, process 1 and the kernel's own is left.
+priv fn others() -> bool needs { Sys, std.os.Libc } {
+    let me = "${Sys.c_getpid()}"
+    for n in list("/proc") {
+        if number(n) is .None || n == me || n == "1" { continue }
+        if (read_text("/proc/$n/cmdline") ?? "").len() > 0 { return true }
+    }
+    false
+}

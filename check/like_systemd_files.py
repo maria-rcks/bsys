@@ -47,6 +47,8 @@ def main():
                     str(HERE / "out/init"), str(HERE / "out/bsys"), "manager", "no-such-unit.target"], check=True)
     while not (D / "run/control").exists():
         pass
+    # The first look loads them all; only then does each know who comes after it.
+    show(ctl, env, names)
     real, mine = show("systemctl", {}, names), show(ctl, env, names)
     subprocess.run(["systemctl", "stop", "bsys-bsys-files"])
     total, wrong = 0, collections.Counter()

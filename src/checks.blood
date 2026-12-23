@@ -9,7 +9,7 @@ pub fn check_met(c: Check, f: Facts) -> bool needs { Sys, std.os.Libc, std.sys.E
         "PathIsDirectory" => info(v) is .Some(i) && i.is_dir()
         "PathIsSymbolicLink" => link_info(v) is .Some(i) && i.is_link()
         "PathIsMountPoint" => is_mount(v)
-        "PathIsReadWrite" => Sys.c_access(cstr(v).view_of(), 2) == 0
+        "PathIsReadWrite" => can_write(v)
         "DirectoryNotEmpty" => list(v).len() > 0
         "FileNotEmpty" => info(v) is .Some(i) && i.is_file() && i.size > 0
         "FileIsExecutable" => info(v) is .Some(i) && i.is_file() && i.mode & 73 != 0
@@ -30,6 +30,16 @@ pub fn check_met(c: Check, f: Facts) -> bool needs { Sys, std.os.Libc, std.sys.E
         "Environment" => env(v[0..at_byte(v, '=')].clone()) is .Some(_)
         _ => true
     }
+}
+
+/// Whether the file system can be written, whatever the file's own mode says.
+priv fn can_write(path: str) -> bool needs { Sys, std.os.Libc } {
+    let p = cstr(path)
+    let len = p.len()
+    let at = Sys.c_addr(mut p.slice_mut(0, len), b"\0", 0)
+    let code: i64 = try { Sys.c_syscall(269, 0xffff_ff9c, at, 2, 0, 0)? } catch { std.os.Errno { code } => code.to_i64() }
+    if p.byte(len - 1).black_box() != 0 { return false }
+    code == 0 || code != 30 && code != 2
 }
 
 priv fn glob_exists(p: str) -> bool needs { Sys, std.os.Libc } {
