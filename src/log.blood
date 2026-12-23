@@ -13,7 +13,7 @@ const FILE_SIZE: u64 = 134_217_728
 const BLOCK: u64 = 262_144
 const LINE_MAX: u64 = 65_536
 
-priv struct Pipe { fd: i32, unit: str, ident: str, part: std.bytes.Bytes }
+priv struct Pipe { fd: i32, unit: str, ident: str, part: std.bytes.Bytes, over: bool = false }
 
 priv struct Log {
     dir: str, seq: u64, fd: i32, idx: i32, size: u64, total: u64, keep: u64
@@ -77,9 +77,15 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             match ev[k * 3 + 2] {
                 1 => {
                     let i = ev[k * 3 + 1].to_u64()
-                    if i >= pipes.len() { continue }
+                    if i >= pipes.len() || pipes[i].fd < 0 { continue }
                     let got = read(pipes[i].fd, mut b.slice_mut(0, 65536))
                     if got > 0 { take(b.view_range(0, got.to_u64()), mut pipes[i], when, mut out, mut units) }
+                    if pipes[i].over {
+                        // The unit was for one connection, and that is done.
+                        let _ = unlink("$pipes_dir/${pipes[i].unit}")
+                        close(pipes[i].fd)
+                        pipes[i] = Pipe { fd: -1, unit: "", ident: "", part: std.bytes.Bytes.new() }
+                    }
                     if out.len() > 1 << 19 { g.put(mut out, mut units, time_) }
                 }
                 2 => { while read(ino, mut b.slice_mut(0, 65536)) > 0 {}; find_pipes(pipes_dir, ep, mut pipes) }
@@ -227,8 +233,10 @@ priv fn find_pipes(dir: str, ep: i32, mut pipes: Vec<Pipe>) needs { Sys, std.os.
         let fd = open("$dir/$n", O_RDWR | O_NONBLOCK, 0)
         if fd < 0 { continue }
         let _ = Sys.c_fcntl(fd, 1031, 262144)
-        watch(ep, fd, 1, pipes.len())
-        pipes.push(Pipe { fd, ident: "${stem_of(n)}[0]", unit: n.clone(), part: std.bytes.Bytes.new() })
+        let p = Pipe { fd, ident: "${stem_of(n)}[0]", unit: n.clone(), part: std.bytes.Bytes.new() }
+        let free = pipes.find_index({ q => q.fd < 0 })
+        watch(ep, fd, 1, free ?? pipes.len())
+        if free is .Some(k) { pipes[k] = move p } else { pipes.push(move p) }
     }
 }
 
@@ -252,6 +260,7 @@ priv fn take(d: [u8], mut p: Pipe, when: str, mut out: std.bytes.Bytes, mut unit
 }
 
 priv fn line(l: [u8], mut p: Pipe, when: str, mut out: std.bytes.Bytes, mut units: [u64]) {
+    if l.len() == 1 && l[0] == 2 { p.over = true; return }
     if l.len() > 1 && l[0] == 0 {
         // Who writes from here on: a name and a process number.
         let who = std.text.from_utf8_lossy(l[1..])
@@ -350,14 +359,18 @@ priv fn Log.open_last(mut g: Log) needs { Sys, std.os.Libc } {
     }
     if g.seq == 0 { g.seq = 1 }
     g.open_file()
-    // A power cut can leave half a line.
-    if g.size > 0 {
-        let b: [u8; 1] = [0]
-        let r = open(g.path("log"), O_RDONLY, 0)
-        let n: i64 = try { Sys.c_pread(r, mut b, (g.size - 1).to_i64())? } catch { std.os.Errno { .. } => 0 }
-        close(r)
-        if n == 1 && b[0] != '\n' { if write(g.fd, b"\n") == 0 { g.size += 1 } }
+    // A power cut can leave half a line, or zeros where the last lines were not on the disk yet.
+    let r = open(g.path("log"), O_RDONLY, 0)
+    while g.size > 0 {
+        let n = std.num.min(g.size, 65536)
+        let b = std.bytes.Bytes.zeroed(n)
+        let got: i64 = try { Sys.c_pread(r, mut b.slice_mut(0, n), (g.size - n).to_i64())? } catch { std.os.Errno { .. } => 0 }
+        if got != n.to_i64() || b.byte(n - 1) == '\n' { break }
+        let end: u64 = if std.bytes.rfind_byte(b, '\n') is .Some(k) { k + 1 } else { 0 }
+        g.size = g.size - n + end
+        let _ = Sys.c_ftruncate(g.fd, g.size.to_i64())
     }
+    close(r)
     g.block_at = g.size
 }
 

@@ -8,8 +8,8 @@ cat > "$work/cut.sh" <<'E'
 while :; do systemctl restart nginx cron; logger -t cut line; done
 E
 cat > "$work/look.sh" <<'E'
-junk=$(cat /var/log/bsys/*.log | grep -avcE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{15}Z [0-7] ')
-echo "LEFT $(systemctl is-active nginx cron ssh | tr '\n' ' ')boots $(journalctl --list-boots | wc -l), broken log lines $junk"
+junk=$(cat /var/log/bsys/*.log | grep -avE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{15}Z [0-7] ' | cut -c1-60 | tr '\n\0' '|0')
+echo "LEFT $(systemctl is-active nginx cron ssh | tr '\n' ' ')boots $(journalctl --list-boots | wc -l), broken log lines: '$junk'"
 systemctl poweroff
 E
 
@@ -25,8 +25,12 @@ vm() { # FOLDER STEP SECONDS
 one() { # NUMBER SECONDS
   mkdir "$work/$1"
   qemu-img create -q -f qcow2 -F raw -b "$(realpath "$dir")/bsys.img" "$work/$1/disk"
-  vm "$work/$1" cut "$2"; vm "$work/$1" look 25
-  echo "cut after $2 s: $(grep -ao 'LEFT.*' "$work/$1/look.out" | tr -d '\r' || echo 'BAD  it did not come back')"
+  vm "$work/$1" cut "$2"
+  # The killed machine holds its disk for another moment.
+  until qemu-img check -q "$work/$1/disk" >/dev/null 2>&1; do sleep 0.1; done
+  vm "$work/$1" look 25
+  left=$(grep -ao 'LEFT.*' "$work/$1/look.out" | tr -d '\r') || left="BAD  it did not come back"
+  echo "cut after $2 s: $left"
 }
 
 for i in $(seq "$cuts"); do one "$i" "$(awk "BEGIN{print 2 + $i * 0.45}")" & done 2>/dev/null

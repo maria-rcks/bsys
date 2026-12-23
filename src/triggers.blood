@@ -190,34 +190,71 @@ pub fn Engine.knock(mut e: Engine, i: u64, fd: i32) needs { Sys, std.os.Libc, st
         }
         return
     }
-    for l in e.r[i].fds.clone() {
-        let link: i32 = try { Sys.c_accept(l, 0, 0, O_CLOEXEC)? } catch { std.os.Errno { code } => 0 - code }
-        if link < 0 { continue }
-        let busy: u64 = 0
-        let stem = prefix_of(e.u[i].socket_service)
-        for k in 0..e.u.len() { if e.u[k].kind == .Service && e.u[k].name.starts_with("$stem@") && e.active(k) == .Active { busy += 1 } }
-        if busy >= e.u[i].max_connections { e.note(i, 4, "Too many connections, so one was refused."); close(link); continue }
-        e.r[i].links = e.r[i].links + 1
-        e.connect(i, "$stem@${e.r[i].links}-${Sys.c_getpid()}.service", link)
-        close(link)
+    let busy: u64 = 0
+    let stem = prefix_of(e.u[i].socket_service)
+    for k in 0..e.u.len() { if e.r[k].from_link && e.active(k) != .Inactive && e.active(k) != .Failed && e.u[k].name.starts_with("$stem@") { busy += 1 } }
+    if busy >= e.u[i].max_connections {
+        for l in e.r[i].fds.clone() {
+            let link: i32 = try { Sys.c_accept(l, 0, 0, O_CLOEXEC)? } catch { std.os.Errno { .. } => -1 }
+            if link >= 0 { e.note(i, 4, "Too many connections, so one was refused."); close(link) }
+        }
+        return
     }
+    e.r[i].links = e.r[i].links + 1
+    e.connect(i, "$stem@${e.r[i].links}-${Sys.c_getpid()}.service")
 }
 
-fn Engine.connect(mut e: Engine, i: u64, name: str, link: i32) needs { Sys, std.os.Libc, std.sys.Env } {
+/// The unit for one connection. Those whose connection is over are used again, so that a busy
+/// socket doesn't fill the memory.
+fn Engine.for_link(mut e: Engine, name: str) -> u64 needs { Sys, std.os.Libc } {
+    let stem = prefix_of(name)
+    for q in 0..e.spares.len() {
+        let j = e.spares[q]
+        if prefix_of(e.u[j].name) != stem { continue }
+        let _ = e.spares.swap_remove(q) ?? 0
+        let _ = e.ids.remove(e.u[j].name)
+        e.u[j] = load_unit(e.x, e.f, name)
+        e.ids.insert(name.clone(), j)
+        return j
+    }
     let j = e.id(name)
     e.ensure(j)
-    if e.u[j].load != .Loaded || e.u[j].start.len() == 0 { e.note(i, 3, e.why_not(j)); return }
-    let _ = try Sys.c_mkfifo(cstr("${e.run}/log/$name").view_of(), 384)
+    e.r[j].from_link = true
+    j
+}
+
+/// Everything is made ready first and the connection taken last, because one that was taken is
+/// lost if the manager crashes before the service has it.
+fn Engine.connect(mut e: Engine, i: u64, name: str) needs { Sys, std.os.Libc, std.sys.Env } {
+    let j = e.for_link(name)
+    if e.u[j].load != .Loaded || e.u[j].start.len() == 0 {
+        e.note(i, 3, "Can't start a service for a connection: ${e.why_not(j)}")
+        e.unlisten(i)
+        e.r[i].result = .Resources
+        e.set(i, .Failed)
+        return
+    }
     e.r[j].group = e.g.make(e.u[j])
+    e.r[j].result = .Success
+    e.r[j].end_kind = 0
+    e.r[j].end_code = 0
     e.set(j, .Start)
     let s = e.start_facts(j, .Start)
-    s.link = link
-    let pid = spawn(e.u[j], e.u[j].start[0].clone(), s)
-    if pid < 0 { e.r[j].result = .Resources; e.set(j, .Failed); return }
+    let c = e.u[j].start[0].clone()
+    for l in e.r[i].fds.clone() {
+        s.link = try { Sys.c_accept(l, 0, 0, O_CLOEXEC)? } catch { std.os.Errno { .. } => -1 }
+        if s.link >= 0 { break }
+    }
+    // Somebody knocked and left again.
+    if s.link < 0 { e.dead(j); return }
+    let pid = spawn(e.u[j], c, s)
+    close(s.link)
+    if pid < 0 { e.r[j].result = .Resources; e.dead(j); return }
     e.r[j].main = pid
     e.r[j].last_main = pid
     e.pids.insert(pid.to_u64(), j * 2)
     e.set(j, .Running)
+    e.write_state(j)
 }
 
 // Timers. The next moment is kept in `due`, on the clock that nobody can set.

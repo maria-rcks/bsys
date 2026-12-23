@@ -71,7 +71,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
     let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
-    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0 }
+    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [] }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
     let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk") }
 
@@ -153,10 +153,13 @@ fn Server.keep_sockets(mut s: Server) needs { Sys, std.os.Libc } {
     s.e.sockets_changed = false
     s.keep_at = 0
     let fds: Vec<i32> = [s.door, s.notify]
-    for r in s.e.r { for fd in r.fds { fds.push(fd) } }
+    let list = ""
+    for i in 0..s.e.r.len() { for fd in s.e.r[i].fds { fds.push(fd); list.push("$fd ${s.e.u[i].name}\n") } }
     let next = s.neighbour(["bsys-keep", "keep"], fds)
     if next <= 0 { return }
-    let _ = replace_file("${s.e.run}/keeper", "$next ${s.door} ${s.notify}", 384, false)
+    // This file alone says which socket is whose, and it changes in one step. Until it does, the
+    // keeper before this one and its numbers hold.
+    let _ = replace_file("${s.e.run}/keeper", "$next ${s.door} ${s.notify}\n$list", 384, false)
     let old = s.keeper
     s.keeper = next
     if old > 0 { let _ = send(old, 9) }
@@ -166,7 +169,8 @@ fn Server.keep_sockets(mut s: Server) needs { Sys, std.os.Libc } {
 fn Server.restore(mut s: Server) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     let b = read_all("${s.e.run}/state") ?? std.bytes.Bytes.new()
     if b.len() < 1024 { return false }
-    let keep = fields(read_text("${s.e.run}/keeper") ?? "")
+    let kept = (read_text("${s.e.run}/keeper") ?? "").split("\n")
+    let keep = if kept.len() > 0 { fields(kept[0]) } else { [] }
     let from: i64 = -1
     if keep.len() == 3 && number(keep[0]) is .Some(p) {
         from = try { Sys.c_syscall(434, p, 0, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
@@ -205,6 +209,11 @@ fn Server.restore(mut s: Server) -> bool needs { Sys, std.os.Libc, std.sys.Env }
         s.e.r[i].due = t[6].to_u64()
         s.e.r[i].fired = t[7].to_u64()
         s.e.r[i].asked_stop = l[5].ends_with(" true")
+        // Named by `connect`: a count, and the number of the manager that counted.
+        if instance_of(l[0]) is .Some(q) && l[0].ends_with(".service") && q.split("-").len() == 2 && number(q[0..at_byte(q, '-')].clone()) is .Some(_) && number(q[std.num.min(at_byte(q, '-') + 1, q.len())..].clone()) is .Some(_) {
+            s.e.r[i].from_link = true
+            if sub == .Dead { s.e.spares.push(i) }
+        }
         s.e.r[i].group = l[7].clone()
         if l.len() > 10 {
             s.e.r[i].watch_at = number(l[8]) ?? 0
@@ -214,8 +223,10 @@ fn Server.restore(mut s: Server) -> bool needs { Sys, std.os.Libc, std.sys.Env }
         s.e.slots = k + 1
         if s.e.r[i].main > 0 { s.e.pids.insert(s.e.r[i].main.to_u64(), i * 2) }
         if s.e.r[i].control > 0 { s.e.pids.insert(s.e.r[i].control.to_u64(), i * 2 + 1) }
-        for w in numbers(l[6]) {
-            let fd = take_fd(from, w.to_u64())
+        for w in kept {
+            let p = fields(w)
+            if p.len() != 2 || p[1] != l[0] { continue }
+            let fd = take_fd(from, number(p[0]) ?? continue)
             if fd >= 0 { s.e.r[i].fds.push(fd); if sub == .Listening { watch(s.e.ep, fd, KNOCK, i) } }
         }
         if s.e.u[i].kind == .Socket && s.e.r[i].fds.len() == 0 && (sub == .Listening || sub == .Triggered) { let _ = s.e.listen(i) }

@@ -24,6 +24,8 @@ pub struct Run {
     job: Job = .Idle, began: bool = false, asked_stop: bool = false, skipped: str = ""
     /// How the main process ended: 0 not yet, 1 by itself, 2 by a signal, 3 with a core dump.
     end_kind: i32 = 0, end_code: i32 = 0, last_main: i32 = 0
+    /// It serves one connection of an `Accept=yes` socket.
+    from_link: bool = false
     dirty: bool = false, deadline: u64 = 0, watch_at: u64 = 0, ready: bool = false
     changed: u64 = 0, active_at: u64 = 0, active_end: u64 = 0, inactive_at: u64 = 0, inactive_end: u64 = 0
     restarts: u64 = 0, starts: Vec<u64> = [], text: str = "", group: str = "", report: i32 = -1, slot: u64 = 18446744073709551615
@@ -52,6 +54,8 @@ pub struct Engine {
     queue: Vec<u64>, done: Vec<Done>, killing: Vec<u64>, ep: i32, log: i32, state: i32, slots: u64, sockets_changed: bool, stopping: bool
     /// What a unit's SuccessAction= or FailureAction= asked for: "poweroff", "reboot" and so on.
     wish: str, unsaved: Vec<u64>, looked: u64
+    /// Units of connections that are over.
+    spares: Vec<u64>
 }
 
 pub fn Active.word(a: Active) -> str {
@@ -808,6 +812,14 @@ fn Engine.dead(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
     group_remove(e.r[i].group)
     if !e.u[i].keep_run_dir { for d in e.u[i].folders { if d.kind == "Runtime" { remove_tree("${e.f.run_dir}/${d.name}") } } }
     if e.u[i].private_tmp && e.f.system { for t in ["/tmp", "/var/tmp"] { remove_tree(private_folder(t, e.u[i].name, "${e.f.boot}${e.run}")) } }
+    if e.r[i].from_link {
+        // The log closes and removes the pipe when it has read up to here.
+        let fd = open("${e.run}/log/${e.u[i].name}", O_RDWR | O_NONBLOCK, 0)
+        if fd >= 0 { let _ = write(fd, b"\x02\n"); close(fd) }
+        if !e.spares.contains(i) { e.spares.push(i) }
+        e.set(i, .Dead)
+        return
+    }
     let good = e.r[i].result == .Success || e.r[i].result == .Condition
     let what = e.u[i].description.clone()
     if e.r[i].asked_stop && good { e.note(i, 6, "Stopped $what.") }

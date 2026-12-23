@@ -11,16 +11,15 @@ if [ ! -e "$out/debian.img" ]; then
   printf 'auto lo\niface lo inet loopback\nallow-hotplug ens3\nauto ens3\niface ens3 inet dhcp\n' > "$root/etc/network/interfaces"
   : > "$root/etc/machine-id"
   chroot "$root" passwd -d root >/dev/null
-  # The test steps come in on a second, read-only disk, and their output goes to the console.
+  # The test steps come in on a second, read-only disk, and their output goes to the console. Each
+  # line opens it again, because the login prompt hangs up everybody who had it open.
   cat > "$root/etc/systemd/system/vm-test.service" <<'U'
 [Unit]
 Description=Test steps
 After=multi-user.target
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'mkdir -p /run/t; mount -o ro /dev/vdb /run/t && exec /bin/bash /run/t/test.sh'
-StandardOutput=file:/dev/ttyS0
-StandardError=inherit
+ExecStart=/bin/sh -c 'mkdir -p /run/t; mount -o ro /dev/vdb /run/t && /bin/bash /run/t/test.sh 2>&1 | while IFS= read -r l; do printf "%%s\n" "$$l" > /dev/ttyS0; done'
 TimeoutStartSec=300
 [Install]
 WantedBy=multi-user.target
@@ -36,10 +35,27 @@ ExecStart=/bin/sh -c 'sleep 8; systemctl list-jobs; systemctl list-units --all -
 StandardOutput=file:/dev/ttyS0
 StandardError=inherit
 U
+  # With the kernel word `vmclock`: when ssh, the web server and T3 Code (if it is there) answer.
+  cp "$here/bench/clock.py" "$root/usr/local/bin/vm-clock"
+  cat > "$root/etc/systemd/system/vm-clock.service" <<'U'
+[Unit]
+Description=When things answer
+DefaultDependencies=no
+ConditionKernelCommandLine=vmclock
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/vm-clock
+StandardOutput=file:/dev/ttyS0
+StandardError=inherit
+U
   mkdir -p "$root/etc/systemd/system/multi-user.target.wants" "$root/etc/systemd/system/sysinit.target.wants"
   ln -sf ../vm-debug.service "$root/etc/systemd/system/sysinit.target.wants/vm-debug.service"
   ln -sf ../vm-test.service "$root/etc/systemd/system/multi-user.target.wants/vm-test.service"
-  truncate -s 3G "$out/debian.img"; mkfs.ext4 -q -d "$root" "$out/debian.img"
+  ln -sf ../vm-clock.service "$root/etc/systemd/system/sysinit.target.wants/vm-clock.service"
+  if [ -x "$root/home/dev/.local/bin/t3" ]; then
+    printf '[Unit]\nDescription=T3 Code\nAfter=network.target\n[Service]\nUser=dev\nWorkingDirectory=~\nEnvironment=PATH=/home/dev/.local/bin:/usr/bin\nExecStart=/home/dev/.local/bin/t3 serve --host 127.0.0.1 --port 3773\n[Install]\nWantedBy=multi-user.target\n' > "$root/etc/systemd/system/t3-test.service"
+    ln -sf ../t3-test.service "$root/etc/systemd/system/multi-user.target.wants/t3-test.service"
+  fi
+  truncate -s 6G "$out/debian.img"; mkfs.ext4 -q -d "$root" "$out/debian.img"
   cp --sparse=always "$out/debian.img" "$out/bsys.img"
 fi
 m=$(mktemp -d); mount -o loop "$out/bsys.img" "$m"; trap 'umount "$m"; rmdir "$m"' EXIT

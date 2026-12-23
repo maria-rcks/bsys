@@ -1,0 +1,41 @@
+# bsys: design
+
+One program in Blood that is process 1 and the only manager of a Linux machine that agents use. It replaces systemd, and later apt, dpkg and the sync and undo of a machine. A machine can switch without rewriting anything: bsys reads systemd's unit files and answers `systemctl` and `journalctl`.
+
+## The parts
+
+| Process | Size in memory | Does | When it dies |
+|---|---|---|---|
+| `init`, process 1 | 0.2 MB | collects ended processes, starts the manager again | the machine ends, so it does nothing else: no files, no requests, no memory taken after the start |
+| `bsys manager` | 1.9 MB | units, jobs, sockets, timers, control groups, requests | comes back within milliseconds and goes on |
+| `bsys log` | 1.1 MB | turns what services say into files | comes back; services keep writing |
+| `bsys keep` | 0.4 MB | holds copies of the listening sockets | is started again |
+
+`systemctl` and `journalctl` are links to the same program.
+
+## How a crash of the manager stays unnoticed
+
+- **Services are children of process 1, not of the manager.** The manager starts them with `CLONE_PARENT`. Process 1 passes on who ended through a pipe that it holds itself, so no news is lost while the manager is away.
+- **State is written down** after each round of events, one small record for each unit, in memory. A new manager reads it and goes on in the middle of a start or stop.
+- **Listening sockets** stay open in `keep`. The new manager takes them back, so no connection is refused.
+- **Output goes into a named pipe** for each service, opened for reading and writing by the service. Writing never fails, also when nobody reads. `/dev/stdout` works, which it doesn't under systemd.
+
+A Blood program ends when an index is out of range. Here that ends one part for a moment, not the machine.
+
+## Choices
+
+- **The log is plain text**, one line for each record, with a small index that tells which services and times are in each 256 KB. A search skips what can't match and uses all processors. `grep` works too, when nothing else does.
+- **Control groups for each unit**, as in systemd, because limits on memory and processors are the point on a machine for agents. dinit, runit and s6 start faster because they don't do this.
+- **Timeouts and timers use the clock that nobody can set.** Only `OnCalendar=` looks at the date.
+- **Nothing is ignored in silence.** Settings that bsys reads but does not apply are listed by `systemctl status`.
+- **Debian's helper programs are borrowed at first** (udev, logind, tmpfiles, sysusers, the generators) and replaced one by one. The order is in [STATUS.md](STATUS.md).
+
+## The boundary to bloodos
+
+bloodos keeps the image, the kernel, disks, GRUB and its `env` file, the installer, and taking over machines. bsys takes services, logs, logins, network setup, time, temporary files and packages, and later the `bloodos` command. Both read and write the same files: `/etc/bloodos/machine.toml`, `/var/lib/bloodos/*.json`, the machines repository, the `@N` systems with `snapshots/*.json`, and `current`, `good` and `tries` in the GRUB `env`.
+
+A stock Debian with bsys must first pass every check in `check/` and bloodos's own. It is not ready for a real machine.
+
+## Packages, the plan
+
+bsys will read Debian's signed lists and `.deb` files itself, run their maintainer scripts, and keep `/var/lib/dpkg` as dpkg keeps it, so that other tools still understand the machine. A snapshot comes before each change. `apt` and `dpkg` become names of bsys, as `systemctl` is now. The part that unpacks and records is separate from the part that knows Debian's format, which leaves room for apk, rpm, pacman and Nix.
