@@ -61,7 +61,7 @@ UNITS = {
     "short": "[Service]\nExecStart=/bin/sleep 0.6\n",
     "envs": f"[Service]\nType=oneshot\nEnvironment=A=1 \"B=x y\"\nEnvironment=C=$A\nExecStart={SH} 'echo \"$A|$B|$C|$0|$1\" > {{D}}/envs' ${{B}} $B\n",
     "who": f"[Service]\nType=oneshot\nUser=nobody\nUMask=077\nExecStart=+{SH} 'id -u > {{D}}/who'\nExecStart={SH} 'id -un; pwd; umask; echo $HOME $USER; echo $PATH'\nStandardOutput=file:{{D}}/who2\n",
-    "dirs": f"[Service]\nType=oneshot\nRuntimeDirectory=bt-dirs\nStateDirectory=bt-dirs\nUser=nobody\nExecStart={SH} 'echo $RUNTIME_DIRECTORY $STATE_DIRECTORY; stat -c %%U%%a $RUNTIME_DIRECTORY; touch $STATE_DIRECTORY/x'\nStandardOutput=file:{{D}}/dirs\n",
+    "dirs": f"[Service]\nType=oneshot\nRuntimeDirectory=bt-dirs-{W}\nStateDirectory=bt-dirs-{W}\nUser=nobody\nExecStart={SH} 'echo $RUNTIME_DIRECTORY $STATE_DIRECTORY; stat -c %%U%%a $RUNTIME_DIRECTORY; touch $STATE_DIRECTORY/x'\nStandardOutput=file:{{D}}/dirs\n",
     "tmp": f"[Service]\nType=oneshot\nPrivateTmp=yes\nProtectSystem=strict\nProtectHome=yes\nExecStart={SH} 'ls /tmp | wc -l; touch /usr/x 2>&1 | wc -l; ls /home | wc -l; touch /tmp/x && echo ok'\nStandardOutput=file:/var/tmp/bt-tmp-{{W}}\n",
     "limits": f"[Service]\nType=oneshot\nLimitNOFILE=123:456\nNice=5\nOOMScoreAdjust=100\nExecStart={SH} 'ulimit -Sn; ulimit -Hn; nice; cat /proc/self/oom_score_adj' \nStandardOutput=file:{{D}}/limits\n",
     "caps": f"[Service]\nType=oneshot\nUser=nobody\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_KILL\nNoNewPrivileges=yes\nExecStart={SH} 'grep -E \"Cap|NoNew\" /proc/self/status'\nStandardOutput=file:{{D}}/caps\n",
@@ -95,7 +95,7 @@ def files(d):
     out = {}
     for f in FILES:
         p = d / f
-        text = p.read_text() if p.exists() else None
+        text = p.read_text().replace(f"bt-dirs-{d.name}", "bt-dirs") if p.exists() else None
         out[f] = " ".join("PID" if w.isdigit() and len(w) > 3 else w for w in text.split()) if text is not None else None
     p = pathlib.Path(f"/var/tmp/bt-tmp-{d.name}")
     out["tmp"] = p.read_text().split() if p.exists() else None
