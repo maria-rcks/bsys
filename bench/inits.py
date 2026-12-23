@@ -135,7 +135,7 @@ WORDS = {"bare": "SSH and nothing else", "20": "20 services", "200": "200 servic
 
 
 def markdown(res):
-    """The same as tables for docs/inits.md. The best of each row is bold, and so is what lies within its spread."""
+    """The same as tables for docs/numbers.md. The best of each row is bold, and so is what lies within its spread."""
     by = collections.defaultdict(lambda: collections.defaultdict(list))
     for r in res:
         for k, v in r.items():

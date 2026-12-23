@@ -13,10 +13,10 @@ Today it boots a Debian 13 without systemd's packages, reads systemd's unit file
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" alt="Start until SSH answers: bsys 370 ms, BusyBox 399 ms, dinit 407 ms, runit 466 ms, s6 541 ms, systemd 1.3 s, OpenRC 1.5 s. The same in a whole Debian 13: bsys 880 ms, systemd 3.0 s. Turn the machine off: bsys 114 ms, systemd 280 ms, OpenRC 922 ms, dinit 1.1 s, runit 1.5 s, BusyBox 2.1 s, s6 3.1 s. Last of 200 services, after the kernel: BusyBox 72 ms, bsys 83 ms, dinit 108 ms, runit 222 ms, s6 739 ms, systemd 1.4 s, OpenRC 1.7 s. Memory with 20 services: runit 901 KB, BusyBox 1.5 MB, bsys 2.3 MB, s6 2.3 MB, dinit 2.8 MB, OpenRC 5.2 MB, systemd 15 MB. Size on disk: runit 330 KB, dinit 480 KB, BusyBox 2.4 MB, OpenRC 2.5 MB, bsys 2.7 MB, s6 5.7 MB, systemd 12 MB." width="760">
+  <img src="docs/numbers-light.svg" alt="Start until SSH answers: bsys 487 ms, dinit 526 ms, runit 573 ms, BusyBox 598 ms, s6 647 ms, systemd 1.6 s, OpenRC 1.7 s. The same in a whole Debian 13: bsys 880 ms, systemd 3.0 s. Turn the machine off: bsys 126 ms, systemd 312 ms, OpenRC 1.0 s, dinit 1.1 s, runit 1.5 s, BusyBox 2.1 s, s6 3.1 s. Last of 200 services, after the kernel: BusyBox 87 ms, bsys 108 ms, dinit 149 ms, runit 296 ms, s6 959 ms, systemd 1.7 s, OpenRC 2.1 s. Memory with 20 services: runit 897 KB, BusyBox 1.5 MB, bsys 2.0 MB, s6 2.3 MB, dinit 2.8 MB, OpenRC 5.2 MB, systemd 15 MB. Size on disk: runit 330 KB, dinit 480 KB, BusyBox 2.4 MB, OpenRC 2.5 MB, bsys 2.8 MB, s6 5.7 MB, systemd 12 MB." width="760">
 </picture>
 
-Fastest or smallest in 26 of 63 tests, tied in 15, behind in 22. bsys is behind in memory and size on disk, and when it starts or stops 200 services. BusyBox makes no control groups and keeps no output of services. [All tests, and how they were measured](docs/inits.md); [the whole Debian](STATUS.md#numbers).
+Fastest or smallest in 24 of 63 tests, tied in 27, behind in 12. bsys is behind in memory, size on disk and stopping 200 services, and in some starts BusyBox has its last service up sooner. BusyBox makes no control groups and keeps no output of services. [All tests, and how they were measured](docs/numbers.md); [the whole Debian](STATUS.md#numbers).
 
 ## Folders
 

@@ -57,8 +57,10 @@ Median of 3 boots, ms from the kernel's start, before any change:
 
 ## Next
 
-1. Memory with few services: 2.2 MB against 1.5 of busybox and 0.9 of runit. First `bsys keep`: process 1's small program could do that job.
-2. The last service on a slow disk: 107 to 140 ms after the kernel against 54 of busybox.
-3. Starting and stopping all of 200 services: 72 and 13 ms against 41 and 9 of dinit.
-4. Stopping one: 3.4 to 4.4 ms against 2.3 to 2.9 of runit.
-5. The second set of inputs that is never looked at while tuning: Debian's own services with their real unit files.
+The rows that bsys lost in the round of all seven, the furthest behind first. Before the next tuning step comes the second set of inputs, which is never looked at while tuning: Debian's own services with their real unit files. It is overdue.
+
+1. Size on disk: 2.9 MB against 0.33 of runit.
+2. Memory: 2.1 MB with 20 services against 0.9 of runit, 3.1 with 200 against 1.5 of busybox. First `bsys keep`: process 1's small program could do that job.
+3. The last service on a slow disk: 107 ms after the kernel against 48 of busybox. On the very first start 74 against 43, with one processor 56 against 39.
+4. Stopping all of 200 services: 17 ms against 11 of dinit. The change that won 14 of 14 rounds by itself doesn't show in this round, where it was 13 ms before. That has to be understood first.
+5. SSH on the very first start: a tie by the spread, but the median is 367 ms after the kernel against 269 of busybox.

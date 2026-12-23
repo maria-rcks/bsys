@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make the README's picture and its sentences from docs/inits.md and STATUS.md, so that all three say the same.
+"""Make the README's picture and its sentences from docs/numbers.md and STATUS.md, so that all three say the same.
 
 usage: python3 bench/picture.py      after one of them has new numbers
 """
@@ -8,7 +8,7 @@ from races import races, words
 
 here = pathlib.Path(__file__).resolve().parent.parent
 tables = {}
-for part in (here / "docs/inits.md").read_text().split("\n\n"):
+for part in (here / "docs/numbers.md").read_text().split("\n\n"):
     lines = [[c.strip() for c in l.strip("|").split("|")] for l in part.splitlines() if l.startswith("|")]
     if len(lines) > 2 and lines[0][1] == "bsys":
         tables[lines[0][0]] = lines[0][1:], {l[0]: l[1:] for l in lines[2:]}

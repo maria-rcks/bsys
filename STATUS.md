@@ -33,7 +33,7 @@
 
 Medians, slowest in brackets, interleaved on the same machine.
 
-**As process 1, beside systemd, dinit, runit, s6, OpenRC and busybox:** [docs/inits.md](docs/inits.md) has all rows, also those that bsys loses.
+**As process 1, beside systemd, dinit, runit, s6, OpenRC and busybox:** [docs/numbers.md](docs/numbers.md) has all rows, also those that bsys loses.
 
 A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, SSH and T3 Code, 10 starts each in random order:
 
@@ -52,7 +52,7 @@ bsys uses its own start disk and network setup here, systemd those of Debian (`i
 | all lines of a quiet service | **2 ms** (2) | 7 ms (24) | 869 ms (883) | 64 ms (76) |
 | the last 10 lines | 2 ms (3) | 6 ms (8) | **1 ms** (1) | **1 ms** (1) |
 
-**Where others win:** busybox and runit need less memory and disk, and busybox starts 200 services about 10 ms sooner. It keeps no output and makes no control groups. dinit and runit start a crashed service again at once, while unit files ask for 100 ms.
+**Where others win:** busybox and runit need less memory and disk, and busybox has the last service up 5 to 60 ms sooner in some starts. dinit stops 200 services sooner. busybox keeps no output and makes no control groups. dinit and runit start a crashed service again at once, while unit files ask for 100 ms.
 
 **Not measured:** NixOS and a no-change sync (not built).
 
