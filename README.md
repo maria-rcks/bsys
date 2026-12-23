@@ -16,3 +16,7 @@ Today it boots a Debian 13 as process 1, reads systemd's unit files, and answers
 | `build/` | `build/build.sh` makes both programs in `out/`. Needs Blood 0.0.19, clang, lld and musl-dev |
 | `check/` | comparisons with systemd, and machines that are broken on purpose |
 | `bench/` | the measurements |
+
+## License
+
+[MIT](LICENSE)
