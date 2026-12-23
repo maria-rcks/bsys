@@ -76,6 +76,10 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
             let _ = Sys.c_setrlimit(l.what, low)
         }
     }
+    // A service that divides its share itself owns its group.
+    if u.delegate && who.uid != 0 && s.group.len() > 0 {
+        for f in ["", "/cgroup.procs", "/cgroup.subtree_control", "/cgroup.threads"] { let _ = Sys.c_chown(cstr("${s.group}$f").view_of(), who.uid, gid) }
+    }
     if u.oom_adjust is .Some(n) { let _ = poke("/proc/self/oom_score_adj", "$n") }
     if u.nice != 0 { let _ = try Sys.c_syscall(141, 0, 0, u.nice.to_i64().to_u64(), 0, 0) }
 
@@ -91,6 +95,7 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
         put(mut vars, "LOGNAME=${who.name}")
         if !who.shell.ends_with("/nologin") && !who.shell.ends_with("/false") { put(mut vars, "SHELL=${who.shell}") }
     }
+    if u.pam.len() > 0 && exists("/run/user/${who.uid}") { put(mut vars, "XDG_RUNTIME_DIR=/run/user/${who.uid}") }
     for d in u.folders {
         let made = make_folder(d, s, who, gid)
         if made.len() == 0 { return stop_with(233, "can't make the folder ${d.name}", 0) }

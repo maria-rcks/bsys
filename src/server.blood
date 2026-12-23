@@ -9,11 +9,12 @@ const KNOCK: u32 = 4
 const REPORT: u32 = 5
 const NOTIFY: u32 = 6
 const CALLER: u32 = 7
+const GROUPS: u32 = 8
 
 /// Somebody who asked for something and waits for the answer.
 pub struct Caller { fd: i32, text: std.bytes.Bytes, open: Vec<u64>, out: str, bad: bool, asked: bool }
 
-pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool }
+pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, listener: i32 }
 
 pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.Env } {
     let uid = Sys.c_getuid()
@@ -71,10 +72,11 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
     let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
-    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [] }
+    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, news: [] }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
-    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk") }
+    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, listener: -1 }
 
+    watch(ep, s.e.ino, GROUPS, 0)
     let _ = Sys.c_fcntl(3, 2, 1)
     let _ = Sys.c_fcntl(3, 4, O_NONBLOCK.to_i64())
     watch(ep, 3, EXITS, 0)
@@ -147,6 +149,16 @@ fn Server.start_logger(mut s: Server) needs { Sys, std.os.Libc } {
     let _ = replace_file("${s.e.run}/logger", "${s.logger}", 420, false)
 }
 
+/// Starts the part that speaks D-Bus, or finds the one that runs already.
+fn Server.start_bus(mut s: Server) needs { Sys, std.os.Libc } {
+    let old = number((read_text("${s.e.run}/bus") ?? "").trim()) ?? 0
+    if old > 1 && old < 1 << 30 && (read_text("/proc/$old/cmdline") ?? "").starts_with("bsys-bus") { s.bus = old.to_i32() } else {
+        s.bus = s.neighbour(["bsys-bus", "bus", s.e.run.clone()], [])
+        let _ = replace_file("${s.e.run}/bus", "${s.bus}", 420, false)
+    }
+    s.e.on_bus = s.bus > 0
+}
+
 /// Copies of all listening sockets stay open in a process that only sleeps. If the manager
 /// crashes, no connection is refused, and the next manager takes the sockets back from there.
 fn Server.keep_sockets(mut s: Server) needs { Sys, std.os.Libc } {
@@ -186,6 +198,7 @@ fn Server.restore(mut s: Server) -> bool needs { Sys, std.os.Libc, std.sys.Env }
         let sub = Sub.read(l[1]) ?? continue
         let i = s.e.id(l[0])
         s.e.ensure(i)
+        if s.e.u[i].kind == .Scope { s.e.u[i].load = .Loaded; if sub == .Running { let _ = Sys.c_inotify_add(s.e.ino, cstr("${l[7]}/cgroup.events").view_of(), 2) } }
         let n = numbers(l[3])
         let t = numbers(l[4])
         if n.len() < 7 || t.len() < 8 { continue }
@@ -286,17 +299,21 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             let _ = replace_file("${s.e.run}/disk", "", 420, false)
             if s.logger > 0 { let _ = send(s.logger, 12) }
         }
+        if s.boot && s.bus < 0 && !s.e.stopping && mono() >= s.bus_at && s.e.ids.lookup("dbus.service") is .Some(i) && s.e.active(i) == .Active { s.start_bus() }
         if s.e.wish.len() > 0 && s.ending.len() == 0 { let w = s.e.wish.clone(); s.end_all(w) }
         if s.ending.len() > 0 && s.finished() { return 0 }
         let now = mono()
         if s.e.sockets_changed && s.keep_at == 0 { s.keep_at = now + 50_000 }
         if s.keep_at > 0 && s.keep_at <= now { s.keep_sockets() }
         let next = s.e.next_deadline()
-        for t in [s.keep_at, s.end_by] { if t > 0 && (next == 0 || t < next) { next = t } }
+        for t in [s.keep_at, s.end_by, if s.bus < 0 { s.bus_at } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
         // A stop is over when a group is empty. Its last process may belong to somebody else.
         if s.e.killing.len() > 0 && (next == 0 || next > now + 20_000) { next = now + 20_000 }
         let ms: i32 = if next == 0 { -1 } else if next <= now { 0 } else { (std.num.min(next - now, 3600 * SEC) / 1000 + 1).to_i32() }
         s.e.save_all()
+        if s.e.news.len() > 0 {
+            for l in std.mem.replace(mut s.e.news, []) { if s.listener >= 0 && write(s.listener, l) != 0 { close(s.listener); s.listener = -1 } }
+        }
         let n = Sys.c_epoll_wait(s.e.ep, mut ev, 64, ms)
         for k in 0..std.num.max(n, 0).to_u64() {
             if k >= 64 { break }
@@ -317,6 +334,7 @@ fn Server.event(mut s: Server, kind: u32, id: u64) needs { Sys, std.os.Libc, std
         REPORT => if id < s.e.u.len() { s.e.reported(id) }
         NOTIFY => s.read_notes()
         CALLER => s.hear(id.to_i32())
+        GROUPS => { let b = std.bytes.Bytes.zeroed(4096); while read(s.e.ino, mut b.slice_mut(0, 4096)) > 0 {}; s.e.empty_ones() }
         _ => ()
     }
 }
@@ -332,6 +350,7 @@ fn Server.read_exits(mut s: Server) needs { Sys, std.os.Libc, std.sys.Env } {
             let pid = std.bytes.load_u32_le(b, k * 8).to_i32()
             let status = std.bytes.load_u32_le(b, k * 8 + 4).to_i32()
             if pid == s.logger { s.logger = -1; if !s.killed { s.start_logger() }; continue }
+            if pid == s.bus { s.bus = -1; s.e.on_bus = false; s.bus_at = mono() + 200_000; continue }
             if pid == s.keeper { s.keeper = -1; s.e.sockets_changed = true; continue }
             if pid > 0 { s.e.ended(pid, status) }
         }
@@ -433,6 +452,16 @@ fn Server.change(mut s: Server, k: u64, verb: str, args: Vec<str>) needs { Sys, 
     let wait = !has(args, "--no-block")
     if s.e.x.stale() { s.e.x = read_index(s.e.x.paths) }
     match verb {
+        "scope" => { let why = s.e.scope(args); s.callers[k].out = if why.len() == 0 { "0\nR done ${args[0]}\n" } else { "1\nE $why\n" }; return }
+        "events" => {
+            // This caller stays, and hears what changes.
+            close(s.listener)
+            s.listener = Sys.c_fcntl(s.callers[k].fd, 1030, 3)
+            let _ = Sys.c_fcntl(s.listener, 4, O_NONBLOCK.to_i64())
+            s.callers[k].out = "0\n"
+            return
+        }
+        "bus-name" => { if args.len() > 0 { s.e.bus_name(args[0]) }; s.callers[k].out = "0\n"; return }
         "daemon-reload" => { s.e.reload(); s.callers[k].out = "0\n"; return }
         "exit" | "poweroff" | "reboot" | "halt" | "kexec" => { s.callers[k].out = "0\n"; s.end_all(verb); return }
         "reset-failed" => {
@@ -599,8 +628,9 @@ fn Server.finished(mut s: Server) -> bool needs { Sys, std.os.Libc } {
     sleep_ms(20)
     if s.logger > 0 { let _ = send(s.logger, 15); sleep_ms(20) }
     if s.keeper > 0 { let _ = send(s.keeper, 9) }
+    if s.bus > 0 { let _ = send(s.bus, 9) }
     if s.boot { last_steps(s.ending) }
-    for n in ["state", "keeper", "logger", "control", "notify"] { let _ = unlink("${s.e.run}/$n") }
+    for n in ["state", "keeper", "logger", "bus", "control", "notify"] { let _ = unlink("${s.e.run}/$n") }
     true
 }
 

@@ -1,0 +1,348 @@
+/// `bsys bus`: what systemd says and hears on D-Bus, for logins and desktops. It holds no state of
+/// its own that matters: it asks the manager through the same door as `systemctl`.
+namespace bsys
+
+const NAME: str = "org.freedesktop.systemd1"
+const MANAGER: str = "org.freedesktop.systemd1.Manager"
+const TOP: str = "/org/freedesktop/systemd1"
+
+/// A request to the manager that isn't answered yet.
+priv struct Waiting { fd: i32, job: u32, unit: str, got: std.bytes.Bytes }
+
+priv struct Bus { fd: i32, run: str, serial: u32, job: u32, waits: Vec<Waiting>, file: i32, input: std.bytes.Bytes, later: Vec<Msg>, events: i32, heard: std.bytes.Bytes }
+
+pub fn bus(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let run = if args.len() > 0 { args[0].clone() } else { "/run/bsys" }
+    let fd: i32 = try { Sys.c_socket(1, 1 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+    let a = unix_address("/run/dbus/system_bus_socket")
+    if fd < 0 || !try { Sys.c_connect(fd, a.view_of(), a.len().to_u32())? == 0 } catch { std.os.Errno { .. } => false } { return 1 }
+    let digits = std.bytes.Bytes.new()
+    for c in std.bytes.of_str("${Sys.c_getuid()}") { digits.push_hex(c.to_u64(), 2, std.enc.Case.Lower) }
+    if write(fd, "\0AUTH EXTERNAL ${std.text.from_utf8_lossy(digits)}\r\n") != 0 || !bus_line(fd).starts_with("OK") { return 1 }
+    if write(fd, "NEGOTIATE_UNIX_FD\r\n") != 0 || bus_line(fd).len() == 0 || write(fd, "BEGIN\r\n") != 0 { return 1 }
+    let b = Bus { fd, run, serial: 0, job: 1000, waits: [], file: -1, input: std.bytes.Bytes.new(), later: [], events: -1, heard: std.bytes.Bytes.new() }
+    b.call("Hello", "", [])
+    let o = Out.new()
+    o.text(NAME)
+    o.u32(4)
+    b.call("RequestName", "su", o.b)
+    let m = Out.new()
+    m.text("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged'")
+    b.call("AddMatch", "s", m.b)
+    b.events = b.reach(["events"])
+    loop {
+        // What came while an earlier message was being answered.
+        while b.later.len() > 0 { let next = std.mem.replace(mut b.later, []); for m in next { b.hear(m) } }
+        // struct pollfd: the file, and what to wait for in the low half.
+        let set: Vec<u32> = [fd.to_u32(), 1]
+        set.push(b.events.to_u32())
+        set.push(1)
+        for w in b.waits { set.push(w.fd.to_u32()); set.push(1) }
+        let count = set.len() / 2
+        let _ = Sys.c_poll(mut set.view_of_mut(), count, -1)
+        if set[1] >> 16 != 0 {
+            if !b.fetch() { return 1 }
+        }
+        if b.events < 0 || set[3] >> 16 != 0 { b.changes() }
+        b.look_at_waits()
+        continue()
+    }
+}
+
+priv fn bus_line(fd: i32) -> str needs { Sys, std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    let one: [u8; 1] = [0]
+    while out.len() < 400 && read(fd, mut one) == 1 { if one[0] == '\n' { return std.text.from_utf8_lossy(out) }; out.push_byte(one[0]) }
+    ""
+}
+
+/// Reads what is there and puts whole messages into `later`. False when the bus is gone.
+fn Bus.fetch(mut b: Bus) -> bool needs { Sys, std.os.Libc } {
+    let part = std.bytes.Bytes.zeroed(65536)
+    let l = receive(b.fd, mut part) ?? return true
+    if l.len == 0 { return false }
+    if l.file >= 0 { close(b.file); b.file = l.file }
+    b.input.push_bytes(part.view_range(0, l.len))
+    while take_message(mut b.input) is .Some(m) {
+        if m.kind == 0 { return false }
+        b.later.push(m.clone())
+    }
+    true
+}
+
+fn Bus.send(mut b: Bus, kind: u8, answers: u32, to: str, path: str, iface: str, member: str, sig: str, body: [u8]) needs { Sys, std.os.Libc } {
+    b.serial = b.serial.wrapping_add(1)
+    if b.serial == 0 { b.serial = 1 }
+    let _ = write(b.fd, message(kind, b.serial, answers, to, path, iface, member, sig, body))
+}
+
+fn Bus.call(mut b: Bus, member: str, sig: str, body: [u8]) needs { Sys, std.os.Libc } { b.send(1, 0, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", member, sig, body) }
+fn Bus.answer(mut b: Bus, m: Msg, sig: str, o: Out) needs { Sys, std.os.Libc } { b.send(2, m.serial, m.sender, "", "", "", sig, o.b) }
+fn Bus.refuse(mut b: Bus, m: Msg, name: str, text: str) needs { Sys, std.os.Libc } {
+    let o = Out.new()
+    o.text(text)
+    b.send(3, m.serial, m.sender, "", "", name, "s", o.b)
+}
+
+/// Sends a request whose answer comes later, and answers the number of its job.
+fn Bus.begin(mut b: Bus, unit: str, words: Vec<str>) -> u32 needs { Sys, std.os.Libc } {
+    b.job = b.job.wrapping_add(1)
+    let fd = b.reach(words)
+    b.waits.push(Waiting { fd, job: b.job, unit: unit.clone(), got: std.bytes.Bytes.new() })
+    b.job
+}
+
+/// Sends words to the manager and leaves the connection open for the answer.
+fn Bus.reach(b: Bus, words: Vec<str>) -> i32 needs { Sys, std.os.Libc } {
+    let fd: i32 = try { Sys.c_socket(1, 1 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+    let a = unix_address("${b.run}/control")
+    if fd >= 0 && try { Sys.c_connect(fd, a.view_of(), a.len().to_u32())? == 0 } catch { std.os.Errno { .. } => false } {
+        let t = std.bytes.Bytes.new()
+        for w in words { t.push_str(w); t.push_byte(0) }
+        let _ = write(fd, t)
+        let _ = Sys.c_shutdown(fd, 1)
+    }
+    fd
+}
+
+/// Reads what changed, and tells the bus. A manager that crashed is asked again by the next one.
+fn Bus.changes(mut b: Bus) needs { Sys, std.os.Libc } {
+    let part = std.bytes.Bytes.zeroed(4096)
+    let n = if b.events >= 0 { read(b.events, mut part.slice_mut(0, 4096)) } else { 0 }
+    if n <= 0 {
+        close(b.events)
+        sleep_ms(50)
+        b.events = b.reach(["events"])
+        return
+    }
+    b.heard.push_bytes(part.view_range(0, n.to_u64()))
+    while std.bytes.find_byte(b.heard, 0, b.heard.len(), '\n') < b.heard.len() {
+        let e = std.bytes.find_byte(b.heard, 0, b.heard.len(), '\n')
+        let f = fields(std.text.from_utf8_lossy(b.heard.view_range(0, e)))
+        b.heard.consume(e + 1)
+        if f.len() != 2 { continue }
+        let path = path_of_unit(f[1])
+        let o = Out.new()
+        o.text("$NAME.Unit")
+        let a = o.open(8)
+        o.align(8)
+        o.text("ActiveState")
+        value(mut o, "s", f[0])
+        o.close(a)
+        o.texts([])
+        b.send(4, 0, "", path, "org.freedesktop.DBus.Properties", "PropertiesChanged", "sa{sv}as", o.b)
+        if f[0] == "inactive" || f[0] == "failed" {
+            let r = Out.new()
+            r.text(f[1])
+            r.text(path)
+            b.send(4, 0, "", TOP, MANAGER, "UnitRemoved", "so", r.b)
+        }
+    }
+}
+
+/// Tells the bus about jobs that are done.
+fn Bus.look_at_waits(mut b: Bus) needs { Sys, std.os.Libc } {
+    let k: u64 = 0
+    let part = std.bytes.Bytes.zeroed(4096)
+    while k < b.waits.len() {
+        let set: [u32; 2] = [b.waits[k].fd.to_u32(), 1]
+        if b.waits[k].fd >= 0 && Sys.c_poll(mut set, 1, 0) <= 0 { k += 1; continue }
+        let n = if b.waits[k].fd >= 0 { read(b.waits[k].fd, mut part.slice_mut(0, 4096)) } else { 0 }
+        if n > 0 { b.waits[k].got.push_bytes(part.view_range(0, n.to_u64())); continue }
+        let w = b.waits.swap_remove(k) ?? return
+        close(w.fd)
+        let text = std.text.from_utf8_lossy(w.got)
+        let how = if text.starts_with("0") { "done" } else { "failed" }
+        for l in text.split("\n") { let f = fields(l); if f.len() == 3 && f[0] == "R" && f[2] == w.unit { how = f[1].clone() } }
+        let o = Out.new()
+        o.u32(w.job)
+        o.text("$TOP/job/${w.job}")
+        o.text(w.unit)
+        o.text(how)
+        b.send(4, 0, "", TOP, MANAGER, "JobRemoved", "uoss", o.b)
+    }
+}
+
+fn Bus.unit(b: Bus, name: str) -> Option<Props> needs { Sys, std.os.Libc } {
+    let a = ask(b.run, "show", [name.clone()]) ?? return .None
+    let all = read_props(a.text)
+    if all.len() == 0 { .None } else { .Some(all[0].clone()) }
+}
+
+fn Bus.hear(mut b: Bus, m: Msg) needs { Sys, std.os.Libc, std.sys.Env } {
+    let s = Spot { at: 0 }
+    let d: [u8] = m.body
+    if m.kind == 4 {
+        // Somebody took a name: a `Type=dbus` service may be ready now.
+        if m.member == "NameOwnerChanged" && m.sig == "sss" {
+            let name = s.text(d) ?? ""
+            let _ = s.text(d)
+            if !name.starts_with(":") && (s.text(d) ?? "").len() > 0 { let _ = ask(b.run, "bus-name", [name]) }
+        }
+        // The bus itself asks for a service that somebody wants to talk to.
+        if m.member == "ActivationRequest" && m.sig.starts_with("s") && m.sender == "org.freedesktop.DBus" { let u = s.text(d) ?? return; let _ = b.begin(u, ["start", u.clone()]) }
+        return
+    }
+    if m.kind != 1 { return }
+    let o = Out.new()
+    if m.iface == "org.freedesktop.DBus.Peer" { b.answer(m, "", o); return }
+    if m.iface == "org.freedesktop.DBus.Properties" { b.property(m); return }
+    if m.iface == "org.freedesktop.DBus.Introspectable" { o.text("<node><interface name=\"$MANAGER\"/></node>"); b.answer(m, "s", o); return }
+    let unit = unit_of_path(m.path) ?? ""
+    match m.member {
+        "StartUnit" | "StopUnit" | "RestartUnit" | "TryRestartUnit" | "ReloadUnit" | "ReloadOrRestartUnit" | "ReloadOrTryRestartUnit" | "StartTransientUnit" | "Start" | "Stop" | "Restart" => {
+            // On the path of a unit the name is not said again.
+            let name = if unit.len() > 0 { unit.clone() } else { s.text(d) ?? "" }
+            let _ = s.text(d)
+            if !good_name(name) { b.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs", "Unit name $name is not valid."); return }
+            if !b.may(m) { b.refuse(m, "org.freedesktop.DBus.Error.AccessDenied", "Only root may do that."); return }
+            let words: Vec<str> = []
+            if m.member == "StartTransientUnit" {
+                let .Some(w) = b.transient(m, name, s) else { b.refuse(m, "org.freedesktop.DBus.Error.NotSupported", "bsys makes only scopes this way, not $name."); return }
+                words = move w
+            } else {
+                words.push(match m.member { "StartUnit" | "Start" => "start", "StopUnit" | "Stop" => "stop", "RestartUnit" | "Restart" => "restart", "TryRestartUnit" => "try-restart", "ReloadUnit" => "reload", "ReloadOrRestartUnit" => "reload-or-restart", _ => "try-reload-or-restart" })
+                words.push(name.clone())
+            }
+            let job = b.begin(name, words)
+            o.text("$TOP/job/$job")
+            b.answer(m, "o", o)
+        }
+        "GetUnit" | "LoadUnit" => {
+            let name = s.text(d) ?? ""
+            if m.member == "GetUnit" && (b.unit(name) is .Some(p) && (p.get("LoadState") == "not-found" || p.get("ActiveState") == "inactive") || !good_name(name)) { b.refuse(m, "$NAME.NoSuchUnit", "Unit $name not loaded."); return }
+            o.text(path_of_unit(name))
+            b.answer(m, "o", o)
+        }
+        "GetUnitByPID" => {
+            let u = unit_of(( s.u32(d) ?? 0).to_u64())
+            if u == "-" { b.refuse(m, "$NAME.NoUnitForPID", "That process belongs to no unit."); return }
+            o.text(path_of_unit(u))
+            b.answer(m, "o", o)
+        }
+        "GetUnitFileState" => { let f = facts(true, b.run); o.text(file_state(read_index(unit_paths(true, f)), f, s.text(d) ?? "")); b.answer(m, "s", o) }
+        "ListUnits" => {
+            let a = o.open(8)
+            for p in read_props(if ask(b.run, "show", []) is .Some(x) { x.text } else { "" }) {
+                o.align(8)
+                for k in ["Id", "Description", "LoadState", "ActiveState", "SubState"] { o.text(p.get(k)) }
+                o.text("")
+                o.text(path_of_unit(p.get("Id")))
+                o.u32(0)
+                o.text("")
+                o.text("/")
+            }
+            o.close(a)
+            b.answer(m, "a(ssssssouso)", o)
+        }
+        "Subscribe" | "Unsubscribe" | "Abandon" => b.answer(m, "", o)
+        "Reload" | "ResetFailedUnit" | "KillUnit" => {
+            if !b.may(m) { b.refuse(m, "org.freedesktop.DBus.Error.AccessDenied", "Only root may do that."); return }
+            let name = if m.member == "Reload" { "" } else { s.text(d) ?? "" }
+            if m.member == "Reload" { let _ = ask(b.run, "daemon-reload", []) }
+            else if m.member == "ResetFailedUnit" { let _ = ask(b.run, "reset-failed", [name]) }
+            else { let whom = s.text(d) ?? "all"; let sig = s.u32(d) ?? 15; let _ = ask(b.run, "kill", ["$sig", if whom == "main" || whom == "control" { whom } else { "all" }, name]) }
+            b.answer(m, "", o)
+        }
+        _ => b.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod", "bsys does not have ${m.member} yet.")
+    }
+}
+
+/// Whether the sender is root, by the word of the bus.
+fn Bus.may(mut b: Bus, m: Msg) -> bool needs { Sys, std.os.Libc } {
+    let o = Out.new()
+    o.text(m.sender)
+    b.call("GetConnectionUnixUser", "s", o.b)
+    let want = b.serial
+    for _ in 0..200 {
+        let set: [u32; 2] = [b.fd.to_u32(), 1]
+        if Sys.c_poll(mut set, 1, 2000) <= 0 || !b.fetch() { return false }
+        // The answer comes among other messages, which wait for their turn.
+        if b.later.find_index({ r => r.answers == want }) is .Some(k) {
+            let r = b.later.swap_remove(k) ?? return false
+            let s = Spot { at: 0 }
+            return r.kind == 2 && (s.u32(r.body) ?? 1) == 0
+        }
+    }
+    false
+}
+
+/// `StartTransientUnit` of a scope: processes that run already get a group of their own. logind
+/// makes one for each login.
+fn Bus.transient(mut b: Bus, m: Msg, name: str, at: Spot) -> Option<Vec<str>> needs { Sys, std.os.Libc } {
+    if kind_of(name) != .Scope || m.sig != "ssa(sv)a(sa(sv))" { return .None }
+    let s = at
+    let d: [u8] = m.body
+    let end = s.array(d, 8) ?? return .None
+    let slice = "system.slice"
+    let desc = name.clone()
+    let tasks = ""
+    let pids: Vec<str> = []
+    while s.at < end {
+        s.align(8)
+        if s.at >= end { break }
+        let key = s.text(d) ?? return .None
+        let sig = s.sig(d) ?? return .None
+        match key {
+            "Slice" if sig == "s" => slice = s.text(d) ?? return .None
+            "Description" if sig == "s" => desc = s.text(d) ?? return .None
+            "TasksMax" if sig == "t" => tasks = "${s.u64(d) ?? 0}"
+            "PIDs" if sig == "au" => { let e = s.array(d, 4) ?? return .None; while s.at < e { pids.push("${s.u32(d) ?? return .None}") } }
+            "PIDFDs" if sig == "ah" => {
+                let e = s.array(d, 4) ?? return .None
+                s.at = e
+                for l in (read_text("/proc/self/fdinfo/${b.file}") ?? "").split("\n") { if after(l, "Pid:") is .Some(p) { pids.push(p.trim()) } }
+                close(b.file)
+                b.file = -1
+            }
+            _ => if !s.skip(d, sig, 0, 0) { return .None }
+        }
+    }
+    let words: Vec<str> = ["scope", name.clone(), slice, desc, tasks]
+    words.append_move(move pids)
+    .Some(words)
+}
+
+fn Bus.property(mut b: Bus, m: Msg) needs { Sys, std.os.Libc, std.sys.Env } {
+    let s = Spot { at: 0 }
+    let iface = s.text(m.body) ?? ""
+    let one = if m.member == "Get" { s.text(m.body) ?? "" } else { "" }
+    if m.member != "Get" && m.member != "GetAll" { b.refuse(m, "org.freedesktop.DBus.Error.PropertyReadOnly", "bsys changes nothing this way."); return }
+    let all: Vec<(str, str, str)> = []
+    if unit_of_path(m.path) is .Some(u) {
+        let .Some(p) = b.unit(u) else { b.refuse(m, "$NAME.NoSuchUnit", "Unit $u not loaded."); return }
+        for k in ["Id", "Description", "LoadState", "ActiveState", "SubState", "FragmentPath", "Result", "StatusText", "ControlGroup", "Type"] { all.push((k.clone(), "s", p.get(k))) }
+        for k in ["MainPID", "ControlPID", "ExecMainPID", "NRestarts"] { all.push((k.clone(), "u", p.get(k))) }
+        for k in ["ActiveEnterTimestampMonotonic", "InactiveEnterTimestampMonotonic", "StateChangeTimestampMonotonic"] { all.push((k.clone(), "t", p.get(k))) }
+        for k in ["Names", "Requires", "Wants", "After", "Before"] { all.push((k.clone(), "as", p.get(k))) }
+        all.push(("NeedDaemonReload", "b", "0"))
+        all.push(("Job", "(uo)", ""))
+    } else if m.path == TOP {
+        let v = virtual_kind().1
+        for p in [("Version", "257 (bsys)"), ("Virtualization", if v == "none" { "" } else { v }), ("Architecture", "x86-64"), ("SystemState", "running"), ("ControlGroup", ""), ("Features", "")] { all.push((p.0.clone(), "s", p.1.clone())) }
+        all.push(("Environment", "as", ""))
+    }
+    let o = Out.new()
+    if m.member == "Get" {
+        for p in all { if p.0 == one { value(mut o, p.1, p.2); b.answer(m, "v", o); return } }
+        b.refuse(m, "org.freedesktop.DBus.Error.UnknownProperty", "bsys does not know the property $one of $iface.")
+        return
+    }
+    let a = o.open(8)
+    for p in all { o.align(8); o.text(p.0); value(mut o, p.1, p.2) }
+    o.close(a)
+    b.answer(m, "a{sv}", o)
+}
+
+/// One value with its type in front.
+priv fn value(mut o: Out, sig: str, v: str) {
+    o.sig(sig)
+    match sig {
+        "u" => o.u32((number(v) ?? 0).to_u32())
+        "t" => o.u64(number(v) ?? 0)
+        "b" => o.u32(if v == "1" { 1 } else { 0 })
+        "as" => o.texts(fields(v))
+        "(uo)" => { o.align(8); o.u32(0); o.text("/") }
+        _ => o.text(v)
+    }
+}

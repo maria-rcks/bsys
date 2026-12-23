@@ -1,5 +1,6 @@
-# Runs inside the test machine (check/vm.sh IMAGES bsys check/packages.sh 90). Debian's own packages
-# with services come, are configured again, and go, by apt, with their own maintainer scripts.
+# Runs inside the test machine: check/vm.sh IMAGES bsys check/packages.sh 90 "quiet pkg=redis-server:redis-server.service"
+# One of Debian's own packages with a service comes, is configured again, and goes, by apt, with its
+# own maintainer scripts. Several machines at once make it quick.
 is() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "BAD  $1: wanted '$3', got '$2'"; fi; }
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq || echo "BAD  no package lists"
@@ -17,11 +18,7 @@ try() { # PACKAGE UNIT
   is "$1: $2 is gone" "$(systemctl is-active "$2")" inactive
   grep -iE 'failed|error|warning: |not support|unknown|invalid|bsys' "/tmp/$1.txt" | sort | uniq -c | head -5
 }
-try redis-server redis-server.service
-try memcached memcached.service
-try at atd.service
-try postgresql-common postgresql.service
-try mariadb-server mariadb.service
-try haproxy haproxy.service
+p=$(grep -o 'pkg=[^ ]*' /proc/cmdline | cut -d= -f2)
+try "${p%%:*}" "${p##*:}"
 is "nothing failed" "$(systemctl list-units --failed --plain --no-legend | awk '{print $1}' | tr '\n' ' ')" ""
-echo "=== end"; systemctl poweroff
+echo "=== end"; sleep 0.5; systemctl poweroff

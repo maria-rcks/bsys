@@ -55,7 +55,9 @@ pub struct Engine {
     /// What a unit's SuccessAction= or FailureAction= asked for: "poweroff", "reboot" and so on.
     wish: str, unsaved: Vec<u64>, looked: u64
     /// Units of connections that are over.
-    spares: Vec<u64>
+    spares: Vec<u64>, ino: i32
+    /// Whether the part that listens on D-Bus runs, and can tell when a name appears.
+    on_bus: bool, news: Vec<str>
 }
 
 pub fn Active.word(a: Active) -> str {
@@ -182,6 +184,8 @@ fn Engine.set(mut e: Engine, i: u64, sub: Sub) needs { Sys, std.os.Libc } {
         e.r[i].changed = now
         if is_ == .Active && was != .Reloading { e.r[i].active_at = now }
         if was == .Active && is_ != .Reloading || was == .Reloading && is_ != .Active { e.r[i].active_end = now }
+        // logind follows its scopes and the users' own managers.
+        if e.on_bus && (e.u[i].kind == .Scope || e.u[i].name.starts_with("user@")) { e.news.push("${is_.word()} ${e.u[i].name}\n") }
         if is_ == .Inactive || is_ == .Failed { e.r[i].inactive_at = now }
         if was == .Inactive || was == .Failed { e.r[i].inactive_end = now }
     }
@@ -642,7 +646,7 @@ fn Engine.run_next(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env 
     if how == .Exec {
         e.r[i].report = ends[0]
         watch(e.ep, ends[0], 5, i)
-    } else if how == .Simple || how == .Idle || how == .Dbus { e.go(i, .StartPost) }
+    } else if how == .Simple || how == .Idle || how == .Dbus && !e.on_bus { e.go(i, .StartPost) }
 }
 
 fn Engine.start_facts(e: Engine, i: u64, sub: Sub) -> Start needs { Sys, std.os.Libc } {
@@ -725,6 +729,7 @@ fn Engine.end(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
             e.r[i].deadline = later(e.u[i].stop_timeout)
             if sub == .Running || sub == .Exited || sub == .Reload { e.go(i, .Stop) } else { e.kill_phase(i, .StopSigterm) }
         }
+        .Scope => { e.r[i].deadline = later(e.u[i].stop_timeout); e.kill_phase(i, .StopSigterm) }
         .Socket => { e.unlisten(i); e.set(i, .Dead); e.note(i, 6, "Closed ${e.u[i].description}."); e.settled(i) }
         _ => {
             e.r[i].due = 0
@@ -905,8 +910,8 @@ fn Engine.settled(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
 pub fn Engine.ended(mut e: Engine, pid: i32, status: i32) needs { Sys, std.os.Libc, std.sys.Env } {
     let key = pid.to_u64()
     let .Some(v) = e.pids.remove(key) else {
-        // A stray process of some unit. Services without a known main process end with their last one.
-        for i in 0..e.r.len() { if e.r[i].sub == .Running && e.r[i].main < 0 && !group_busy(e.r[i].group) { e.r[i].end_kind = 1; e.after_main(i) } }
+        // A stray process of some unit.
+        e.empty_ones()
         return
     }
     let i = v / 2
@@ -925,6 +930,42 @@ pub fn Engine.ended(mut e: Engine, pid: i32, status: i32) needs { Sys, std.os.Li
     // The news is out of the pipe now, so it is written down before anything is done with it.
     e.write_state(i)
     e.main_ended(i, kind, code)
+}
+
+/// Services without a known main process, and scopes, end with their last process.
+pub fn Engine.empty_ones(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
+    for i in 0..e.r.len() { if e.r[i].sub == .Running && e.r[i].main < 0 && !group_busy(e.r[i].group) { e.r[i].end_kind = 1; e.after_main(i) } }
+}
+
+/// Puts processes that run already into a unit of their own. Answers why not, or "".
+pub fn Engine.scope(mut e: Engine, args: Vec<str>) -> str needs { Sys, std.os.Libc } {
+    if args.len() < 5 || kind_of(args[0]) != .Scope || !good_name(args[0]) { return "A scope needs a name, a slice, a description and processes." }
+    let i = e.id(args[0])
+    if e.active(i) == .Active || e.active(i) == .Deactivating { return "Unit ${args[0]} is there already." }
+    e.r[i].loaded = true
+    e.u[i].load = .Loaded
+    e.u[i].slice = args[1].clone()
+    e.u[i].description = args[2].clone()
+    e.u[i].tasks_max = number(args[3]) ?? 0
+    e.r[i].group = e.g.make(e.u[i])
+    if e.r[i].group.len() == 0 { return "Control groups can't be made here." }
+    let any = false
+    for k in 4..args.len() { if poke("${e.r[i].group}/cgroup.procs", args[k]) == 0 { any = true } }
+    if !any { group_remove(e.r[i].group); return "None of its processes is there." }
+    // Its processes have parents of their own, so the kernel has to say when the last one is gone.
+    let _ = Sys.c_inotify_add(e.ino, cstr("${e.r[i].group}/cgroup.events").view_of(), 2)
+    e.r[i].result = .Success
+    e.r[i].asked_stop = false
+    e.r[i].main = -1
+    e.r[i].end_kind = 0
+    e.set(i, .Running)
+    e.note(i, 6, "Started ${args[2]}.")
+    ""
+}
+
+/// A name appeared on the bus: a `Type=dbus` service that waits for it is up.
+pub fn Engine.bus_name(mut e: Engine, name: str) needs { Sys, std.os.Libc, std.sys.Env } {
+    for i in 0..e.u.len() { if e.r[i].sub == .Start && e.u[i].how == .Dbus && e.u[i].bus_name == name { e.go(i, .StartPost) } }
 }
 
 priv fn verdict(kind: i32, code: i32, ok: Vec<str>, clean: bool) -> Result {

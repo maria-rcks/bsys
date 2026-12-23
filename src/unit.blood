@@ -48,7 +48,7 @@ pub struct Unit {
     notify_from: str = "", sockets: Vec<str> = []
     kill_mode: KillMode = .Group, kill_signal: i32 = 15, final_signal: i32 = 9, send_hup: bool = false, send_kill: bool = true, reload_signal: i32 = 1
     // How a program runs
-    user: str = "", group: str = "", groups: Vec<str> = [], dynamic_user: bool = false, work_dir: str = "", work_dir_may_miss: bool = false, root_dir: str = ""
+    user: str = "", group: str = "", pam: str = "", groups: Vec<str> = [], dynamic_user: bool = false, work_dir: str = "", work_dir_may_miss: bool = false, root_dir: str = ""
     env: Vec<str> = [], env_files: Vec<str> = [], pass_env: Vec<str> = [], unset_env: Vec<str> = []
     umask: u32 = 18, nice: i32 = 0, oom_adjust: Option<i32> = .None, limits: Vec<Limit> = []
     folders: Vec<Folder> = [], keep_run_dir: bool = false
@@ -529,6 +529,8 @@ priv fn program_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool
     }
     match key {
         "User" => u.user = expand(v, n, fr, f)
+        // Said in `status` too: bsys sets the user's folder, but runs no other PAM module.
+        "PAMName" => { u.pam = v.clone(); u.not_applied.push("PAMName") }
         "Group" => u.group = expand(v, n, fr, f)
         "SupplementaryGroups" => words(mut u.groups, v, n, f)
         "DynamicUser" => flag(mut u.dynamic_user, v)

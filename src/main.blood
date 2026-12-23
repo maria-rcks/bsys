@@ -28,6 +28,7 @@ priv fn run(c: Call) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         "manager" => manager(c.args)
         "log" => logger(c.args)
         "keep" => keep()
+        "bus" => bus(c.args)
         "--help" | "-h" | "help" => { say(HELP); 0 }
         _ => { complain("bsys: there is no `${c.verb}`. See `bsys --help`."); 2 }
     }

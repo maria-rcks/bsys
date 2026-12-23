@@ -69,4 +69,4 @@ timeout 10 systemctl start talk.service; sleep 0.5; is "also one that logs" "$(s
 systemctl stop talk.service
 
 is "nothing else failed" "$(systemctl list-units --failed --plain --no-legend | awk '{print $1}' | sort | tr '\n' ' ')" "hog.service "
-echo "=== end"; systemctl poweroff
+echo "=== end"; sleep 0.5; systemctl poweroff

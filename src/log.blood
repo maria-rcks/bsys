@@ -149,7 +149,7 @@ priv fn read_fd(fd: i32) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
 }
 
 /// The service a process belongs to, by its control group; "-" for others.
-priv fn unit_of(pid: u64) -> str needs { Sys, std.os.Libc } {
+pub fn unit_of(pid: u64) -> str needs { Sys, std.os.Libc } {
     for l in (read_text("/proc/$pid/cgroup") ?? "").split("\n") {
         let .Some(p) = after(l, "0::") else { continue }
         let parts = p.split("/")

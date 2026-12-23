@@ -1,0 +1,246 @@
+/// D-Bus messages: reading them with every length checked, and writing them.
+namespace bsys
+
+pub struct Msg { kind: u8, serial: u32, answers: u32, path: str, iface: str, member: str, sender: str, sig: str, body: std.bytes.Bytes }
+
+/// A place in the body of a message. Every read answers `None` past the end.
+@derive(Copy)
+pub struct Spot { at: u64 }
+
+fn Spot.align(mut s: Spot, n: u64) { s.at = (s.at + n - 1) / n * n }
+
+pub fn Spot.u32(mut s: Spot, d: [u8]) -> Option<u32> {
+    s.align(4)
+    if s.at + 4 > d.len() { return .None }
+    s.at += 4
+    .Some(std.bytes.load_u32_le(d, s.at - 4))
+}
+
+pub fn Spot.u64(mut s: Spot, d: [u8]) -> Option<u64> {
+    s.align(8)
+    if s.at + 8 > d.len() { return .None }
+    s.at += 8
+    .Some(std.bytes.load_u64_le(d, s.at - 8))
+}
+
+pub fn Spot.text(mut s: Spot, d: [u8]) -> Option<str> {
+    let n = (s.u32(d) ?? return .None).to_u64()
+    if n > d.len() || s.at + n + 1 > d.len() { return .None }
+    let t = std.text.from_utf8_lossy(d[s.at..s.at + n])
+    s.at += n + 1
+    .Some(t)
+}
+
+pub fn Spot.sig(mut s: Spot, d: [u8]) -> Option<str> {
+    if s.at >= d.len() { return .None }
+    let n = d[s.at].to_u64()
+    if s.at + n + 2 > d.len() { return .None }
+    let t = std.text.from_utf8_lossy(d[s.at + 1..s.at + 1 + n])
+    s.at += n + 2
+    .Some(t)
+}
+
+/// The start of an array: where it ends. Its elements begin at a multiple of `size`.
+pub fn Spot.array(mut s: Spot, d: [u8], size_: u64) -> Option<u64> {
+    let n = (s.u32(d) ?? return .None).to_u64()
+    s.align(size_)
+    if n > d.len() || s.at + n > d.len() { return .None }
+    .Some(s.at + n)
+}
+
+priv fn width(c: u8) -> u64 { match c { 'y' | 'g' | 'v' => 1, 'n' | 'q' => 2, 'x' | 't' | 'd' | '(' | '{' => 8, _ => 4 } }
+
+/// Where one complete type ends in a signature.
+priv fn type_end(sig: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i < sig.len() && sig[i] == 'a' { i += 1 }
+    if i >= sig.len() { return .None }
+    if sig[i] != '(' && sig[i] != '{' { return .Some(i + 1) }
+    let depth: u64 = 0
+    while i < sig.len() {
+        if sig[i] == '(' || sig[i] == '{' { depth += 1 }
+        if sig[i] == ')' || sig[i] == '}' { depth -= 1; if depth == 0 { return .Some(i + 1) } }
+        i += 1
+    }
+    .None
+}
+
+/// Passes over one value of the type that begins at `k` in `sig`.
+pub fn Spot.skip(mut s: Spot, d: [u8], sig: [u8], k: u64, deep: u64) -> bool {
+    if deep > 32 || k >= sig.len() { return false }
+    let c = sig[k]
+    match c {
+        's' | 'o' => return s.text(d) is .Some(_)
+        'g' => return s.sig(d) is .Some(_)
+        'v' => { let inner = s.sig(d) ?? return false; return s.skip(d, inner, 0, deep + 1) }
+        'a' => {
+            if k + 1 >= sig.len() { return false }
+            let end = s.array(d, width(sig[k + 1])) ?? return false
+            s.at = end
+            return true
+        }
+        '(' | '{' => {
+            s.align(8)
+            let i = k + 1
+            while i < sig.len() && sig[i] != ')' && sig[i] != '}' {
+                if !s.skip(d, sig, i, deep + 1) { return false }
+                i = type_end(sig, i) ?? return false
+            }
+            return true
+        }
+        _ => {
+            let n = width(c)
+            if c == 'y' { s.at += 1 } else { s.align(n); s.at += n }
+            return s.at <= d.len()
+        }
+    }
+}
+
+/// Takes one whole message from the front of `b`. `None` when there isn't a whole one yet; an empty
+/// message of kind 0 when what is there can't be a message.
+pub fn take_message(mut b: std.bytes.Bytes) -> Option<Msg> {
+    let bad = Msg { kind: 0, serial: 0, answers: 0, path: "", iface: "", member: "", sender: "", sig: "", body: std.bytes.Bytes.new() }
+    if b.len() < 16 { return .None }
+    let body = std.bytes.load_u32_le(b, 4).to_u64()
+    let fields_ = std.bytes.load_u32_le(b, 12).to_u64()
+    if b.byte(0) != 'l' || body > 1 << 27 || fields_ > 1 << 26 { return .Some(bad) }
+    let head = (16 + fields_ + 7) / 8 * 8
+    if b.len() < head + body { return .None }
+    let m = Msg { kind: b.byte(1), serial: std.bytes.load_u32_le(b, 8), answers: 0, path: "", iface: "", member: "", sender: "", sig: "", body: std.bytes.Bytes.new() }
+    let d: [u8] = b.view_range(0, 16 + fields_)
+    let s = Spot { at: 16 }
+    let ok = true
+    while s.at < d.len() {
+        s.align(8)
+        if s.at >= d.len() { break }
+        let code = d[s.at]
+        s.at += 1
+        let sig = s.sig(d) ?? { ok = false; break }
+        match code {
+            1 | 2 | 3 | 7 if sig == "s" || sig == "o" => {
+                let t = s.text(d) ?? { ok = false; break }
+                match code { 1 => m.path = move t, 2 => m.iface = move t, 3 => m.member = move t, _ => m.sender = move t }
+            }
+            5 if sig == "u" => m.answers = s.u32(d) ?? 0
+            8 if sig == "g" => m.sig = s.sig(d) ?? ""
+            _ => if !s.skip(d, sig, 0, 0) { ok = false; break }
+        }
+    }
+    if ok { m.body.push_bytes(b.view_range(head, head + body)) }
+    b.consume(head + body)
+    .Some(if ok { m } else { bad })
+}
+
+/// Builds a body.
+pub struct Out { b: std.bytes.Bytes }
+
+pub fn Out.new() -> Out { Out { b: std.bytes.Bytes.new() } }
+pub fn Out.align(mut o: Out, n: u64) { while o.b.len() % n != 0 { o.b.push_byte(0) } }
+pub fn Out.u32(mut o: Out, v: u32) { o.align(4); o.b.push_u32_le(v) }
+pub fn Out.u64(mut o: Out, v: u64) { o.align(8); o.b.push_u64_le(v) }
+pub fn Out.text(mut o: Out, s: str) { o.u32(s.len().to_u32()); o.b.push_str(s); o.b.push_byte(0) }
+pub fn Out.sig(mut o: Out, s: str) { o.b.push_byte(s.len().to_u8()); o.b.push_str(s); o.b.push_byte(0) }
+
+/// Begins an array and answers the place of its length; `Out.close` fills that in.
+pub fn Out.open(mut o: Out, size_: u64) -> (u64, u64) {
+    o.u32(0)
+    let at = o.b.len() - 4
+    o.align(size_)
+    (at, o.b.len())
+}
+pub fn Out.close(mut o: Out, a: (u64, u64)) { let n = (o.b.len() - a.1).to_u32(); o.b.put_u32_le(a.0, n) }
+
+pub fn Out.texts(mut o: Out, list: Vec<str>) {
+    let a = o.open(4)
+    for s in list { o.text(s) }
+    o.close(a)
+}
+
+/// A whole message. `kind`: 1 call, 2 answer, 3 error, 4 signal. For errors `member` is the name.
+pub fn message(kind: u8, serial: u32, answers: u32, to: str, path: str, iface: str, member: str, sig: str, body: [u8]) -> std.bytes.Bytes {
+    let o = Out.new()
+    o.b.push_byte('l')
+    o.b.push_byte(kind)
+    o.b.push_byte(0)
+    o.b.push_byte(1)
+    o.b.push_u32_le(body.len().to_u32())
+    o.b.push_u32_le(serial)
+    let a = o.open(8)
+    let codes: [u64; 5] = [1, 2, if kind == 3 { 4 } else { 3 }, 6, 8]
+    let vals: [str; 5] = [path.clone(), iface.clone(), member.clone(), to.clone(), sig.clone()]
+    for i in 0..5 {
+        if vals[i].len() == 0 { continue }
+        o.align(8)
+        o.b.push_byte(codes[i].to_u8())
+        o.sig(if i == 0 { "o" } else if i == 4 { "g" } else { "s" })
+        if i == 4 { o.sig(vals[i]) } else { o.text(vals[i]) }
+    }
+    if answers > 0 { o.align(8); o.b.push_byte(5); o.sig("u"); o.u32(answers) }
+    o.close(a)
+    o.align(8)
+    o.b.push_bytes(body)
+    move o.b
+}
+
+/// A unit's name as a part of an object path: letters and digits stay, the rest is `_2e` and so on.
+pub fn path_of_unit(name: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("/org/freedesktop/systemd1/unit/")
+    let d: [u8] = name
+    for i in 0..d.len() {
+        if std.text.is_ascii_alpha(d[i]) || std.text.is_ascii_digit(d[i]) && i > 0 { b.push_byte(d[i]) } else { b.push_byte('_'); b.push_hex(d[i].to_u64(), 2, std.enc.Case.Lower) }
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn unit_of_path(path: str) -> Option<str> {
+    let p = after(path, "/org/freedesktop/systemd1/unit/") ?? return .None
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = p
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '_' && i + 2 < d.len() && hex(d[i + 1]) is .Some(h) && hex(d[i + 2]) is .Some(l) { out.push_byte((h * 16 + l).to_u8()); i += 3 } else { out.push_byte(d[i]); i += 1 }
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+test "messages go out and come back" {
+    let o = Out.new()
+    o.text("ssh.service")
+    o.u32(7)
+    let b = message(1, 5, 0, "org.a", "/x", "org.i", "Do", "su", o.b)
+    let two = b.clone()
+    two.push_bytes(b)
+    let m = take_message(mut two) ?? return
+    assert m.kind == 1 && m.serial == 5 && m.path == "/x" && m.iface == "org.i" && m.member == "Do" && m.sig == "su" && two.len() == b.len()
+    let s = Spot { at: 0 }
+    assert (s.text(m.body) ?? "") == "ssh.service" && (s.u32(m.body) ?? 0) == 7 && s.u32(m.body) is .None
+    let part = std.bytes.Bytes.new()
+    part.push_bytes(b.view_range(0, b.len() - 1))
+    assert take_message(mut part) is .None
+}
+
+test "broken messages are refused, never read past their end" {
+    let o = Out.new()
+    let a = o.open(8)
+    o.align(8)
+    o.text("Slice")
+    o.sig("s")
+    o.text("user.slice")
+    o.close(a)
+    let good = message(1, 5, 0, "org.a", "/x", "org.i", "Do", "a(sv)", o.b)
+    let seed: u64 = 88172645463325252
+    for _ in 0..20000 {
+        let b = good.clone()
+        for _ in 0..3 {
+            seed = seed ^ seed << 13
+            seed = seed ^ seed >> 7
+            seed = seed ^ seed << 17
+            b.set(seed % b.len(), (seed >> 32 & 255).to_u8())
+        }
+        let m = take_message(mut b) ?? continue
+        let s = Spot { at: 0 }
+        let _ = s.skip(m.body, m.sig, 0, 0)
+    }
+    assert unit_of_path(path_of_unit("user@1000.service")) == .Some("user@1000.service")
+}

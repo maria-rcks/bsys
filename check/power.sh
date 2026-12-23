@@ -10,7 +10,7 @@ E
 cat > "$work/look.sh" <<'E'
 junk=$(cat /var/log/bsys/*.log | grep -avE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{15}Z [0-7] ' | cut -c1-60 | tr '\n\0' '|0')
 echo "LEFT $(systemctl is-active nginx cron ssh | tr '\n' ' ')boots $(journalctl --list-boots | wc -l), broken log lines: '$junk'"
-systemctl poweroff
+sleep 0.5; systemctl poweroff
 E
 
 vm() { # FOLDER STEP SECONDS
