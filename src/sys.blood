@@ -257,7 +257,7 @@ pub fn list(path: str) -> Vec<str> needs { Sys, std.os.Libc } {
 
 /// What somebody asks about a file: kind and permissions, size, change time, owner, inode.
 @derive(Copy)
-pub struct Info { mode: u32, size: u64, mtime_ns: u64, uid: u32, gid: u32, ino: u64, dev: u64 }
+pub struct Info { mode: u32, size: u64, mtime_ns: u64, uid: u32, gid: u32, ino: u64, dev: u64, links: u64 }
 
 pub fn Info.is_dir(i: Info) -> bool { i.mode & 0xf000 == 0x4000 }
 pub fn Info.is_file(i: Info) -> bool { i.mode & 0xf000 == 0x8000 }
@@ -266,7 +266,7 @@ pub fn Info.is_link(i: Info) -> bool { i.mode & 0xf000 == 0xa000 }
 priv fn info_of(st: std.sys.CStat) -> Info {
     let own = st.words[3].to_u64()
     let mt = st.words[11].to_u64().wrapping_mul(NSEC).wrapping_add(st.words[12].to_u64())
-    Info { mode: (own & 0xffff_ffff).to_u32(), uid: (own >> 32).to_u32(), gid: (st.words[4].to_u64() & 0xffff_ffff).to_u32(), size: st.words[6].to_u64(), mtime_ns: mt, ino: st.words[1].to_u64(), dev: st.words[0].to_u64() }
+    Info { mode: (own & 0xffff_ffff).to_u32(), uid: (own >> 32).to_u32(), gid: (st.words[4].to_u64() & 0xffff_ffff).to_u32(), size: st.words[6].to_u64(), mtime_ns: mt, ino: st.words[1].to_u64(), dev: st.words[0].to_u64(), links: st.words[2].to_u64() }
 }
 
 pub fn info(path: str) -> Option<Info> needs { Sys } {

@@ -71,7 +71,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
     let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
-    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "" }
+    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0 }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
     let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk") }
 
@@ -240,6 +240,8 @@ fn Server.restore(mut s: Server) -> bool needs { Sys, std.os.Libc, std.sys.Env }
             // It crashed between two steps of a start: that start begins again.
             if s.e.r[i].due == 0 { for p in group_pids(s.e.r[i].group) { let _ = send(p, 9) }; s.e.set(i, .Dead); s.e.r[i].job = .Start; s.e.r[i].began = false }
         }
+        // It ended, and the manager crashed before it did something about that.
+        if s.e.r[i].main < 0 && s.e.r[i].end_kind > 0 && (sub == .Running || sub == .Reload || sub == .Start && s.e.u[i].how != .Oneshot && s.e.u[i].how != .Forking) { s.e.main_ended(i, s.e.r[i].end_kind, s.e.r[i].end_code); continue }
         if idle && (sub == .Stop || sub == .StopPost) { s.e.kill_phase(i, if sub == .Stop { .StopSigterm } else { .FinalSigterm }) }
         if s.e.r[i].job != .Idle { s.e.queue.push(i) }
     }
@@ -281,8 +283,9 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         let next = s.e.next_deadline()
         for t in [s.keep_at, s.end_by] { if t > 0 && (next == 0 || t < next) { next = t } }
         // A stop is over when a group is empty. Its last process may belong to somebody else.
-        if s.e.killing.len() > 0 && (next == 0 || next > now + 50_000) { next = now + 50_000 }
+        if s.e.killing.len() > 0 && (next == 0 || next > now + 20_000) { next = now + 20_000 }
         let ms: i32 = if next == 0 { -1 } else if next <= now { 0 } else { (std.num.min(next - now, 3600 * SEC) / 1000 + 1).to_i32() }
+        s.e.save_all()
         let n = Sys.c_epoll_wait(s.e.ep, mut ev, 64, ms)
         for k in 0..std.num.max(n, 0).to_u64() {
             if k >= 64 { break }

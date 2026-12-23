@@ -1,27 +1,35 @@
 namespace bsys
 
+/// One program with many names: `systemctl` and `journalctl` are links to it.
 pub fn main() -> u8 {
-    provide { Sys, std.os.Libc, std.sys.SystemEnv } { start() }
+    let c = provide { std.sys.SystemEnv } { words_given() }
+    // What only asks may use all processors. What runs the machine stays a single thread.
+    if c.verb == "systemctl" || c.verb == "journalctl" {
+        provide { Sys, std.os.Libc, std.sys.SystemEnv, std.tasks.PoolTasks } { if c.verb == "systemctl" { systemctl(c.args) } else { journalctl(c.args) } }
+    } else {
+        provide { Sys, std.os.Libc, std.sys.SystemEnv } { run(c) }
+    }
 }
 
-/// One program with many names: `systemctl` and `journalctl` are links to it.
-priv fn start() -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+priv struct Call { verb: str, args: Vec<str> }
+
+priv fn words_given() -> Call needs { std.sys.Env } {
     let args: Vec<str> = []
     while std.os.arg_bytes(args.len()) is .Some(w) { args.push(std.text.from_utf8_lossy(w)) }
     let me = if std.os.argv0_bytes() is .Some(w) { base_of(std.text.from_utf8_lossy(w)) } else { "bsys" }
-    let verb = me.clone()
-    if me != "systemctl" && me != "journalctl" {
-        if args.len() == 0 { say(HELP); return 0 }
-        verb = args[0].clone()
-        args = args.slice(1, args.len())
-    }
-    match verb {
-        "manager" => manager(args)
-        "systemctl" => systemctl(args)
-        "journalctl" => journalctl(args)
-        "log" => logger(args)
+    if me == "systemctl" || me == "journalctl" { return Call { verb: me, args } }
+    if args.len() == 0 { return Call { verb: "--help", args } }
+    let verb = args[0].clone()
+    Call { verb, args: args.slice(1, args.len()) }
+}
+
+priv fn run(c: Call) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    match c.verb {
+        "manager" => manager(c.args)
+        "log" => logger(c.args)
         "keep" => keep()
-        _ => { complain("bsys: there is no `$verb`. See `bsys --help`."); 2 }
+        "--help" | "-h" | "help" => { say(HELP); 0 }
+        _ => { complain("bsys: there is no `${c.verb}`. See `bsys --help`."); 2 }
     }
 }
 

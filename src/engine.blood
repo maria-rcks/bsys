@@ -24,7 +24,7 @@ pub struct Run {
     job: Job = .Idle, began: bool = false, asked_stop: bool = false, skipped: str = ""
     /// How the main process ended: 0 not yet, 1 by itself, 2 by a signal, 3 with a core dump.
     end_kind: i32 = 0, end_code: i32 = 0, last_main: i32 = 0
-    deadline: u64 = 0, watch_at: u64 = 0, ready: bool = false
+    dirty: bool = false, deadline: u64 = 0, watch_at: u64 = 0, ready: bool = false
     changed: u64 = 0, active_at: u64 = 0, active_end: u64 = 0, inactive_at: u64 = 0, inactive_end: u64 = 0
     restarts: u64 = 0, starts: Vec<u64> = [], text: str = "", group: str = "", report: i32 = -1, slot: u64 = 18446744073709551615
     // Sockets, timers and paths
@@ -51,7 +51,7 @@ pub struct Engine {
     pids: Map<u64, u64>
     queue: Vec<u64>, done: Vec<Done>, killing: Vec<u64>, ep: i32, log: i32, state: i32, slots: u64, sockets_changed: bool, stopping: bool
     /// What a unit's SuccessAction= or FailureAction= asked for: "poweroff", "reboot" and so on.
-    wish: str
+    wish: str, unsaved: Vec<u64>, looked: u64
 }
 
 pub fn Active.word(a: Active) -> str {
@@ -184,9 +184,22 @@ fn Engine.set(mut e: Engine, i: u64, sub: Sub) needs { Sys, std.os.Libc } {
     e.save(i)
 }
 
+/// Notes that a unit's state is to be written. That happens once per round of the event loop, and
+/// at once when a process was started.
+pub fn Engine.save(mut e: Engine, i: u64) {
+    if e.r[i].dirty { return }
+    e.r[i].dirty = true
+    e.unsaved.push(i)
+}
+
+pub fn Engine.save_all(mut e: Engine) needs { Sys, std.os.Libc } {
+    if e.unsaved.len() == 0 { return }
+    for i in std.mem.replace(mut e.unsaved, []) { e.r[i].dirty = false; e.write_state(i) }
+}
+
 /// Writes a unit's state where the next manager finds it, should this one crash. One small write
 /// into memory, at the unit's own place.
-pub fn Engine.save(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+fn Engine.write_state(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
     if e.state < 0 { return }
     if e.r[i].slot == std.u64.MAX {
         e.r[i].slot = e.slots
@@ -502,6 +515,13 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
             e.r[i].text = ""
             e.r[i].ready = false
             e.r[i].group = e.g.make(e.u[i])
+            // A group with processes in it already: an earlier life of this unit, or a start that a
+            // crash of the manager cut off. Two of them must never run at once.
+            if e.g.old && group_busy(e.r[i].group) {
+                e.note(i, 4, "Processes of an earlier start were still there. Ending them.")
+                let _ = poke("${e.r[i].group}/cgroup.kill", "1")
+                for _ in 0..200 { if !group_busy(e.r[i].group) { break }; sleep_ms(1) }
+            }
             e.r[i].deadline = later(e.u[i].start_timeout)
             if e.u[i].start_pre.len() > 0 || e.u[i].how != .Simple { e.note(i, 6, "Starting ${e.u[i].description}...") }
             e.go(i, .Condition)
@@ -613,7 +633,7 @@ fn Engine.run_next(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env 
     let is_main = sub == .Start && how != .Forking
     e.pids.insert(pid.to_u64(), i * 2 + (if is_main { 0 } else { 1 }))
     if is_main { e.r[i].main = pid; e.r[i].last_main = pid } else { e.r[i].control = pid }
-    e.save(i)
+    e.write_state(i)
     if !first { return }
     if how == .Exec {
         e.r[i].report = ends[0]
@@ -621,7 +641,7 @@ fn Engine.run_next(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env 
     } else if how == .Simple || how == .Idle || how == .Dbus { e.go(i, .StartPost) }
 }
 
-fn Engine.start_facts(e: Engine, i: u64, sub: Sub) -> Start {
+fn Engine.start_facts(e: Engine, i: u64, sub: Sub) -> Start needs { Sys, std.os.Libc } {
     let _ = try Sys.c_mkfifo(cstr("${e.run}/log/${e.u[i].name}").view_of(), 384)
     let vars: Vec<str> = []
     if e.r[i].main > 0 { vars.push("MAINPID=${e.r[i].main}") }
@@ -715,7 +735,8 @@ fn Engine.end(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
 fn Engine.kill_phase(mut e: Engine, i: u64, sub: Sub) needs { Sys, std.os.Libc, std.sys.Env } {
     let mode = e.u[i].kill_mode
     let hard = sub == .StopSigkill || sub == .FinalSigkill
-    let sig = if hard { e.u[i].final_signal } else { e.u[i].kill_signal }
+    // One that stopped saying it is alive leaves a core dump behind, if it can.
+    let sig = if hard { e.u[i].final_signal } else if e.r[i].result == .Watchdog && sub == .StopSigterm { 6 } else { e.u[i].kill_signal }
     e.set(i, sub)
     let left = e.members(i)
     let main = e.r[i].main
@@ -762,15 +783,17 @@ fn Engine.killed(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } 
 
 /// Looks again at the units that wait for processes to go.
 pub fn Engine.look_at_killing(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
-    for i in e.killing.clone() {
-        if e.still(i) {
-            // Only the main process got the first signal; the others follow once it is gone.
-            if e.u[i].kill_mode == .Mixed && e.r[i].main < 0 && e.r[i].control < 0 {
-                for p in group_pids(e.r[i].group) { let _ = send(p, e.u[i].final_signal) }
-            }
-            continue
-        }
-        e.killed(i)
+    let now = mono()
+    if now - e.looked < 20_000 { return }
+    e.looked = now
+    for i in e.killing.clone() { e.look_at(i) }
+}
+
+fn Engine.look_at(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    if !e.still(i) { e.killed(i); return }
+    // Only the main process got the first signal; the others follow once it is gone.
+    if e.u[i].kill_mode == .Mixed && e.r[i].main < 0 && e.r[i].control < 0 {
+        for p in group_pids(e.r[i].group) { let _ = send(p, e.u[i].final_signal) }
     }
 }
 
@@ -887,6 +910,8 @@ pub fn Engine.ended(mut e: Engine, pid: i32, status: i32) needs { Sys, std.os.Li
     e.r[i].main = -1
     e.r[i].end_kind = kind
     e.r[i].end_code = code
+    // The news is out of the pipe now, so it is written down before anything is done with it.
+    e.write_state(i)
     e.main_ended(i, kind, code)
 }
 
@@ -922,7 +947,7 @@ fn Engine.main_ended(mut e: Engine, i: u64, kind: i32, code: i32) needs { Sys, s
             e.kill_phase(i, .StopSigterm)
         }
         .Running | .Reload => e.after_main(i)
-        .StopSigterm | .StopSigkill | .FinalSigterm | .FinalSigkill => e.look_at_killing()
+        .StopSigterm | .StopSigkill | .FinalSigterm | .FinalSigkill => e.look_at(i)
         _ => ()
     }
 }
@@ -966,7 +991,7 @@ fn Engine.control_ended(mut e: Engine, i: u64, kind: i32, code: i32) needs { Sys
             e.r[i].at = if res == .Success { at + 1 } else { std.u64.MAX }
             e.run_next(i)
         }
-        _ => e.look_at_killing()
+        _ => e.look_at(i)
     }
 }
 
@@ -1050,7 +1075,6 @@ pub fn Engine.deadlines(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
             e.r[i].watch_at = 0
             e.r[i].result = .Watchdog
             e.note(i, 3, "It didn't say in time that it is alive.")
-            let _ = send(e.r[i].main, 6)
             e.r[i].deadline = later(e.u[i].stop_timeout)
             e.kill_phase(i, .StopSigterm)
         }

@@ -93,7 +93,7 @@ class Bsys(Own):
             (u / f"{t}.target").write_text("[Unit]\nDefaultDependencies=no\n")
 
     def env(self):
-        return {"BSYS_RUN": f"{D}/bsys/run", "BSYS_LOG": f"{D}/bsys/log", "SYSTEMD_UNIT_PATH": f"{D}/bsys/units"}
+        return {"BSYS_RUN": "/run/bsys-bench", "BSYS_LOG": f"{D}/bsys/log", "SYSTEMD_UNIT_PATH": f"{D}/bsys/units"}
 
     def command(self):
         # In a group of its own that it may divide, as systemd has.
@@ -161,7 +161,7 @@ class Dinit(Own):
 def main():
     shutil.rmtree(D, ignore_errors=True)
     D.mkdir()
-    subprocess.run(["musl-gcc", "-O2", "-static", "-o", str(D / "ready"), str(HERE / "bench/ready.c")], check=True)
+    subprocess.run(["cc", "-O2", "-static", "-o", str(D / "ready"), str(HERE / "bench/ready.c")], check=True)
     os.mkfifo(D / "pipe")
     pipe = os.open(D / "pipe", os.O_RDWR)
     managers = [m() for m in (Systemd, Bsys, Runit, S6, Dinit) if m is not Dinit or os.path.exists("/tmp/dinit/src/dinit")]

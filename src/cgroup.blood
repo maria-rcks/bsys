@@ -7,6 +7,8 @@ pub struct Groups {
     /// The folder this manager may divide. Empty when it may not divide any.
     root: str
     ready: Vec<str>
+    /// Whether the last group that was made was there before.
+    old: bool = false
 }
 
 /// Takes the group this process is in, moves the process one level down, and hands the
@@ -71,6 +73,7 @@ pub fn Groups.make(mut g: Groups, u: Unit) -> str needs { Sys, std.os.Libc } {
     let path = "$at/${u.name}"
     let r = mkdir(path, 493)
     if r != 0 && r != 0 - EEXIST { return "" }
+    g.old = r != 0
     set_limits(path, u)
     path
 }
@@ -104,6 +107,8 @@ pub fn group_pids(path: str) -> Vec<i32> needs { Sys, std.os.Libc } {
     let out: Vec<i32> = []
     if path.len() == 0 { return out }
     for l in (read_text("$path/cgroup.procs") ?? "").split("\n") { if number(l) is .Some(n) && n > 0 && n < 1 << 30 { out.push(n.to_i32()) } }
+    // A folder has two links and one more for each folder in it. Most groups have none.
+    if info(path) is .Some(i) && i.links == 2 { return out }
     for d in list(path) { if info("$path/$d") is .Some(i) && i.is_dir() { out.append_move(group_pids("$path/$d")) } }
     out
 }

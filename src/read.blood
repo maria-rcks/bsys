@@ -9,12 +9,13 @@ priv struct Want {
 @derive(Copy)
 priv struct Part { file: u64, from: u64, to: u64 }
 
-pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, std.tasks.Tasks } {
     let system = !has(args, "--user") && (Sys.c_getuid() == 0 || env("BSYS_RUN") is .None)
     let f = facts(system, run_folder(system))
     let dir = env("BSYS_LOG") ?? "${f.log_dir}/bsys"
     let w = Want { units: [], idents: [], text: "", nocase: true, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "short", follow: false, utc: false, no_host: false }
     let quiet = false
+    let case_said = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
@@ -45,8 +46,8 @@ pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } 
         match key {
             "-u" | "--unit" | "--user-unit" => w.units.push(full_names([v], "service")[0].clone())
             "-t" | "--identifier" => w.idents.push(v)
-            "-g" | "--grep" => { w.text = v.clone(); let b: [u8] = v; for c in b { if c >= 'A' && c <= 'Z' { w.nocase = false } } }
-            "--case-sensitive" => w.nocase = !(yes_no(v) ?? true)
+            "-g" | "--grep" => { w.text = v.clone(); let b: [u8] = v; for c in b { if c >= 'A' && c <= 'Z' && !case_said { w.nocase = false } } }
+            "--case-sensitive" => { case_said = true; w.nocase = !(yes_no(v) ?? true) }
             "-p" | "--priority" => {
                 let names: [str; 8] = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"]
                 let top = if v.contains("..") { v.split("..")[1].clone() } else { v.clone() }
@@ -80,6 +81,7 @@ pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } 
             }
         }
     }
+    if w.nocase { w.text = lower(w.text) }
     let host = f.host.clone()
     let files = log_files(dir)
     let shown = print_all(dir, files, w, host)
@@ -139,68 +141,60 @@ pub fn moment(v: str) -> Option<u64> needs { Sys } {
     if real < 0 { .None } else { .Some(real.to_u64() * SEC) }
 }
 
-priv fn boots(dir: str) -> Vec<str> needs { Sys, std.os.Libc } {
-    let out: Vec<str> = []
-    for n in log_files(dir) {
-        let b = map_file("$dir/$n") ?? continue
-        let d: [u8] = b.view_of()
-        let at: u64 = 0
-        loop {
-            let k = std.bytes.find(d, at, d.len(), b" - boot[0]: ")
-            if k >= d.len() { break }
-            let e = std.bytes.find_byte(d, k, d.len(), '\n')
-            let id = std.text.from_utf8_lossy(d[k + 12..e])
-            if out.len() == 0 || out[out.len() - 1] != id { out.push(id) }
-            at = e
-            continue()
+/// Every place where a boot begins, oldest first, with the boot's name.
+priv struct Mark { at: Part, id: str }
+
+priv fn marks(dir: str, files: Vec<str>) -> Vec<Mark> needs { Sys, std.os.Libc } {
+    let w = Want { units: ["-"], idents: ["boot"], text: "", nocase: false, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "", follow: false, utc: false, no_host: false }
+    let out: Vec<Mark> = []
+    for k in 0..files.len() {
+        let fd = open("$dir/${files[k]}", O_RDONLY, 0)
+        for p in parts_of(dir, files[k], k, fd, w) {
+            let b = read_part(fd, p)
+            let d: [u8] = b.view_of()
+            let found: Vec<(u64, u64)> = []
+            scan(d, 0, d.len(), w, mut found)
+            for x in found {
+                let l = std.text.from_utf8_lossy(d[x.0..x.1])
+                let id = l[(last_byte(l, ' ') ?? continue) + 1..].clone()
+                // The logger says it again when it starts again in the same boot.
+                if out.len() > 0 && out[out.len() - 1].id == id { continue }
+                out.push(Mark { at: Part { file: k, from: p.from + x.0, to: 0 }, id: move id })
+            }
         }
+        close(fd)
     }
     out
 }
 
+priv fn boots(dir: str) -> Vec<str> needs { Sys, std.os.Libc } { [m.id.clone() for m in marks(dir, log_files(dir))] }
+
 /// Where the records of one boot begin and end.
 priv fn boot_range(dir: str, files: Vec<str>, id: str) -> Option<(Part, Part)> needs { Sys, std.os.Libc } {
-    let mark = Want { units: ["-"], idents: ["boot"], text: "", nocase: false, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "", follow: false, utc: false, no_host: false }
-    let start: Option<Part> = .None
-    let end = Part { file: files.len(), from: 0, to: 0 }
-    for q in 0..files.len() {
-        let k = files.len() - 1 - q
-        let b = map_file("$dir/${files[k]}") ?? continue
-        let d: [u8] = b.view_of()
-        let parts = parts_of(dir, files[k], k, d.len(), mark)
-        parts.reverse()
-        for p in parts {
-            let found: Vec<(u64, u64)> = []
-            scan(d, p.from, p.to, mark, mut found)
-            found.reverse()
-            for x in found {
-                let same = d[x.0..x.1].ends_with(id)
-                if same { start = .Some(Part { file: k, from: x.0, to: 0 }) }
-                else if start is .Some(s) { return .Some((s, end)) }
-                else { end = Part { file: k, from: x.0, to: 0 } }
-            }
-        }
+    let all = marks(dir, files)
+    for i in 0..all.len() {
+        if all[i].id != id { continue }
+        return .Some((all[i].at, if i + 1 < all.len() { all[i + 1].at } else { Part { file: files.len(), from: 0, to: 0 } }))
     }
-    if start is .Some(s) { .Some((s, end)) } else { .None }
+    .None
 }
 
-priv fn map_file(path: str) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
-    let fd = open(path, O_RDONLY, 0)
-    if fd < 0 { return .None }
-    let size_: u64 = if fd_info(fd) is .Some(i) { i.size } else { 0 }
-    let b = std.bytes.Bytes.with_capacity(size_ + 1)
-    let f = std.os.from_raw(fd)
-    loop {
-        let n: u64 = try { b.read_from_fd_upto(f, std.num.max(size_, 65536))? } catch { std.os.Errno { .. } => 0 }
-        if n == 0 { break }
-        continue()
+priv fn read_part(fd: i32, p: Part) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+    let len = p.to - p.from
+    let b = std.bytes.Bytes.zeroed(len)
+    let at: u64 = 0
+    while at < len {
+        let n: i64 = try { Sys.c_pread(fd, mut b.slice_mut(at, len), (p.from + at).to_i64())? } catch { std.os.Errno { .. } => 0 }
+        if n <= 0 { break }
+        at += n.to_u64()
     }
-    close(std.os.into_raw(move f))
-    .Some(b)
+    b.truncate(at)
+    b
 }
 
 /// The parts of a file that can hold what is looked for.
-priv fn parts_of(dir: str, name: str, k: u64, len: u64, w: Want) -> Vec<Part> needs { Sys, std.os.Libc } {
+priv fn parts_of(dir: str, name: str, k: u64, fd: i32, w: Want) -> Vec<Part> needs { Sys, std.os.Libc } {
+    let len: u64 = if fd_info(fd) is .Some(i) { i.size } else { 0 }
     let out: Vec<Part> = []
     let idx = read_all("$dir/${stem_of(name)}.idx") ?? std.bytes.Bytes.new()
     let mask: [u64; 4] = [0; 4]
@@ -250,31 +244,48 @@ priv fn fits(l: [u8], w: Want) -> Option<u64> {
     .Some(c + 2)
 }
 
-priv fn contains(d: [u8], what: str, nocase: bool) -> bool {
-    if !nocase { return std.bytes.find(d, 0, d.len(), what) < d.len() }
-    let n: [u8] = what
-    if n.len() == 0 { return true }
-    let first = low(n[0])
-    let i: u64 = 0
-    while i + n.len() <= d.len() {
-        if low(d[i]) == first {
-            let k: u64 = 1
-            while k < n.len() && low(d[i + k]) == low(n[k]) { k += 1 }
-            if k == n.len() { return true }
-        }
-        i += 1
+/// The first place at or after `from` where `n` stands, with letters of either size, or `to`.
+/// `n` is in small letters. It looks for the rarest character first, many bytes at a time.
+priv fn find_nocase(d: [u8], from: u64, to: u64, n: [u8]) -> u64 {
+    if n.len() == 0 { return from }
+    let k: u64 = 0
+    let best: u64 = 0
+    for i in 0..n.len() { let r = rare(n[i]); if r > best { best = r; k = i } }
+    let c = n[k]
+    let big = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    let at = from + k
+    while at < to {
+        let hit = std.bytes.find_byte2(d, at, to, c, big)
+        if hit >= to || hit - k + n.len() > to { return to }
+        let s = hit - k
+        let q: u64 = 0
+        while q < n.len() && low(d[s + q]) == n[q] { q += 1 }
+        if q == n.len() { return s }
+        at = hit + 1
     }
-    false
+    to
+}
+
+/// How seldom a character is in logs, roughly.
+priv fn rare(c: u8) -> u64 {
+    let order: [u8] = "e tairnosl0c1d2pmu3:5486h/97g.fby=v-w[]_kxjzq"
+    let i = std.bytes.find_byte(order, 0, order.len(), c)
+    if i < order.len() { i + 1 } else { order.len() + 1 }
+}
+
+priv fn contains(d: [u8], what: str, nocase: bool) -> bool {
+    if nocase { find_nocase(d, 0, d.len(), what) < d.len() || what.len() == 0 } else { std.bytes.find(d, 0, d.len(), what) < d.len() }
 }
 
 priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
-priv fn print_all(dir: str, files: Vec<str>, w: Want, host: str) -> u64 needs { Sys, std.os.Libc } {
-    let shown: u64 = 0
-    let out = std.bytes.Bytes.new()
-    // The last lines are wanted: from the newest file back, only as far as needed.
-    let back = w.limited || w.reverse
-    let kept: Vec<std.bytes.Bytes> = []
+/// What one part had to show.
+priv struct Shown { text: std.bytes.Bytes, count: u64 }
+
+const CHUNK: u64 = 2_097_152
+
+/// Reads all parts that may hold something, on all processors, and prints in the right order.
+priv fn print_all(dir: str, files: Vec<str>, w: Want, host: str) -> u64 needs { Sys, std.os.Libc, std.tasks.Tasks } {
     let lo = Part { file: 0, from: 0, to: 0 }
     let hi = Part { file: files.len(), from: 0, to: 0 }
     if w.boot.len() > 0 {
@@ -282,48 +293,87 @@ priv fn print_all(dir: str, files: Vec<str>, w: Want, host: str) -> u64 needs { 
         lo = r.0
         hi = r.1
     }
-    for q in 0..files.len() {
-        let k = if back { files.len() - 1 - q } else { q }
+    let fds: Vec<i32> = []
+    let parts: Vec<Part> = []
+    for k in 0..files.len() {
+        fds.push(-1)
         if k < lo.file || k > hi.file { continue }
-        let b = map_file("$dir/${files[k]}") ?? continue
-        let d: [u8] = b.view_of()
-        let parts = parts_of(dir, files[k], k, d.len(), w)
-        for r in 0..parts.len() {
-            let p = parts[if back { parts.len() - 1 - r } else { r }]
+        fds[k] = open("$dir/${files[k]}", O_RDONLY, 0)
+        for one in parts_of(dir, files[k], k, fds[k], w) {
+            let p = one.clone()
             if k == lo.file { p.from = std.num.max(p.from, lo.from) }
             if k == hi.file { p.to = std.num.min(p.to, hi.from) }
             if p.from >= p.to { continue }
-            let found: Vec<(u64, u64)> = []
-            scan(d, p.from, p.to, w, mut found)
-            if !back {
-                for x in found { show_record(d[x.0..x.1], w, host, mut out); shown += 1; if out.len() > 1 << 16 { if write(1, out) != 0 { return shown }; out.clear() } }
-                continue
-            }
-            let j = found.len()
-            while j > 0 && (!w.limited || shown < w.lines) {
-                j -= 1
-                let one = std.bytes.Bytes.new()
-                show_record(d[found[j].0..found[j].1], w, host, mut one)
-                kept.push(move one)
-                shown += 1
-            }
-            if w.limited && shown >= w.lines { break }
+            let last = parts.len()
+            if last > 0 && parts[last - 1].file == k && parts[last - 1].to == p.from && p.to - parts[last - 1].from <= CHUNK { parts[last - 1].to = p.to } else { parts.push(p) }
         }
-        if w.limited && shown >= w.lines { break }
     }
-    let n = kept.len()
-    for i in 0..n { out.push_bytes(kept[if w.reverse { i } else { n - 1 - i }]) }
-    let _ = write(1, out)
+    let shown: u64 = 0
+    // The last lines are wanted: from the newest part back, only as far as needed.
+    let back = w.limited || w.reverse
+    if back { parts.reverse() }
+    let kept: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    let step: u64 = if w.limited { 1 } else { std.tasks.Tasks.width() * 4 }
+    while at < parts.len() && (!w.limited || shown < w.lines) {
+        let to = std.num.min(at + step, parts.len())
+        let got = std.tasks.par_map_dynamic<Part, Shown>(parts.view_of()[at..to], 1) { p => look_in(fds[p.file], p, w, host) }
+        at = to
+        step = std.num.min(step * 4, 256)
+        for g in got {
+            if w.limited && shown >= w.lines { break }
+            let text = g.text.clone()
+            let count = g.count
+            if w.limited && shown + count > w.lines {
+                // Too many: only the newest of this part. They stand last, or first when reversed.
+                let extra = shown + count - w.lines
+                if w.reverse { cut_after(mut text, count - extra) } else { drop_first(mut text, extra) }
+                count -= extra
+            }
+            shown += count
+            if back && !w.reverse { kept.push(move text) } else if text.len() > 0 && write(1, text) != 0 { return shown }
+        }
+    }
+    kept.reverse()
+    for k in kept { if k.len() > 0 && write(1, k) != 0 { return shown } }
     shown
 }
 
-/// Finds the records of a part. A search for text looks for the text first and only then at lines.
+priv fn drop_first(mut b: std.bytes.Bytes, lines: u64) {
+    let at: u64 = 0
+    for _ in 0..lines { at = std.num.min(std.bytes.find_byte(b, at, b.len(), '\n') + 1, b.len()) }
+    b.consume(at)
+}
+
+priv fn cut_after(mut b: std.bytes.Bytes, lines: u64) {
+    let at: u64 = 0
+    for _ in 0..lines { at = std.num.min(std.bytes.find_byte(b, at, b.len(), '\n') + 1, b.len()) }
+    b.truncate(at)
+}
+
+priv fn look_in(fd: i32, p: Part, w: Want, host: str) -> Shown needs { Sys, std.os.Libc } {
+    let b = read_part(fd, p)
+    let d: [u8] = b.view_of()
+    let found: Vec<(u64, u64)> = []
+    scan(d, 0, d.len(), w, mut found)
+    if w.reverse { found.reverse() }
+    // Of the wanted last lines, no more than all can come from here.
+    let from: u64 = if w.limited && !w.reverse && found.len() > w.lines { found.len() - w.lines } else { 0 }
+    let to = if w.limited && w.reverse { std.num.min(found.len(), w.lines) } else { found.len() }
+    let s = Shown { text: std.bytes.Bytes.new(), count: to - from }
+    for i in from..to { show_record(d[found[i].0..found[i].1], w, host, mut s.text) }
+    s
+}
+
+/// Finds the records of a part. When a word or a single service is looked for, it goes from one
+/// place where that stands to the next, and looks at whole lines only there.
 priv fn scan(d: [u8], from: u64, to: u64, w: Want, mut found: Vec<(u64, u64)>) {
     let at = from
-    let quick = w.text.len() > 0 && !w.nocase
+    let one = w.text.len() == 0 && w.units.len() == 1 && !is_glob(w.units[0])
+    let unit = if one { " ${w.units[0]} " } else { "" }
     while at < to {
-        if quick {
-            let hit = std.bytes.find(d, at, to, w.text)
+        if w.text.len() > 0 || one {
+            let hit = if one { std.bytes.find(d, at, to, unit) } else if w.nocase { find_nocase(d, at, to, w.text) } else { std.bytes.find(d, at, to, w.text) }
             if hit >= to { return }
             // Back to the start of the line it is in.
             let s = hit
@@ -395,4 +445,10 @@ priv fn follow(dir: str, w: Want, host: str) needs { Sys, std.os.Libc } {
         if read(ino, mut b.slice_mut(0, 4096)) <= 0 { return }
         continue()
     }
+}
+
+test "words are found in either size" {
+    let d = b"GET /a needle-7F3a and Needle"
+    assert find_nocase(d, 0, d.len(), b"needle-7f3a") == 7 && find_nocase(d, 8, d.len(), b"needle") == 23
+    assert find_nocase(d, 0, d.len(), b"needles") == d.len() && find_nocase(d, 0, 0, b"x") == 0
 }

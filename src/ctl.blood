@@ -71,7 +71,7 @@ priv struct Ctl {
     system: bool, f: Facts, run: str
 }
 
-pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, std.tasks.Tasks } {
     let system = !has(args, "--user") && (Sys.c_getuid() == 0 || exists("/run/bsys/control") || env("BSYS_RUN") is .None)
     let run = run_folder(system)
     let c = Ctl {
@@ -377,7 +377,7 @@ fn Ctl.show(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env
     0
 }
 
-fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, std.tasks.Tasks } {
     if names.len() == 0 {
         let .Some(all) = c.fetch([]) else { return no_manager() }
         let failed: u64 = 0
