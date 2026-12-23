@@ -33,6 +33,10 @@ A Blood program ends when an index is out of range. Here that ends one part for 
 - **No program of systemd in the end.** What is still borrowed is replaced one by one. The order is in [STATUS.md](STATUS.md).
 - **A start waits for nothing that nobody needs.** What takes long and is rarely used runs beside the others, and what can happen after the start does. The next start gets a list of the files that this one read, and asks the disk for them at once. Unit files lie in one file for it, and count only while the real ones are unchanged.
 
+## The start disk
+
+`bsys start-disk FILE` writes the few files that the kernel needs before it reaches the real root folder: this program, the drivers for disks, and the microcode if Debian has it. No shell and no scripts. As `/init` it loads the drivers that fit the hardware, each in a process of its own, takes the root folder as soon as its disk is there, and becomes the real process 1. It doesn't check file systems and doesn't open anything encrypted: then it refuses to be made. If there is no root folder, it says which disks it sees and starts the machine again.
+
 ## Budget
 
 The build measures these and fails when one is over ([build/budget.sh](build/budget.sh)). A change that needs more raises the number here in the same commit, and says why. Memory is that of all parts together, 3 s after the start of 20 services. "Its own" leaves out the program's code, which the kernel can drop and read again.

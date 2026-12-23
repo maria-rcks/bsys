@@ -29,6 +29,10 @@ Median of 3 boots, ms from the kernel's start, before any change:
 | memory | every new process touched the program in 20 places far apart | functions that run together lie side by side, from a trace of a real start (`build/order.sh`) | 20 page faults to 3. Memory with 200 services 4.2 to 3.3 MB, with 20 3.3 to 2.2 |
 | slow disk | the read-ahead asked for 14 MB at once, and everything else stood in line behind it | piece by piece, and only what was really touched | last service 451 to 130, SSH 663 to 514 |
 
+| whole Debian, SSH | looking at all devices took 0.4 ms for each: rules asked for files that a device doesn't have, 465,000 times | the names in each device's folder are remembered, and rules that can't fit a kind of device are left out | 1.73 to 1.70 s |
+| whole Debian, SSH | drivers loaded one after the other, after everything else | the kernel's list of missing drivers is read first, and four processes load them | with the row above |
+| whole Debian, SSH | Debian's start disk: 18 MB to unpack, shell scripts, and a wait for every driver | a start disk of our own, 9 MB unpacked, which waits only for the root folder | 1.70 to 1.21 s |
+
 ## Tried and undone, or not worth it
 
 - **Making processes without copying memory** (`vfork`): the manager would stand still until each program is loaded, about 0.3 ms, longer than the copy takes. It also needs assembly for `clone3`.
@@ -41,6 +45,7 @@ Median of 3 boots, ms from the kernel's start, before any change:
 
 ## Next
 
+1. Whole Debian: `networking.service` waits 0.4 s for all drivers (`udevadm settle`) before it asks for an address. A network setup of our own waits only for the card.
 1. Memory with few services: 2.2 MB, against 1.5 of busybox and 0.9 of runit.
 2. The last service on a slow disk: 130 ms after the kernel against 59 of busybox.
 3. The second set of inputs that is never looked at while tuning: Debian's own services with their real unit files.

@@ -9,6 +9,7 @@ w=$(mktemp -d /tmp/bsys-deb.XXXXXX); r=$w/root; sys=$r/usr/lib/systemd
 mkdir -p "$r"/usr/{bin,sbin,lib/bsys,lib/tmpfiles.d,lib/sysusers.d,share/dbus-1/system.d,share/doc/bsys} "$sys"/{system,user}
 install -m 755 out/init out/bsys "$r/usr/lib/bsys/"
 for n in systemctl journalctl loginctl hostnamectl timedatectl localectl systemd-{tmpfiles,sysusers,escape,notify,detect-virt,machine-id-setup,cat}; do ln -s ../lib/bsys/bsys "$r/usr/bin/$n"; done
+ln -s ../lib/bsys/bsys "$r/usr/bin/bsys"
 for n in sysctl modules-load binfmt random-seed remount-fs user-sessions fsck user-runtime-dir; do ln -s ../bsys/bsys "$sys/systemd-$n"; done
 ln -s ../bsys/init "$sys/systemd"
 # These take the place of files of Debian's package udev, whose rules stay in use.

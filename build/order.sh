@@ -19,7 +19,7 @@ chmod 755 "$w/t/go.sh"
 printf 'systemctl restart cron; systemctl daemon-reload; systemctl restart ssh\n' > "$w/t/test.sh"
 truncate -s 32M "$w/t.img" "$w/out"; mkfs.ext4 -q -O ^has_journal -d "$w/t" "$w/t.img"
 qemu-img create -q -f qcow2 -F raw -b "$(realpath "$dir")/bsys.img" "$w/disk"
-timeout 75 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot -nodefaults -serial stdio -kernel "$dir/vmlinuz" -initrd "$dir/initrd" \
+timeout 75 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot -nodefaults -serial stdio -kernel "$dir/vmlinuz" -initrd "$([ -e "$dir/initrd.bsys" ] && echo "$dir/initrd.bsys" || echo "$dir/initrd")" \
   -append "root=/dev/vda ro console=ttyS0 panic=1 quiet net.ifnames=1 init=/bin/sh -- -c \"mount -o remount,rw /; mkdir -p /t; mount -o ro /dev/vdb /t; exec /t/go.sh\"" \
   -drive file="$w/disk",if=virtio,cache=unsafe -drive file="$w/t.img",if=virtio,format=raw,readonly=on -drive file="$w/out",if=virtio,format=raw \
   -netdev user,id=n -device virtio-net-pci,netdev=n,addr=3 </dev/null >"$w/log" 2>&1 || true

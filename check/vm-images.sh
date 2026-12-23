@@ -63,5 +63,7 @@ m=$(mktemp -d); mount -o loop "$out/bsys.img" "$m"; trap 'umount "$m"; rmdir "$m
 "$here/build/deb.sh" "$m/root/bsys.deb" "0.1.$(date +%s)" >/dev/null
 mount -t proc proc "$m/proc"; trap 'umount "$m/proc" "$m"; rmdir "$m"' EXIT
 if ! DEBIAN_FRONTEND=noninteractive chroot "$m" apt-get install -y --allow-downgrades --allow-remove-essential /root/bsys.deb systemd- systemd-sysv- >"$out/install.log" 2>&1; then tail -30 "$out/install.log"; exit 1; fi
+# bsys's own start disk, or with START=debian the one that Debian's scripts made anew.
 cp "$(ls "$m"/boot/initrd.img-* | tail -1)" "$out/initrd.bsys"
+if [ "${START:-bsys}" != debian ] && chroot "$m" bsys start-disk --kernel "$(ls "$m/lib/modules" | tail -1)" /root/start; then mv "$m/root/start" "$out/initrd.bsys"; chmod 644 "$out/initrd.bsys"; fi
 chroot "$m" dpkg-query -W -f '${Package} ${Version} ${db:Status-Abbrev}\n' bsys systemd systemd-sysv libpam-systemd udev 2>/dev/null || true

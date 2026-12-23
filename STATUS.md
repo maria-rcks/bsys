@@ -38,11 +38,11 @@ A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, 
 
 | | bsys | systemd |
 |---|---|---|
-| Kernel start until SSH answers | **1.70 s** (3.61) | 2.86 s (3.16) |
-| Kernel start until T3 Code answers | **3.77 s** (9.06) | 4.65 s (5.11) |
-| Memory of the manager with its log, after the boot | **2.3 MB** | 14.3 MB |
+| Kernel start until SSH answers | **1.21 s** (1.31) | 2.90 s (3.00) |
+| Kernel start until T3 Code answers | **3.23 s** (3.50) | 4.83 s (4.91) |
+| Memory of the manager with its log, after the boot | **2.2 MB** | 14.3 MB |
 
-One of the five starts of bsys was slow. In 27 more, three that ran side by side were a second slower than the rest, and the other 24 took 1.54 to 1.89 s. The cause is not known. It may be the rented machine. This machine is slower than the one of the first measurements (0.93 and 2.09 s until SSH).
+bsys starts with its own start disk here, systemd with Debian's. With Debian's start disk, in which bsys's part for devices runs, bsys took 1.70 s until SSH. In that round one start of five took 3.6 s, and later 3 of 12, which ran side by side, a second more than the others. It did not happen in the 45 starts after that. The cause is not known. This machine is slower than the one of the first measurements (0.93 and 2.09 s until SSH).
 
 | Search in 884 MB of log, 5 times | bsys | journalctl | grep | rg |
 |---|---|---|---|---|
@@ -62,6 +62,7 @@ One of the five starts of bsys was slow. In 27 more, three that ran side by side
 - Parts of systemd that Debian ships in the same package and bsys has no answer for yet: `busctl`, `systemd-run`, `systemd-analyze`, networkd, sleep and hibernation, the EFI variables.
 - Taking over a screen and devices for desktops (`TakeControl`, `TakeDevice`).
 - **Devices:** the rules files are still those of Debian's package udev, as data. The database of hardware names (`*_FROM_DATABASE`), stable MAC addresses for virtual interfaces and alternative interface names are missing. Compared only on virtual machines so far, not on real hardware.
+- **The start disk** (`bsys start-disk`) knows plain disks and partitions with ext4, xfs and btrfs. It refuses encrypted disks, LVM, RAID and network disks, for which Debian's stays. The package doesn't install it by itself, and it ran only on virtual machines.
 - systemd's client library is still loaded by three of Debian's own programs: `dbus-daemon`, `rsyslogd` and `agetty`. The login module for PAM is systemd's too.
 - `journalctl -g` finds plain text, not patterns.
 - Path units are looked at twice a second. Automounts are skipped. Limits on slices are not set.

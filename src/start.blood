@@ -1,0 +1,324 @@
+/// The start disk: the few files that the kernel needs before it can reach the real root folder. One
+/// half makes it, on a running machine. The other half is its `/init`: it loads the drivers that fit
+/// the hardware, finds the root folder and gives the machine over to it.
+///
+/// It knows plain disks and partitions. For encrypted ones, LVM, RAID and network disks the usual one
+/// of the distribution stays.
+namespace bsys
+
+const START: str = "/bsys-start"
+
+// Making it
+
+priv struct Pack { out: std.bytes.Bytes, next: u64, dirs: Set<str> }
+
+/// One entry in the kernel's archive format, `newc`.
+priv fn Pack.put(mut p: Pack, name: str, mode: u32, data: [u8]) {
+    let up = dir_of(name)
+    if up.len() > 0 && up != "/" && up != "." && !p.dirs.contains(up) { let _ = p.dirs.insert(up.clone()); p.put(up, 0o40755, "") }
+    if mode & 0o170000 == 0o40000 { let _ = p.dirs.insert(name.clone()) }
+    p.next += 1
+    p.out.push_str("070701")
+    let n = after(name, "/") ?? name.clone()
+    for v in [p.next, mode.to_u64(), 0, 0, if mode & 0o170000 == 0o40000 { 2 } else { 1 }, 0, data.len(), 0, 0, 0, 0, n.len() + 1, 0] { p.out.push_hex(v, 8, std.enc.Case.Upper) }
+    p.out.push_str(n)
+    p.out.push_byte(0)
+    while p.out.len() % 4 != 0 { p.out.push_byte(0) }
+    p.out.push_bytes(data)
+    while p.out.len() % 4 != 0 { p.out.push_byte(0) }
+}
+
+priv fn Pack.end(mut p: Pack) { p.put("TRAILER!!!", 0, ""); while p.out.len() % 512 != 0 { p.out.push_byte(0) } }
+
+priv fn module_name(path: str) -> str { let b = base_of(path); b[0..at_byte(b, '.')].clone().replace("-", "_") }
+
+/// The folders of drivers from which a root folder can be reached.
+priv fn is_disk_driver(path: str) -> bool {
+    for d in ["/drivers/ata/", "/drivers/scsi/", "/drivers/nvme/host/", "/drivers/block/virtio_blk", "/drivers/block/xen-blkfront", "/drivers/virtio/", "/drivers/usb/host/", "/drivers/usb/storage/", "/drivers/mmc/", "/drivers/message/fusion/", "/drivers/hv/", "/drivers/pci/controller/", "/drivers/usb/core/", "/drivers/cdrom/", "/drivers/ufs/"] {
+        if !path.contains(d) { continue }
+        // Disks over a network, tapes and changers don't hold a root folder that this can open.
+        for no in ["lpfc", "qla2xxx", "bnx2", "fcoe", "scsi_debug", "iscsi", "rdma", "-tcp", "nvme-fc", "fabrics", "/st.ko", "/ch.ko", "/sg.ko", "/ses.ko", "balloon", "virtio_mem", "vdpa", "virtio_input", "hv_utils", "pata_legacy", "target/"] { if path.contains(no) { return false } }
+        return true
+    }
+    false
+}
+
+/// `bsys start-disk [--kernel VERSION] [--root FOLDER] [--type FS] FILE`
+pub fn make_start_disk(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let version = (read_text("/proc/sys/kernel/osrelease") ?? "").trim()
+    let top = ""
+    let fs = ""
+    let file = ""
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--kernel" => { i += 1; if i < args.len() { version = args[i].clone() } }
+            "--root" => { i += 1; if i < args.len() { top = args[i].clone() } }
+            "--type" => { i += 1; if i < args.len() { fs = args[i].clone() } }
+            _ => file = args[i].clone()
+        }
+        i += 1
+    }
+    if file.len() == 0 { complain("usage: bsys start-disk [--kernel VERSION] [--root FOLDER] [--type FS] FILE"); return 2 }
+    let dir = "$top/usr/lib/modules/$version"
+    if !exists("$dir/modules.dep") { complain("bsys: there are no modules for the kernel $version"); return 1 }
+    // What this doesn't know how to open stays with the start disk of the distribution.
+    for e in read_fstab("$top/etc/fstab") {
+        if e.at != "/" && e.at != "/usr" { continue }
+        if e.at == "/" && fs.len() == 0 { fs = e.fs.clone() }
+        if e.what.starts_with("/dev/mapper/") || e.what.starts_with("/dev/md") || e.what.starts_with("/dev/dm-") || has(["nfs", "nfs4", "zfs", "overlay"], e.fs) || e.what.contains(":/") { complain("bsys: ${e.at} is on ${e.what}, which this start disk can't open"); return 3 }
+    }
+    if top.len() == 0 { for x in kernel_words(read_text("/proc/cmdline") ?? "") { if after(x, "root=/dev/disk/by-id/") is .Some(_) || after(x, "root=/dev/disk/by-path/") is .Some(_) || after(x, "root=/dev/mapper/") is .Some(_) || after(x, "cryptdevice=") is .Some(_) { complain("bsys: the kernel is told $x, which this start disk doesn't know"); return 3 } } }
+    if lines_in("$top/etc/crypttab").len() > 0 { complain("bsys: /etc/crypttab has entries, and this start disk can't open encrypted disks"); return 3 }
+    if fs.len() == 0 || fs == "auto" { fs = "ext4" }
+
+    let paths: Map<str, str> = Map.new()
+    let needs_: Map<str, Vec<str>> = Map.new()
+    let wanted: Vec<str> = []
+    for l in raw_lines("$dir/modules.dep") {
+        let c = at_byte(l, ':')
+        let n = module_name(l[0..c])
+        paths.insert(n.clone(), l[0..c].clone())
+        // Its list has the closest first, and loading goes the other way round.
+        let deps: Vec<str> = [module_name(x) for x in fields(l[c + 1..])]
+        deps.reverse()
+        needs_.insert(n.clone(), move deps)
+        if is_disk_driver("/${l[0..c]}") { wanted.push(n) }
+    }
+    let always: Vec<str> = []
+    for n in [fs.clone(), "sd_mod", "sr_mod", "crc32c_intel", "vfat", "nls_cp437", "nls_ascii", "nls_iso8859_1"] { if paths.contains(n) { add_new(mut wanted, n); if n == fs || n == "sd_mod" || n == "crc32c_intel" { always.push(n.clone()) } } }
+    for x in raw_lines("$dir/modules.softdep") { let f = fields(x); if f.len() > 3 && f[0] == "softdep" && f[1] == fs { for m in f.slice(2, f.len()) { let n = m.replace("-", "_"); if paths.contains(n) { add_new(mut wanted, n); let _ = try always.insert(0, n) } } } }
+    // What somebody forbade stays away, and what they set goes along.
+    let no: Vec<str> = []
+    let options = ""
+    for d in ["$top/usr/lib/modprobe.d", "$top/etc/modprobe.d"] { for n in list(d) { for l in lines_in("$d/$n") { let f = fields(l); if f.len() == 2 && f[0] == "blacklist" { no.push(f[1].replace("-", "_")) } else if f.len() > 2 && f[0] == "options" { options.push("${f[1].replace("-", "_")} ${join(f.slice(2, f.len()), " ")}\n") } } } }
+    wanted.retain { n => !has(no, n) }
+
+    let p = Pack { out: std.bytes.Bytes.with_capacity(1 << 24), next: 0, dirs: Set.new() }
+    microcode(top, mut p)
+    p.dirs.clear()
+    let own = read_all_large("$top/usr/lib/bsys/bsys") ?? read_all_large("/proc/self/exe") ?? { complain("bsys: can't read the program"); return 1 }
+    p.put("/init", 0o100755, own.view_of())
+    for d in ["/dev", "/proc", "/sys", "/run", "/root"] { p.put(d, 0o40755, "") }
+    let order: Vec<str> = []
+    for n in wanted { for x in needs_.lookup(n) ?? [] { add_new(mut order, x) }; add_new(mut order, n) }
+    let table = ""
+    let packed: u64 = 0
+    for n in order {
+        let q = paths.lookup(n) ?? continue
+        let raw = read_all_large("$dir/$q") ?? continue
+        if q.ends_with(".ko") { p.put("$START/$n.ko", 0o100644, raw.view_of()) } else {
+            let ko = unpack(raw.view_of(), q) ?? { complain("bsys: can't unpack $q"); return 1 }
+            p.put("$START/$n.ko", 0o100644, ko.view_of())
+        }
+        packed += 1
+        table.push("$n ${join(needs_.lookup(n) ?? [], " ")}\n")
+    }
+    p.put("$START/modules", 0o100644, table)
+    p.put("$START/always", 0o100644, join(always, "\n"))
+    p.put("$START/options", 0o100644, options)
+    let aliases = ""
+    for l in raw_lines("$dir/modules.alias") { let f = fields(l); if f.len() == 3 && has(wanted, f[2].replace("-", "_")) { aliases.push("${f[1]} ${f[2].replace("-", "_")}\n") } }
+    p.put("$START/aliases", 0o100644, aliases)
+    p.end()
+    if replace_file(file, p.out.view_of(), 0o600, true) != 0 { complain("bsys: can't write $file"); return 1 }
+    say("$file: $packed drivers, ${p.out.len() / 1024} KB\n")
+    0
+}
+
+/// Corrections for the processor have to be the very first thing in the file, not packed.
+priv fn microcode(top: str, mut p: Pack) needs { Sys, std.os.Libc } {
+    let intel = std.bytes.Bytes.new()
+    for n in list("$top/usr/lib/firmware/intel-ucode") { if read_all_large("$top/usr/lib/firmware/intel-ucode/$n") is .Some(b) { intel.push_bytes(b.view_of()) } }
+    let amd = std.bytes.Bytes.new()
+    for n in list("$top/usr/lib/firmware/amd-ucode") { if n.starts_with("microcode_amd") && n.ends_with(".bin") { if read_all_large("$top/usr/lib/firmware/amd-ucode/$n") is .Some(b) { amd.push_bytes(b.view_of()) } } }
+    if intel.len() > 0 { p.put("/kernel/x86/microcode/GenuineIntel.bin", 0o100644, intel.view_of()) }
+    if amd.len() > 0 { p.put("/kernel/x86/microcode/AuthenticAMD.bin", 0o100644, amd.view_of()) }
+    if intel.len() + amd.len() > 0 { p.end() }
+}
+
+// Being it
+
+priv struct Early { deps: Map<str, Vec<str>>, aliases: Vec<(str, str)>, loaded: Set<str>, seen: Set<str>, options: Map<str, str> }
+
+priv fn tell_kernel(text: str) needs { Sys, std.os.Libc } { let fd = open("/dev/kmsg", O_WRONLY, 0); let _ = write(fd, "<4>bsys: $text\n"); close(fd) }
+
+priv fn Early.load(mut e: Early, name: str, alone: bool) needs { Sys, std.os.Libc } {
+    if !e.loaded.insert(name.clone()) { return }
+    let deps = e.deps.lookup(name) ?? return
+    for d in deps { e.load(d, false) }
+    let fd = open("$START/$name.ko", O_RDONLY, 0)
+    if fd < 0 { return }
+    // Some wait for their hardware while they load. Only what others build on has to be there first.
+    if alone {
+        let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
+        let at = Sys.c_addr64(mut a, b"\0", 0)
+        let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+        if a[4].black_box() == 17 && pid > 0 { close(fd); return }
+        if pid == 0 { e.put_in(fd, name); Sys.c_exit(0) }
+    }
+    e.put_in(fd, name)
+    close(fd)
+}
+
+priv fn Early.put_in(e: Early, fd: i32, name: str) needs { Sys, std.os.Libc } {
+    let words = cstr(e.options.lookup(name) ?? "")
+    let len = words.len()
+    let r = try { Sys.c_syscall(313, fd.to_u64(), Sys.c_addr(mut words.slice_mut(0, len), b"\0", 0), 0, 0, 0)?.to_i32() } catch { std.os.Errno { code } => code }
+    // 17: built in or there already. 19: nothing here that it could drive.
+    if r != 0 && r != 17 && r != 19 && words.len() > 0 { tell_kernel("the driver $name does not load (error $r)") }
+}
+
+/// Loads what fits devices that weren't there before. Answers whether there was anything.
+priv fn Early.look(mut e: Early) -> bool needs { Sys, std.os.Libc } {
+    let any = false
+    for bus in list("/sys/bus") {
+        for n in list("/sys/bus/$bus/devices") {
+            let key = "$bus/$n"
+            if e.seen.contains(key) { continue }
+            let _ = e.seen.insert(key)
+            let m = (read_text("/sys/bus/$bus/devices/$n/modalias") ?? "").trim()
+            if m.len() == 0 { continue }
+            let fit: Vec<str> = []
+            for a in e.aliases { if glob(a.0, m) { add_new(mut fit, a.1) } }
+            for f in fit { if !e.loaded.contains(f) { any = true; e.load(f, true) } }
+        }
+    }
+    any
+}
+
+/// The words of the kernel's command line. Double quotes keep blanks together, anywhere in a word.
+priv fn kernel_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let w = std.bytes.Bytes.new()
+    let inside = false
+    for c in b {
+        if c == '"' { inside = !inside } else if is_blank(c) && !inside || c == '\n' { if w.len() > 0 { out.push(std.text.from_utf8_lossy(w)); w.clear() } } else { w.push_byte(c) }
+    }
+    if w.len() > 0 { out.push(std.text.from_utf8_lossy(w)) }
+    out
+}
+
+test "words of the kernel" { assert join(kernel_words("a \"root=LABEL=my root\" b=\"c d\"  e\n"), "|") == "a|root=LABEL=my root|b=c d|e" }
+
+/// The node that `root=` means, once it is there.
+priv fn root_node(what: str) -> Option<str> needs { Sys, std.os.Libc } {
+    if what.starts_with("/dev/") && !what.starts_with("/dev/disk/") { return if info(what) is .Some(i) && i.mode & 0xf000 == 0x6000 { .Some(what.clone()) } else { .None } }
+    let key = ""
+    let v = ""
+    for k in [("UUID=", "ID_FS_UUID_ENC"), ("LABEL=", "ID_FS_LABEL_ENC"), ("PARTUUID=", "ID_PART_ENTRY_UUID"), ("PARTLABEL=", "ID_PART_ENTRY_NAME"), ("/dev/disk/by-uuid/", "ID_FS_UUID_ENC"), ("/dev/disk/by-label/", "ID_FS_LABEL_ENC"), ("/dev/disk/by-partuuid/", "ID_PART_ENTRY_UUID"), ("/dev/disk/by-partlabel/", "ID_PART_ENTRY_NAME")] {
+        if after(what, k.0) is .Some(x) { key = k.1.clone(); v = if k.0.ends_with("LABEL=") { encoded(x.replace("\"", "")) } else { x.replace("\"", "") } }
+    }
+    if key.len() == 0 { return .None }
+    for n in list("/sys/class/block") {
+        let p = after(real_under("", "/sys/class/block/$n"), "/sys") ?? continue
+        let d = dev_at(p, "add") ?? continue
+        if !exists(d.node) { continue }
+        let _ = disk_id(mut d, [])
+        if lower(d.get(key)) == lower(v) { return .Some(d.node.clone()) }
+    }
+    .None
+}
+
+/// `/init` of the start disk. Its arguments are the words that the kernel had no use for. They are for
+/// the real process 1.
+pub fn start_machine(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    for m in [("devtmpfs", "/dev", "devtmpfs", "mode=0755"), ("proc", "/proc", "proc", ""), ("sysfs", "/sys", "sysfs", ""), ("tmpfs", "/run", "tmpfs", "mode=0755")] { let _ = mkdirs(m.1, 493); let _ = mount_here(m.0, m.1, m.2, "nosuid${if m.3.len() > 0 { ",${m.3}" } else { "" }}") }
+    let words = kernel_words(read_text("/proc/cmdline") ?? "")
+    let what = ""
+    let fs = ""
+    let options = "ro"
+    let more = ""
+    let init = ""
+    let wait: u64 = 30
+    let resume = ""
+    let e = Early { deps: Map.new(), aliases: [], loaded: Set.new(), seen: Set.new(), options: Map.new() }
+    for l in raw_lines("$START/options") { let s = at_byte(l, ' '); e.options.insert(l[0..s].clone(), l[std.num.min(s + 1, l.len())..].clone()) }
+    for w in words {
+        // The rest is for process 1 alone.
+        if w == "--" { break }
+        let q = at_byte(w, '=')
+        let v = if q < w.len() { w[q + 1..].clone() } else { "" }
+        match w[0..q].clone() {
+            "root" => what = v
+            "rootfstype" => fs = v
+            "rootflags" => more = v
+            "ro" => options = "ro"
+            "rw" => options = "rw"
+            "init" => init = v
+            "resume" => resume = v
+            "rootdelay" | "rootwait" => if number(v) is .Some(n) { wait = std.num.max(wait, n) }
+            // `driver.setting=value` is for a driver that isn't loaded yet.
+            _ => { let dot = at_byte(w[0..q].clone(), '.'); if dot < q { let m = w[0..dot].clone().replace("-", "_"); let old = e.options.lookup(m) ?? ""; e.options.insert(m, "$old ${w[dot + 1..]}") } }
+        }
+    }
+    for l in raw_lines("$START/modules") { let f = fields(l); if f.len() > 0 { e.deps.insert(f[0].clone(), f.slice(1, f.len())) } }
+    for l in raw_lines("$START/aliases") { let f = fields(l); if f.len() == 2 { e.aliases.push((f[0].clone(), f[1].clone())) } }
+    let _ = e.look()
+    let node = ""
+    let end = mono() + wait * SEC
+    let first = true
+    loop {
+        if root_node(what) is .Some(n) { node = n; break }
+        let st: i32 = 0
+        while Sys.c_waitpid(-1, mut st, 1) > 0 {}
+        // A controller brings disks, and a hub brings controllers.
+        if !e.look() { sleep_ms(1) }
+        if first { first = false; for n in raw_lines("$START/always") { e.load(n, true) } }
+        if mono() > end { break }
+        continue()
+    }
+    if node.len() == 0 { return lost("there is no disk for root=$what after $wait seconds") }
+    // A machine that was put to sleep on a disk wakes up here, before anything touches the root folder.
+    if resume.len() > 0 && root_node(resume) is .Some(r) && info(r) is .Some(_) {
+        let st = std.sys.zero_stat()
+        if Sys.c_stat(cstr(r).view_of(), mut st) == 0 { let n = st.words[5].to_u64(); let _ = poke("/sys/power/resume", "${n >> 8 & 0xfff}:${n & 0xff | n >> 12 & 0xfff00}") }
+    }
+    if fs.len() == 0 { if device_path(node) is .Some(p) && dev_at(p, "add") is .Some(d) { let _ = disk_id(mut d, []); fs = d.get("ID_FS_TYPE") } }
+    if fs.len() == 0 { return lost("$node has no file system that i know") }
+    e.load(fs.replace("-", "_"), false)
+    let r = mount_here(node, "/root", fs, "$options${if more.len() > 0 { ",$more" } else { "" }}")
+    // 19: the kernel doesn't know the file system yet. Its driver is on the way.
+    let until = mono() + 10 * SEC
+    while r == 19 && mono() < until { sleep_ms(1); r = mount_here(node, "/root", fs, "$options${if more.len() > 0 { ",$more" } else { "" }}") }
+    if r != 0 { return lost("can't mount $node with $fs on it (error $r)") }
+    // A `/usr` of its own has to be there for the first program.
+    for l in read_fstab("/root/etc/fstab") {
+        if l.at != "/usr" { continue }
+        let until = mono() + wait * SEC
+        while mono() < until { if root_node(l.what) is .Some(n) { let _ = mount_here(n, "/root/usr", if l.fs == "auto" { "ext4" } else { l.fs.clone() }, "ro"); break }; if !e.look() { sleep_ms(1) } }
+    }
+    let run: Vec<str> = if init.len() > 0 { [init] } else { ["/sbin/init", "/etc/init", "/bin/init", "/bin/sh"] }
+    for d in ["/dev", "/proc", "/sys", "/run"] { let _ = try Sys.c_mount(cstr(d).view_of(), cstr("/root$d").view_of(), b"\0", 8192, b"\0") }
+    // The memory of the start disk is given back.
+    for n in list("/") { if n != "root" && n != "dev" && n != "proc" && n != "sys" && n != "run" { remove_tree("/$n") } }
+    let _ = try Sys.c_chdir(b"/root\0")
+    let ok = try { Sys.c_mount(b".\0", b"/\0", b"\0", 8192, b"\0")?; Sys.c_chroot(b".\0")?; Sys.c_chdir(b"/\0")?; true } catch { std.os.Errno { .. } => false }
+    if !ok { return lost("can't change to the root folder") }
+    let fd = open("/dev/console", O_RDWR, 0)
+    if fd >= 0 { for t in 0i32..3 { let _ = Sys.c_dup2(fd, t) } }
+    let vars: Vec<str> = ["HOME=/", "TERM=linux"]
+    for v in (read_text("/proc/self/environ") ?? "").split("\0") { if v.contains("=") { put(mut vars, v) } }
+    let env_ = CWords.new(vars)
+    for p in run {
+        let l: Vec<str> = [p.clone()]
+        for a in args { l.push(a.clone()) }
+        let w = CWords.new(l)
+        let _ = try Sys.c_execve(cstr(p).view_of(), w.at.view_of(), env_.at.view_of())
+        if !w.alive() || !env_.alive() { break }
+    }
+    lost("the root folder has no program to start with")
+}
+
+/// Says what is wrong. Process 1 must not end: with `panic=` the machine starts again, and else
+/// somebody has to read this.
+priv fn lost(why: str) -> u8 needs { Sys, std.os.Libc } {
+    let fd = open("/dev/console", O_WRONLY, 0)
+    let disks = join(list("/sys/class/block"), " ")
+    let _ = write(fd, "\n\nbsys can't start this machine: $why.\nDisks that are there: ${if disks.len() > 0 { disks } else { "none" }}\nIt starts again in 30 seconds. Choose the other start disk in the boot menu.\n")
+    sleep_ms(30_000)
+    Sys.c_sync()
+    let _ = Sys.c_reboot(0x01234567)
+    1
+}
