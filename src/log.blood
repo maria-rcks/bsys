@@ -13,7 +13,8 @@ const FILE_SIZE: u64 = 134_217_728
 const BLOCK: u64 = 262_144
 const LINE_MAX: u64 = 65_536
 
-priv struct Pipe { fd: i32, unit: str, ident: str, part: std.bytes.Bytes, over: bool = false }
+/// With `loud`, for `journal+console`, its lines also gather in `echo` on their way to the console.
+priv struct Pipe { fd: i32, unit: str, ident: str, part: std.bytes.Bytes, over: bool = false, loud: bool = false, echo: str = "" }
 
 priv struct Log {
     dir: str, seq: u64, fd: i32, idx: i32, size: u64, total: u64, keep: u64
@@ -94,6 +95,12 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
                     if i >= pipes.len() || pipes[i].fd < 0 { continue }
                     let got = read(pipes[i].fd, mut b.slice_mut(0, 65536))
                     if got > 0 { take(b.view_range(0, got.to_u64()), mut pipes[i], when, mut out, mut units) }
+                    if pipes[i].echo.len() > 0 {
+                        // A console that is busy or gone holds up nobody.
+                        let fd = open("/dev/console", O_WRONLY | O_NONBLOCK | O_NOCTTY, 0)
+                        if fd >= 0 { let _ = write(fd, pipes[i].echo); close(fd) }
+                        pipes[i].echo = ""
+                    }
                     if pipes[i].over {
                         // The unit was for one connection, and that is done.
                         let _ = unlink("$pipes_dir/${pipes[i].unit}")
@@ -280,8 +287,10 @@ priv fn take(d: [u8], mut p: Pipe, when: str, mut out: std.bytes.Bytes, mut unit
 priv fn line(l: [u8], mut p: Pipe, when: str, mut out: std.bytes.Bytes, mut units: [u64]) {
     if l.len() == 1 && l[0] == 2 { p.over = true; return }
     if l.len() > 1 && l[0] == 0 {
-        // Who writes from here on: a name and a process number.
+        // Who writes from here on: a name and a process number, and a plus if the console hears it too.
         let who = std.text.from_utf8_lossy(l[1..])
+        p.loud = who.ends_with("+")
+        if p.loud { who = who[0..who.len() - 1].clone() }
         if last_byte(who, ' ') is .Some(k) { p.ident = "${who[0..k].clone()}[${who[k + 1..].clone()}]" }
         return
     }
@@ -292,7 +301,9 @@ priv fn line(l: [u8], mut p: Pipe, when: str, mut out: std.bytes.Bytes, mut unit
         if c < l.len() { record(mut out, mut units, when, l[1] - '0', std.text.from_utf8_lossy(l[a + 1..c]), "bsys[1]", l[c + 1..]); return }
     }
     // `<3>text` sets the priority, as systemd reads it.
-    if l.len() > 3 && l[0] == '<' && l[1] >= '0' && l[1] <= '7' && l[2] == '>' { record(mut out, mut units, when, l[1] - '0', p.unit, p.ident, l[3..]); return }
+    let mark = l.len() > 3 && l[0] == '<' && l[1] >= '0' && l[1] <= '7' && l[2] == '>'
+    if p.loud { p.echo.push("${p.ident}: ${std.text.from_utf8_lossy(if mark { l[3..] } else { l })}\r\n") }
+    if mark { record(mut out, mut units, when, l[1] - '0', p.unit, p.ident, l[3..]); return }
     record(mut out, mut units, when, 6, p.unit, p.ident, l)
 }
 
@@ -534,5 +545,9 @@ test "pipes become records" {
     let units: [u64; 4] = [0; 4]
     take(b"\0prog 12\nhel", mut p, "T", mut out, mut units)
     take(b"lo\n<3>bad\n\x016bsys 1\x1fb.service\x1fStarted b.\n", mut p, "T", mut out, mut units)
+    assert p.echo == ""
+    let quiet = std.bytes.Bytes.new()
+    take(b"\0prog 13+\n<3>worse\n", mut p, "T", mut quiet, mut units)
+    assert p.echo == "prog[13]: worse\r\n" && quiet.to_str()? == "T 3 a.service prog[13]: worse\n"
     assert out.to_str()? == "T 6 a.service prog[12]: hello\nT 3 a.service prog[12]: bad\nT 6 b.service bsys[1]: Started b.\n"
 }

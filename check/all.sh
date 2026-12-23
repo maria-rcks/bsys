@@ -17,7 +17,7 @@ run() { # CHECK SECONDS WORDS NAME
 run broken 120 "" broken; run asked 120 "" asked; run tools 120 "" tools; run paths 90 "" paths; run logins 90 "" logins; run unsafe 60 "" unsafe
 for p in redis-server:redis-server.service memcached:memcached.service at:atd.service postgresql-common:postgresql.service mariadb-server:mariadb.service haproxy:haproxy.service; do run packages 240 "pkg=$p" "package-${p%%:*}"; done
 wait
-check/repair.sh "$img" > "$w/repair" 2>&1; echo "=== end" >> "$w/repair"
+for c in repair watchdog; do check/$c.sh "$img" > "$w/$c" 2>&1; echo "=== end" >> "$w/$c"; done
 for f in "$w"/*; do count "$f" "$(basename "$f")"; done
 check/power.sh "$img" 8 | tee "$w/power"; [ "$(grep -c 'LEFT active active active' "$w/power")" = 8 ] || bad=1
 echo "consoles in $w"

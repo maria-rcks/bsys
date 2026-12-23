@@ -23,7 +23,12 @@ pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, log
     over: bool
     /// Input devices with a button of the machine that is listened to.
     buttons: Vec<(str, i32)>
+    dog: Dog
 }
+
+/// The machine's own watchdog: a clock that restarts the machine when nobody feeds it in time. `wish`
+/// is what the settings ask for, `last` the time for a restart that hangs, both in microseconds.
+priv struct Dog { fd: i32, wish: u64, every: u64, next: u64, until: u64, last: u64, path: str }
 
 pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.Env } {
     let uid = Sys.c_getuid()
@@ -118,7 +123,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
     let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, voice: -1, unsaid: [], told: Map.new(), sliced: Set.new(), news: [], vars: [], spared: number((read_text("/proc/self/oom_score_adj") ?? "0").trim()) is .None, one_bin: link_info("/bin") is .Some(b) && b.is_link(), page: std.bytes.Bytes.with_capacity(2048) }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
-    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, login: -1, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC, later_at: 0, later: "", buttons: [], over: !boot || exists("$run/settled") }
+    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, login: -1, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC, later_at: 0, later: "", buttons: [], dog: if boot { new_dog() } else { Dog { fd: -1, wish: 0, every: 0, next: 0, until: 0, last: 0, path: "" } }, over: !boot || exists("$run/settled") }
 
     watch(ep, s.e.ino, GROUPS, 0)
     let _ = Sys.c_fcntl(3, 2, 1)
@@ -244,7 +249,7 @@ fn Server.pressed(mut s: Server, fd: i32) needs { Sys, std.os.Libc } {
             let code = std.bytes.load_u16_le(b, k * 24 + 18)
             let key = if code == 116 || code == 356 { "HandlePowerKey" } else if code == 408 { "HandleRebootKey" } else { continue }
             let what = if key == "HandlePowerKey" { "poweroff" } else { "reboot" }
-            for f in logind_files() { for l in lines_in(f) { if after(l, "$key=") is .Some(v) { what = v.trim().clone() } } }
+            for f in conf_files("logind.conf") { for l in lines_in(f) { if after(l, "$key=") is .Some(v) { what = v.trim().clone() } } }
             // A desktop may want to ask first.
             for h in list("/run/systemd/inhibit") { let t = read_text("/run/systemd/inhibit/$h") ?? ""; if t.contains("handle-power-key") && t.contains("MODE=block") { what = "ignore" } }
             s.e.log_line(5, "$key was pressed: $what")
@@ -254,11 +259,76 @@ fn Server.pressed(mut s: Server, fd: i32) needs { Sys, std.os.Libc } {
     }
 }
 
-/// logind.conf and its folders, in the order in which they are read.
-priv fn logind_files() -> Vec<str> needs { Sys, std.os.Libc } {
-    let out: Vec<str> = ["/usr/lib/systemd/logind.conf", "/etc/systemd/logind.conf"]
-    out.append_move(settings_files("systemd/logind.conf.d", "", []))
+/// logind.conf or system.conf and its folders, in the order in which they are read.
+priv fn conf_files(name: str) -> Vec<str> needs { Sys, std.os.Libc } {
+    let out: Vec<str> = ["/usr/lib/systemd/$name", "/etc/systemd/$name"]
+    out.append_move(settings_files("systemd/$name.d", "", []))
     out.filter { f => exists(f) }
+}
+
+/// What system.conf says about the machine's watchdog. Without a word it is only used for a restart.
+priv fn new_dog() -> Dog needs { Sys, std.os.Libc } {
+    let d = Dog { fd: -1, wish: 0, every: 0, next: 0, until: mono() + 300 * SEC, last: 600 * SEC, path: "/dev/watchdog0" }
+    for f in conf_files("system.conf") { for l in lines_in(f) {
+        if after(l, "RuntimeWatchdogSec=") is .Some(v) { d.wish = dog_time(v, 0) }
+        if after(l, "RebootWatchdogSec=") is .Some(v) { d.last = dog_time(v, 600 * SEC) }
+        if after(l, "WatchdogDevice=") is .Some(v) && v.trim().len() > 0 { d.path = v.trim().clone() }
+    } }
+    d.next = if d.wish > 0 { 1 } else { 0 }
+    d
+}
+
+/// The largest number means: as the device has it.
+priv fn dog_time(s: str, usual: u64) -> u64 { match s.trim() { "" => usual, "off" | "no" => 0, "default" => std.u64.MAX, _ => span(s, SEC) ?? usual } }
+
+/// Sets the watchdog's time, wakes it if it slept, and answers the seconds it really waits. 0 if there is none.
+fn Dog.wake(mut d: Dog, time_: u64) -> u64 needs { Sys, std.os.Libc } {
+    if d.fd < 0 { d.fd = open(d.path, O_WRONLY, 0) }
+    if d.fd < 0 { return 0 }
+    let v: [i32; 1] = [0]
+    let at = Sys.c_addr32(mut v, b"\0", 0)
+    if time_ != std.u64.MAX { v[0] = std.num.min(std.num.max((time_ + SEC - 1) / SEC, 1), 0x7fff_ffff).to_i32(); let _ = Sys.c_ioctl(d.fd, WDIOC_SETTIMEOUT, at) }
+    v[0] = 2
+    let _ = Sys.c_ioctl(d.fd, WDIOC_SETOPTIONS, at)
+    v[0] = 0
+    let _ = Sys.c_ioctl(d.fd, WDIOC_GETTIMEOUT, at)
+    let _ = Sys.c_ioctl(d.fd, WDIOC_KEEPALIVE, 0)
+    std.num.max(v[0].black_box(), 0).to_u64()
+}
+// Negative, because C's `int` holds 0xC0045706 and 0x80045704, 5 and 7.
+priv const WDIOC_SETTIMEOUT: i32 = -1073457402
+priv const WDIOC_SETOPTIONS: i32 = -2147199228
+priv const WDIOC_KEEPALIVE: i32 = -2147199227
+priv const WDIOC_GETTIMEOUT: i32 = -2147199225
+
+/// Feeds the watchdog twice in its time. Its driver may come some time after the manager.
+fn Server.feed(mut s: Server, now: u64) needs { Sys, std.os.Libc } {
+    if s.dog.fd >= 0 { let _ = Sys.c_ioctl(s.dog.fd, WDIOC_KEEPALIVE, 0); s.dog.next = now + s.dog.every; return }
+    let t = s.dog.wake(s.dog.wish)
+    if t > 0 {
+        s.dog.every = t * SEC / 2
+        s.dog.next = now + s.dog.every
+        s.e.log_line(5, "The machine restarts by itself when this manager says nothing for $t s (${s.dog.path})")
+    } else if now < s.dog.until {
+        // Soon at first, then less and less often.
+        s.dog.every = std.num.min(s.dog.every * 2 + 50_000, 20 * SEC)
+        s.dog.next = now + s.dog.every
+    } else {
+        s.dog.next = 0
+        s.e.log_line(4, "RuntimeWatchdogSec= is set, but this machine has no watchdog at ${s.dog.path}")
+    }
+}
+
+/// The last thing before the machine ends. A restart that hangs is caught, and a machine that is
+/// meant to be off isn't started again.
+fn Server.last_watch(mut s: Server) needs { Sys, std.os.Libc } {
+    if s.ending == "reboot" || s.ending == "kexec" { if s.dog.last > 0 { let _ = s.dog.wake(s.dog.last) }; return }
+    if s.dog.fd < 0 { return }
+    let v: [i32; 1] = [1]
+    let _ = Sys.c_ioctl(s.dog.fd, WDIOC_SETOPTIONS, Sys.c_addr32(mut v, b"\0", 0))
+    let _ = write(s.dog.fd, b"V")
+    close(s.dog.fd)
+    s.dog.fd = -1
 }
 
 /// Finds the part for logins and D-Bus that runs already. Otherwise somebody has to watch its door.
@@ -460,8 +530,9 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             }
             s.e.x.shelf.clear()
         }
+        if s.dog.next > 0 && now >= s.dog.next { s.feed(now) }
         let next = s.e.next_deadline()
-        for t in [s.keep_at, s.end_by, if !s.over { if now < s.settle_at { s.settle_at } else { now + SEC } } else { 0 }, if s.bus < 0 { s.bus_at } else { 0 }, if s.held.len() > 0 && s.ending.len() == 0 { now + 50_000 } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
+        for t in [s.dog.next, s.keep_at, s.end_by, if !s.over { if now < s.settle_at { s.settle_at } else { now + SEC } } else { 0 }, if s.bus < 0 { s.bus_at } else { 0 }, if s.held.len() > 0 && s.ending.len() == 0 { now + 50_000 } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
         if s.e.unsaid.len() > 0 { s.e.pass_on(); if s.e.unsaid.len() > 0 && (next == 0 || next > now + 500_000) { next = now + 500_000 } }
         if s.later_at > 0 { let w = wall(); let t = now + (if s.later_at > w { s.later_at - w } else { 0 }) + 1000; if next == 0 || t < next { next = t } }
         // A stop is over when a group is empty. Its last process may belong to somebody else.
@@ -876,7 +947,7 @@ fn Server.finished(mut s: Server) -> bool needs { Sys, std.os.Libc } {
     if s.logger > 0 { let _ = send(s.logger, 15); sleep_ms(20) }
     if s.keeper > 0 { let _ = send(s.keeper, 9) }
     if s.bus > 0 { let _ = send(s.bus, 9) }
-    if s.boot { last_steps(s.ending) }
+    if s.boot { s.last_watch(); last_steps(s.ending) }
     for n in ["state", "keeper", "logger", "bus", "login", "control", "notify"] { let _ = unlink("${s.e.run}/$n") }
     true
 }

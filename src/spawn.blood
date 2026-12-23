@@ -80,7 +80,7 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
     if err != 0 { return err }
     if s.fifo.len() > 0 {
         let name = if u.ident.len() > 0 { u.ident.clone() } else { base_of(c.path) }
-        let line = "\0$name ${Sys.c_getpid()}\n"
+        let line = "\0$name ${Sys.c_getpid()}${if u.stdout.ends_with("+console") || u.stderr.ends_with("+console") { "+" } else { "" }}\n"
         let fd = open(s.fifo, O_RDWR | O_NONBLOCK, 0)
         if fd >= 0 { let _ = write(fd, line) }
         close(fd)
@@ -354,6 +354,7 @@ priv fn one_output(u: Unit, s: Start, how: str, input: i32) -> i32 needs { Sys, 
     match how {
         "null" => return open("/dev/null", O_WRONLY, 0)
         "tty" => return open(u.tty, O_RDWR, 0)
+        "kmsg" | "kmsg+console" => return open("/dev/kmsg", O_WRONLY, 0)
         "socket" => if s.link >= 0 { return s.link }
         "inherit" => if u.stdin != "null" { return input }
         _ => {

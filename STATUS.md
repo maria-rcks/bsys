@@ -31,7 +31,9 @@
 | `check/paths.sh`: path units, which systemd answers the same | 14 of 14. A path starts its unit after 9 to 20 ms, and nothing wakes the manager while it waits |
 | `check/patterns.py`: random patterns, compared with Python | 4,499 of 4,500 the same. The last one is too much for Python |
 | `check/tools.sh`: the small tools with their options, clock times, circles, and somebody who holds all connections | 26 of 26, and systemd answers the 22 that it can the same |
-| `check/repair.sh`: a missing disk, one that may be missing, a broken one, `emergency` and `rescue` on the kernel's line, and a restart from there | 9 of 9. A log line that wakes syslog doesn't end emergency mode |
+| `check/repair.sh`: a missing disk, one that may be missing, a broken one, `emergency` and `rescue` on the kernel's line, a restart from there, and a timer that goes on in emergency mode and brings the machine back | 10 of 10. A log line that wakes syslog doesn't end emergency mode |
+| `check/watchdog.sh`: `RuntimeWatchdogSec=` and `RebootWatchdogSec=` with a watchdog of the machine | 3 of 3. It is fed, a manager that hangs leads to a restart, and a new manager goes on feeding it |
+| `check/host.sh`: a system that is a file on another disk, as after a take-over | 6 of 6. The disk below is clean when the machine is off. Under Debian its journal is left open |
 | `check/network.sh`: the same configurations through bsys and through Debian's `ifup` | 7 of 7 end the same. A server that answers only after 70 s is still heard |
 | `check/devices.sh`: every device of one machine, by bsys and by systemd's udev with the same rules | 706 of 706 records and 428 of 428 nodes and links the same |
 | `check/logins.sh`: su, SSH, sessions, a login without D-Bus, the user's services, lingering, bus activation, syslog | 25 of 25, 22 of them as on stock Debian |
@@ -93,7 +95,7 @@ An earlier version of this page had 67 ms against 78 s. That was journalctl 255,
 - Without control groups a stop reaches only a service's own process, not what that one started. Without named pipes what services print is not kept. bsys says both on the console when it starts.
 - Automounts are skipped. Path units with a pattern in the name of a folder are looked at twice a second; all others wait for the kernel's word.
 - `systemctl edit`.
-- **Emergency mode** starts when a disk of `/etc/fstab` is missing or can't be repaired, and by `emergency` or `rescue` on the kernel's line. It has not run with bloodos's dead man's switch yet.
+- **Emergency mode** starts when a disk of `/etc/fstab` is missing or can't be repaired, and by `emergency` or `rescue` on the kernel's line. A timer with `IgnoreOnIsolate=yes` goes on in it. It has not run with bloodos itself yet.
 - Up to two seconds of log are lost in a power cut.
 
 ## What is hard
@@ -115,15 +117,15 @@ An earlier version of this page had 67 ms against 78 s. That was journalctl 255,
 
 The entry test is in `BOUNDARY.md` of the bos repository: `os/check/check.sh`, `os/check/restore.sh` and `os/takeover/check/check.sh`, three times in a row, and a machine that ran the Python version keeps its drift, snapshots and last good system.
 
-Two gaps in bsys that this test will hit, both untested:
+Two things that this test needs. Both work in the checks here, neither has run with bloodos:
 
-- **Emergency mode.** A missing disk in `/etc/fstab` has to lead there, and bloodos's dead man's switch has to run in it. bsys has both now; the test with bloodos is still to come.
-- **The old system's disk after a take-over** (`/run/bloodos/host`). The running system is a file on it. At the end bsys makes only `/` read-only, not a disk below it that can't be unmounted.
+- **Emergency mode.** A missing disk in `/etc/fstab` has to lead there, and bloodos's dead man's switch has to run in it. Both work in `check/repair.sh`, with a timer like bloodos's own; the test with bloodos is still to come.
+- **The old system's disk after a take-over** (`/run/bloodos/host`). The running system is a file on it, so it can't be unmounted. At the end bsys makes `/` read-only and then freezes the disk below, which closes its journal. `check/host.sh` does that with a disk like it; the test with bloodos is still to come.
 
 What its image uses, by the list of its agent. "In the code" means only that bsys reads the setting; none of it has run with that image.
 
-- **First, because a gap can leave a machine out of reach:** emergency mode when a local mount fails, with timers that go on in it (built, not tested with that image). `systemctl reboot` and `reboot --force` from there. `RuntimeWatchdogSec=` and `RebootWatchdogSec=` (missing). A `/run` that comes from the start disk stays, and the disk at `/run/bloodos/host` is never unmounted (untested).
-- **Missing altogether:** `StandardOutput=journal+console`, `system.conf.d`, `user.conf.d`, `sleep.conf.d`, `environment.d`, `systemd-run`, and the parts for networkd's files, `networkctl`, `systemd-networkd-wait-online`, names (resolved) and time (timesyncd).
+- **First, because a gap can leave a machine out of reach:** emergency mode when a local mount fails, with timers that go on in it (built, not tested with that image). `systemctl reboot` and `reboot --force` from there. `RuntimeWatchdogSec=` and `RebootWatchdogSec=` (built). A `/run` that comes from the start disk stays, and the disk at `/run/bloodos/host` stays until the end (tested with a disk like it).
+- **Missing altogether:** all other settings of `system.conf.d`, `user.conf.d`, `sleep.conf.d`, `environment.d`, `systemd-run`, and the parts for networkd's files, `networkctl`, `systemd-networkd-wait-online`, names (resolved) and time (timesyncd).
 - **In the code:** `fstab` with labels, bind mounts, `nofail` and `x-systemd.device-timeout`, limits on slices, an `uninitialized` machine-id, lingering users, `LoadCredential=`, timers with `Persistent=` and `RandomizedDelaySec=`, `IOSchedulingClass=`, memory and processor settings, `Delegate=`, `systemctl` with `--global`, `--no-block`, `--failed` and `mask`.
 - **Packages:** the hooks `DPkg::Pre-Invoke` (takes the snapshot; without it there is no undo) and `Post-Invoke`, `dpkg-query --admindir`, `apt-mark showmanual`, pins, `--force-confold`, and a readable `/var/lib/dpkg/status`.
 - **Going back and forth:** an undo brings back the old manager, but not `/home`, `/var/log` and `/var/lib/bloodos`. What bsys writes there must let systemd start afterwards, and the other way round (untested). `/sbin/init` belongs to bsys's own package, which excludes `systemd-sysv`. If both are ever to be installed together, the link needs a `dpkg-divert`, and a test that reinstalls `systemd-sysv`.

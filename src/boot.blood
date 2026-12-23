@@ -100,6 +100,9 @@ pub fn run_generators() needs { Sys, std.os.Libc, std.sys.Env } {
     for p in pids { let _ = send(p, 9) }
 }
 
+/// 0xC0045877, which is negative in C's `int`.
+priv const FIFREEZE: i32 = -1073457033
+
 /// Every service is gone. The rest of the processes goes, the disks are written, and the machine
 /// ends the way it was asked to.
 pub fn last_steps(how: str) needs { Sys, std.os.Libc } {
@@ -109,19 +112,42 @@ pub fn last_steps(how: str) needs { Sys, std.os.Libc } {
     let _ = try { Sys.c_kill(-1, 9)? } catch { std.os.Errno { .. } => 0 }
     Sys.c_sync()
     // From the last mount back to the first. What can't go away becomes read-only.
+    let stay: Vec<(str, str)> = []
     for _ in 0..3 {
-        let places: Vec<str> = []
-        for l in (read_text("/proc/self/mountinfo") ?? "").split("\n") { let f = fields(l); if f.len() > 4 { places.push(f[4].replace("\\040", " ")) } }
-        let left = false
-        while (try places.pop()).ok() is .Some(p) {
-            if p == "/" || p == "/proc" || p == "/dev" || p == "/sys" || p.starts_with("/proc/") || p.starts_with("/sys/") || p.starts_with("/dev/") || p == "/run" { continue }
-            if Sys.c_umount(cstr(p).view_of(), 0) != 0 { left = true }
-        }
-        if !left { break }
+        let places = disks_in_use()
+        stay = []
+        while (try places.pop()).ok() is .Some(p) { if Sys.c_umount(cstr(p.0).view_of(), 0) != 0 { stay.push(p) } }
+        if stay.len() == 0 { break }
     }
     let _ = try { Sys.c_mount(b"\0", b"/\0", b"\0", 32 | MS_RDONLY, b"\0")? } catch { std.os.Errno { .. } => -1 }
     Sys.c_sync()
+    // A system can be a file on another disk, which then can't go away before it, and not become
+    // read-only either. Frozen, that disk has written everything and closed its journal.
+    for m in stay {
+        // A disk on the net may be out of reach, and would keep the machine from its end.
+        if !m.1.starts_with("/dev/") { continue }
+        let p = m.0.clone()
+        let done: i32 = try { Sys.c_mount(b"\0", cstr(p).view_of(), b"\0", 32 | MS_RDONLY, b"\0")? } catch { std.os.Errno { .. } => -1 }
+        if done == 0 { continue }
+        let fd = open(p, O_RDONLY | O_DIRECTORY, 0)
+        if fd >= 0 { let _ = Sys.c_ioctl(fd, FIFREEZE, 0) }
+    }
     let _ = Sys.c_reboot(match how { "reboot" | "kexec" => 0x01234567, "halt" => 0xcdef0123u32.to_i32(), _ => 0x4321fedc })
+}
+
+/// Where something is mounted, and what, in the order of mounting, but for the root and what the kernel makes up.
+priv fn disks_in_use() -> Vec<(str, str)> needs { Sys, std.os.Libc } {
+    let out: Vec<(str, str)> = []
+    for l in (read_text("/proc/self/mountinfo") ?? "").split("\n") {
+        let f = fields(l)
+        if f.len() < 5 { continue }
+        let p = f[4].replace("\\040", " ")
+        if p == "/" || p == "/proc" || p == "/dev" || p == "/sys" || p.starts_with("/proc/") || p.starts_with("/sys/") || p.starts_with("/dev/") || p == "/run" { continue }
+        let from = ""
+        for i in 6..f.len() { if f[i] == "-" && i + 2 < f.len() { from = f[i + 2].clone(); break } }
+        out.push((p, from))
+    }
+    out
 }
 
 /// Whether any process but this one, process 1 and the kernel's own is left.
