@@ -33,7 +33,10 @@ A Blood program ends when an index is out of range. Here that ends one part for 
 
 ## The boundary to bloodos
 
-bloodos keeps the image, the kernel, disks, GRUB and its `env` file, the installer, and taking over machines. bsys takes services, logs, logins, network setup, time, temporary files and packages, and later the `bloodos` command. Both read and write the same files: `/etc/bloodos/machine.toml`, `/var/lib/bloodos/*.json`, the machines repository, the `@N` systems with `snapshots/*.json`, and `current`, `good` and `tries` in the GRUB `env`.
+`os/BOUNDARY.md` in the btools repository holds the shared formats and the entry test. Neither side changes one without a word to the other.
+
+- **bloodos keeps** the image, the disk layout and first start, the boot menu with its counter, taking over running machines, secrets, and backups with restore.
+- **bsys takes** services, logs, logins, network setup, time, temporary files and packages first. The `bloodos` command follows: snapshots, undo, the last good system, the health check, sync, drift, offer, signatures, which machine goes first, and status. For secrets and backups it calls bloodos's programs.
 
 A stock Debian with bsys must first pass every check in `check/` and bloodos's own. It is not ready for a real machine.
 

@@ -69,9 +69,26 @@ Medians, slowest in brackets, interleaved on the same machine.
 1. The security settings above and `DynamicUser`, because without them bsys is a step back in safety.
 2. `tmpfiles`, `sysusers`, presets at the first boot, and mounts from `/etc/fstab` without systemd's generators.
 3. Packages: read Debian's signed lists, install and remove `.deb` files, dpkg's database, then `apt` and `dpkg` calls. Compare with the real ones on every package with a service.
-4. Snapshots, undo, sync and the way back after a bad boot, with bloodos's file formats and checks.
+4. Snapshots, undo, sync and the way back after a bad boot, with bloodos's file formats and checks. See below.
 5. Logins, devices, network setup, names and time without systemd's programs.
 6. Service folders of OpenRC, runit, s6 and dinit, SysV scripts, crontabs and supervisord files.
+
+## Before bsys takes over the `bloodos` command
+
+The entry test is in btools's `os/BOUNDARY.md`: `os/check/check.sh`, `os/check/restore.sh` and `os/takeover/check/check.sh`, three times in a row, and a machine that ran the Python version keeps its drift, snapshots and last good system.
+
+Two gaps in bsys that this test will hit, both untested:
+
+- **Emergency mode.** A missing disk in `/etc/fstab` has to lead there, and bloodos's dead man's switch has to run in it. bsys only starts `emergency.target` beside everything else, and has no `isolate`.
+- **The old system's disk after a take-over** (`/run/bloodos/host`). The running system is a file on it. At the end bsys makes only `/` read-only, not a disk below it that can't be unmounted.
+
+Five behaviors to copy, each of which cost bloodos a bug:
+
+1. Copy the system for "last good" when the health check begins, not when it turns healthy.
+2. A network outage alone never leads back. If it was suspected and the old system has no network either, return to the new one.
+3. The dead man's switch mounts the boot partition itself in emergency mode.
+4. An undone file is not applied again until the repository changes it.
+5. A fast-forward merge of a machine's own commit is unsigned, so it is refused.
 
 ## How to work on it
 
