@@ -27,7 +27,7 @@ print('const CALLS: str = """')
 for n in sorted(x64.keys() | x86.keys()):
     print(f"    {n} {x64.get(n, '-')} {x86.get(n, '-')}")
 print('    """\n')
-print("/// Each line: a group and what is in it, which can be other groups.")
+print("/// Each line: a group and what is in it, which can be other groups. From systemd, LGPL-2.1-or-later: see THIRD-PARTY.md.")
 print('const CALL_GROUPS: str = """')
 for g, m in groups.items():
     if g != "@known":
