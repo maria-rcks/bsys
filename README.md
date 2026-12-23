@@ -1,4 +1,7 @@
-# bsys
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
+  <img src="logo/wordmark-light.svg" alt="bsys" height="56">
+</picture>
 
 One program that starts, supervises, installs, syncs and undoes everything on a machine.
 
