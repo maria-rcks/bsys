@@ -58,7 +58,7 @@ The module for PAM is a library of its own, because `sshd` and `su` load it. It 
 
 ## The boundary to bloodos
 
-`os/BOUNDARY.md` in the btools repository holds the shared formats and the entry test. Neither side changes one without a word to the other.
+`BOUNDARY.md` in the bos repository holds the shared formats and the entry test. Neither side changes one without a word to the other.
 
 - **bloodos keeps** the image, the disk layout and first start, the boot menu with its counter, taking over running machines, secrets, and backups with restore.
 - **bsys takes** services, logs, logins, network setup, time, temporary files and packages first. The `bloodos` command follows: snapshots, undo, the last good system, the health check, sync, drift, offer, signatures, which machine goes first, and status. For secrets and backups it calls bloodos's programs.

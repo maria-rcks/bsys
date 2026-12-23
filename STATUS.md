@@ -90,12 +90,20 @@ bsys uses its own start disk and network setup here, systemd those of Debian (`i
 
 ## Before bsys takes over the `bloodos` command
 
-The entry test is in btools's `os/BOUNDARY.md`: `os/check/check.sh`, `os/check/restore.sh` and `os/takeover/check/check.sh`, three times in a row, and a machine that ran the Python version keeps its drift, snapshots and last good system.
+The entry test is in `BOUNDARY.md` of the bos repository: `os/check/check.sh`, `os/check/restore.sh` and `os/takeover/check/check.sh`, three times in a row, and a machine that ran the Python version keeps its drift, snapshots and last good system.
 
 Two gaps in bsys that this test will hit, both untested:
 
 - **Emergency mode.** A missing disk in `/etc/fstab` has to lead there, and bloodos's dead man's switch has to run in it. bsys only starts `emergency.target` beside everything else, and has no `isolate`.
 - **The old system's disk after a take-over** (`/run/bloodos/host`). The running system is a file on it. At the end bsys makes only `/` read-only, not a disk below it that can't be unmounted.
+
+What its image uses, by the list of its agent. "In the code" means only that bsys reads the setting; none of it has run with that image.
+
+- **First, because a gap can leave a machine out of reach:** emergency mode when a local mount fails, with timers that go on in it (`IgnoreOnIsolate=` is read, but there is no `isolate`). `systemctl reboot` and `reboot --force` from there. `RuntimeWatchdogSec=` and `RebootWatchdogSec=` (missing). A `/run` that comes from the start disk stays, and the disk at `/run/bloodos/host` is never unmounted (untested).
+- **Missing altogether:** `x-systemd.device-timeout`, `StandardOutput=journal+console`, `system.conf.d`, `user.conf.d`, `sleep.conf.d`, `environment.d`, `systemd-run`, limits on slices, and the parts for networkd's files, `networkctl`, `systemd-networkd-wait-online`, names (resolved) and time (timesyncd).
+- **In the code:** `fstab` with labels, bind mounts and `nofail`, an `uninitialized` machine-id, lingering users, `LoadCredential=`, timers with `Persistent=` and `RandomizedDelaySec=`, `IOSchedulingClass=`, memory and processor settings, `Delegate=`, `systemctl` with `--global`, `--no-block`, `--failed` and `mask`.
+- **Packages:** the hooks `DPkg::Pre-Invoke` (takes the snapshot; without it there is no undo) and `Post-Invoke`, `dpkg-query --admindir`, `apt-mark showmanual`, pins, `--force-confold`, and a readable `/var/lib/dpkg/status`.
+- **Beside it:** rootless podman with a divided group and the user's D-Bus, `dbus-broker`, and T3 Code's own user unit, which updates and restarts itself.
 
 Five behaviors to copy, each of which cost bloodos a bug:
 
