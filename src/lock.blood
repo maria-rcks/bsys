@@ -116,10 +116,10 @@ enum Test {
     Always
 }
 
-struct Rule { call: str, arg: u32, when: Test, action: u32 }
+struct CallRule { call: str, arg: u32, when: Test, action: u32 }
 
 /// A program that lets everything through but what a rule names.
-priv fn rules(c: Calls, list: Vec<Rule>) -> Vec<u64> {
+priv fn rules(c: Calls, list: Vec<CallRule>) -> Vec<u64> {
     let one = part_of_rules(c, list, false)
     let two = part_of_rules(c, list, true)
     let out: Vec<u64> = [load(4), op(0x15, 0, 1, ARCH_64), jump(3), op(0x15, 0, 1, ARCH_32), jump(4 + one.len()), answer(KILL)]
@@ -131,7 +131,7 @@ priv fn rules(c: Calls, list: Vec<Rule>) -> Vec<u64> {
     out
 }
 
-priv fn part_of_rules(c: Calls, list: Vec<Rule>, small: bool) -> Vec<u64> {
+priv fn part_of_rules(c: Calls, list: Vec<CallRule>, small: bool) -> Vec<u64> {
     let out: Vec<u64> = []
     for r in list {
         let i = c.names.lookup(r.call) ?? continue
@@ -152,7 +152,7 @@ priv fn part_of_rules(c: Calls, list: Vec<Rule>, small: bool) -> Vec<u64> {
     out
 }
 
-priv fn never(call: str) -> Rule { Rule { call: call.clone(), arg: 0, when: .Always, action: EPERM } }
+priv fn never(call: str) -> CallRule { CallRule { call: call.clone(), arg: 0, when: .Always, action: EPERM } }
 
 /// The calls that would undo a protection, for each setting that is only a list of calls.
 priv fn deny(c: Calls, names_: Vec<str>) -> Vec<u64> {
@@ -221,20 +221,20 @@ pub fn filters_of(u: Unit, mut bad: Vec<str>) -> Vec<Vec<u64>> {
         let shut = if not { mask } else { all & ~mask }
         // `clone3` hides its flags behind an address, so programs are sent back to `clone`. A type
         // of 0 for `setns` means any.
-        let r: Vec<Rule> = [
-            Rule { call: "clone3", arg: 0, when: .Always, action: ENOSYS }
-            Rule { call: "clone", arg: 0, when: .Bits { mask: shut & ~0x80 }, action: EPERM }
-            Rule { call: "unshare", arg: 0, when: .Bits { mask: shut }, action: EPERM }
-            Rule { call: "setns", arg: 1, when: .Is { value: 0 }, action: EPERM }
-            Rule { call: "setns", arg: 1, when: .Bits { mask: shut }, action: EPERM }
+        let r: Vec<CallRule> = [
+            CallRule { call: "clone3", arg: 0, when: .Always, action: ENOSYS }
+            CallRule { call: "clone", arg: 0, when: .Bits { mask: shut & ~0x80 }, action: EPERM }
+            CallRule { call: "unshare", arg: 0, when: .Bits { mask: shut }, action: EPERM }
+            CallRule { call: "setns", arg: 1, when: .Is { value: 0 }, action: EPERM }
+            CallRule { call: "setns", arg: 1, when: .Bits { mask: shut }, action: EPERM }
         ]
         if shut != 0 { out.push(rules(c, r)) }
     }
     if l.no_wx {
-        let r: Vec<Rule> = []
-        for n in ["mmap", "mmap2"] { r.push(Rule { call: n.clone(), arg: 2, when: .All { mask: 6 }, action: EPERM }) }
-        for n in ["mprotect", "pkey_mprotect"] { r.push(Rule { call: n.clone(), arg: 2, when: .Bits { mask: 4 }, action: EPERM }) }
-        r.push(Rule { call: "shmat", arg: 2, when: .Bits { mask: 0x8000 }, action: EPERM })
+        let r: Vec<CallRule> = []
+        for n in ["mmap", "mmap2"] { r.push(CallRule { call: n.clone(), arg: 2, when: .All { mask: 6 }, action: EPERM }) }
+        for n in ["mprotect", "pkey_mprotect"] { r.push(CallRule { call: n.clone(), arg: 2, when: .Bits { mask: 4 }, action: EPERM }) }
+        r.push(CallRule { call: "shmat", arg: 2, when: .Bits { mask: 0x8000 }, action: EPERM })
         // The old call of 32-bit programs takes everything behind one address, and `ipc` does too.
         out.push(rules(c, r))
         let t = Table.new(ALLOW, ALLOW)
@@ -242,16 +242,16 @@ pub fn filters_of(u: Unit, mut bad: Vec<str>) -> Vec<Vec<u64>> {
         out.push(t.program())
     }
     if l.no_realtime {
-        let r: Vec<Rule> = []
+        let r: Vec<CallRule> = []
         // SCHED_OTHER, BATCH and IDLE stay. The newer call hides its policy behind an address.
-        for n in [1u32, 2, 4, 6, 7] { for more in [0u32, 0x4000_0000] { r.push(Rule { call: "sched_setscheduler", arg: 1, when: .Is { value: n | more }, action: EPERM }) } }
+        for n in [1u32, 2, 4, 6, 7] { for more in [0u32, 0x4000_0000] { r.push(CallRule { call: "sched_setscheduler", arg: 1, when: .Is { value: n | more }, action: EPERM }) } }
         r.push(never("sched_setattr"))
         out.push(rules(c, r))
     }
     if l.no_suid {
-        let r: Vec<Rule> = []
-        for n in [("chmod", 1u32), ("fchmod", 1), ("fchmodat", 2), ("fchmodat2", 2), ("mkdir", 1), ("mkdirat", 2), ("mknod", 1), ("mknodat", 2), ("creat", 1)] { r.push(Rule { call: n.0.clone(), arg: n.1, when: .Bits { mask: 3072 }, action: EPERM }) }
-        r.push(Rule { call: "openat2", arg: 0, when: .Always, action: ENOSYS })
+        let r: Vec<CallRule> = []
+        for n in [("chmod", 1u32), ("fchmod", 1), ("fchmodat", 2), ("fchmodat2", 2), ("mkdir", 1), ("mkdirat", 2), ("mknod", 1), ("mknodat", 2), ("creat", 1)] { r.push(CallRule { call: n.0.clone(), arg: n.1, when: .Bits { mask: 3072 }, action: EPERM }) }
+        r.push(CallRule { call: "openat2", arg: 0, when: .Always, action: ENOSYS })
         out.push(rules(c, r))
         out.push(open_program(c))
     }

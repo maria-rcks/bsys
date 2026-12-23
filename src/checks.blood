@@ -33,7 +33,7 @@ pub fn check_met(c: Check, f: Facts) -> bool needs { Sys, std.os.Libc, std.sys.E
 }
 
 /// Whether the file system can be written, whatever the file's own mode says.
-priv fn can_write(path: str) -> bool needs { Sys, std.os.Libc } {
+pub fn can_write(path: str) -> bool needs { Sys, std.os.Libc } {
     let p = cstr(path)
     let len = p.len()
     let at = Sys.c_addr(mut p.slice_mut(0, len), b"\0", 0)

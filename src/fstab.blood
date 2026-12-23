@@ -1,0 +1,165 @@
+/// What isn't a unit file but has to become one: /etc/fstab, consoles, and SysV scripts.
+namespace bsys
+
+pub struct Line { what: str, at: str, fs: str, options: Vec<str>, check: u64 }
+
+/// The lines of an fstab. Blanks inside a field are written as `\040`.
+pub fn read_fstab(path: str) -> Vec<Line> needs { Sys, std.os.Libc } {
+    let out: Vec<Line> = []
+    for l in lines_in(path) {
+        let f = fields(l)
+        if f.len() < 3 { continue }
+        let clear = [w.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\") for w in f]
+        out.push(Line { what: device_of(clear[0]), at: if clear[1].len() > 1 { before(clear[1], "/") ?? clear[1].clone() } else { clear[1].clone() }, fs: clear[2].clone(), options: if f.len() > 3 { clear[3].split(",") } else { ["defaults"] }, check: if f.len() > 5 { number(f[5]) ?? 0 } else { 0 } })
+    }
+    out
+}
+
+/// `UUID=x`, `LABEL=y`, `PARTUUID=z` as the link that the device manager makes.
+priv fn device_of(w: str) -> str {
+    for k in [("UUID=", "by-uuid"), ("LABEL=", "by-label"), ("PARTUUID=", "by-partuuid"), ("PARTLABEL=", "by-partlabel"), ("ID=", "by-id")] {
+        if after(w, k.0) is .Some(v) {
+            let t = v.replace("\"", "")
+            if k.1 == "by-uuid" || k.1 == "by-partuuid" { t = lower_unless_fat(t) }
+            // Names of labels are written with codes for what a file name can't hold.
+            return "/dev/disk/${k.1}/${if k.1 == "by-label" || k.1 == "by-partlabel" { label_name(t) } else { t }}"
+        }
+    }
+    w.clone()
+}
+
+/// FAT and NTFS have short numbers in large letters. Others are small.
+priv fn lower_unless_fat(t: str) -> str { if t.len() == 36 { lower(t) } else { t.clone() } }
+
+priv fn label_name(t: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let d: [u8] = t
+    for c in d { if std.text.is_ascii_alnum(c) || c > 127 || std.bytes.find_byte(b"#+-.:=@_", 0, 8, c) < 8 { b.push_byte(c) } else { b.push_str("\\x"); b.push_hex(c.to_u64(), 2, std.enc.Case.Lower) } }
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn put_unit(dir: str, name: str, text: str) needs { Sys, std.os.Libc } { let _ = replace_file("$dir/$name", text, 420, false) }
+
+priv fn wanted(dir: str, by: str, how: str, name: str) needs { Sys, std.os.Libc } {
+    let _ = mkdirs("$dir/$by.$how", 493)
+    let _ = symlink("../$name", "$dir/$by.$how/$name")
+}
+
+/// The value of `x-systemd.NAME=` options, and `comment=systemd.NAME`.
+priv fn extra(l: Line, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in l.options { out.push(after(o, "x-systemd.$name=") ?? after(o, "comment=systemd.$name=") ?? continue) }
+    out
+}
+
+/// Writes a unit for each line of /etc/fstab.
+pub fn units_from_fstab(dir: str) needs { Sys, std.os.Libc } {
+    if on_command_line("fstab=no") { return }
+    for l in read_fstab("/etc/fstab") {
+        let o: view Vec<str> = l.options
+        let auto = !has(o, "noauto")
+        let may = has(o, "nofail")
+        let kept = o.filter { w => !w.starts_with("x-") && !w.starts_with("comment=") && w != "nofail" && w != "noauto" && w != "auto" }
+        let text = "# Made from /etc/fstab at this start\n[Unit]\nDocumentation=man:fstab(5)\nSourcePath=/etc/fstab\n"
+        for v in extra(l, "requires") { let u = unit_for(v); text.push("Requires=$u\nAfter=$u\n") }
+        for v in extra(l, "after") { text.push("After=${unit_for(v)}\n") }
+        for v in extra(l, "before") { text.push("Before=${unit_for(v)}\n") }
+        for v in extra(l, "requires-mounts-for") { text.push("RequiresMountsFor=$v\n") }
+        let time_ = extra(l, "device-timeout")
+        if time_.len() > 0 && l.what.starts_with("/dev/") {
+            let dev = "${escape_name(l.what, true)}.device"
+            let _ = mkdirs("$dir/$dev.d", 493)
+            put_unit("$dir/$dev.d", "50-device-timeout.conf", "[Unit]\nJobRunningTimeoutSec=${time_[0]}\n")
+        }
+        if l.fs == "swap" {
+            let name = "${escape_name(l.what, true)}.swap"
+            put_unit(dir, name, "$text\n[Swap]\nWhat=${l.what}\nOptions=${join(kept.filter { w => w != "sw" && w != "defaults" }, ",")}\n")
+            if auto { wanted(dir, "swap.target", if may { "wants" } else { "requires" }, name) }
+            continue
+        }
+        if !l.at.starts_with("/") || l.fs == "ignore" || l.fs == "none" && !has(o, "bind") && !has(o, "rbind") { continue }
+        if has(["/proc", "/sys", "/dev", "/dev/shm", "/dev/pts", "/run"], l.at) { continue }
+        let name = "${escape_name(l.at, true)}.mount"
+        let net = has(["nfs", "nfs4", "cifs", "smb3", "sshfs", "ceph", "glusterfs", "9p", "fuse.sshfs"], l.fs) || has(o, "_netdev")
+        let target = if net { "remote-fs.target" } else { "local-fs.target" }
+        if auto && !may && l.at != "/" { text.push("Before=$target\n") }
+        if l.check > 0 && l.what.starts_with("/dev/") {
+            if l.at == "/" { wanted(dir, "local-fs.target", "wants", "systemd-fsck-root.service") } else {
+                let f = "systemd-fsck@${escape_name(l.what, true)}.service"
+                text.push("Requires=$f\nAfter=$f\n")
+            }
+        }
+        if may { text.push("DefaultDependencies=no\nConflicts=umount.target\nBefore=umount.target\nAfter=${if net { "remote-fs-pre.target" } else { "local-fs-pre.target" }}\n") }
+        put_unit(dir, name, "$text\n[Mount]\nWhat=${l.what}\nWhere=${l.at}\nType=${l.fs}\nOptions=${join(kept, ",")}\n")
+        if l.at == "/" { wanted(dir, "local-fs.target", "wants", "systemd-remount-fs.service") }
+        if auto { wanted(dir, target, if may { "wants" } else { "requires" }, name) }
+        for v in extra(l, "wanted-by") { wanted(dir, unit_for(v), "wants", name) }
+        for v in extra(l, "required-by") { wanted(dir, unit_for(v), "requires", name) }
+        if has(o, "x-systemd.growfs") { complain("fstab: x-systemd.growfs of ${l.at} is not supported yet") }
+        if has(o, "x-systemd.automount") { complain("fstab: x-systemd.automount of ${l.at} is not supported yet, so it is mounted at the start") }
+    }
+}
+
+/// A unit's name, or the mount or device of a path.
+priv fn unit_for(v: str) -> str { if v.starts_with("/dev/") { "${escape_name(v, true)}.device" } else if v.starts_with("/") { "${escape_name(v, true)}.mount" } else { v.clone() } }
+
+/// A login prompt on each serial or virtual console that the kernel writes to.
+pub fn units_for_consoles(dir: str) needs { Sys, std.os.Libc } {
+    if virtual_kind().0 == "container" { wanted(dir, "getty.target", "wants", "console-getty.service"); return }
+    for c in fields(read_text("/sys/class/tty/console/active") ?? "") {
+        // tty0 stands for whichever screen is in front, and getty@tty1 looks after those.
+        if after(c, "tty") is .Some(n) && number(n) is .Some(_) { continue }
+        if exists("/dev/$c") { let _ = mkdirs("$dir/getty.target.wants", 493); let _ = symlink("/usr/lib/systemd/system/serial-getty@.service", "$dir/getty.target.wants/serial-getty@$c.service") }
+    }
+}
+
+/// `/etc/init.d/NAME` without a unit of its own becomes one, by the comment block at its top.
+pub fn units_from_scripts(dir: str, x: Index) needs { Sys, std.os.Libc } {
+    for n in list("/etc/init.d") {
+        let base = before(n, ".sh") ?? n.clone()
+        if !good_name("$base.service") || x.files.contains("$base.service") || Sys.c_access(cstr("/etc/init.d/$n").view_of(), 1) != 0 { continue }
+        let t = read_text("/etc/init.d/$n") ?? continue
+        let from = t.find("### BEGIN INIT INFO") ?? continue
+        let head = t[from..t.find_from("### END INIT INFO", from) ?? t.len()].clone()
+        let desc = ""
+        let needs_: Vec<str> = []
+        let first: Vec<str> = []
+        for l in head.split("\n") {
+            let k = at_byte(l, ':')
+            if !l.starts_with("#") || k == l.len() { continue }
+            let v = l[k + 1..].trim()
+            match l[1..k].trim() {
+                "Short-Description" => desc = v
+                "Required-Start" | "Should-Start" => for w in fields(v) { needs_.push(w.clone()) }
+                "X-Start-Before" => for w in fields(v) { first.push(w.clone()) }
+                "Provides" => for w in fields(v) { if w != base && !w.starts_with("$$") && good_name("$w.service") && !x.files.contains("$w.service") { let _ = symlink("$base.service", "$dir/$w.service") } }
+                _ => ()
+            }
+        }
+        let text = "# Made from /etc/init.d/$n at this start\n[Unit]\nDocumentation=man:systemd-sysv-generator(8)\nSourcePath=/etc/init.d/$n\nDescription=LSB: $desc\n"
+        for w in needs_ { if facility(w) is .Some(u) { text.push("After=$u\n${if u.ends_with("-online.target") { "Wants=$u\n" } else { "" }}") } }
+        for w in first { if facility(w) is .Some(u) { text.push("Before=$u\n") } }
+        text.push("\n[Service]\nType=forking\nRestart=no\nTimeoutSec=5min\nIgnoreSIGPIPE=no\nKillMode=process\nGuessMainPID=no\nRemainAfterExit=yes\nSuccessExitStatus=5 6\nExecStart=/etc/init.d/$n start\nExecStop=/etc/init.d/$n stop\n")
+        if head.contains("reload") || t.contains("reload)") { text.push("ExecReload=/etc/init.d/$n reload\n") }
+        put_unit(dir, "$base.service", text)
+        // Enabled where a link to start it lies in the folder of a run level.
+        for r in [("2", "multi-user.target"), ("3", "multi-user.target"), ("4", "multi-user.target"), ("5", "graphical.target")] {
+            for k in list("/etc/rc${r.0}.d") { if k.starts_with("S") && k.len() > 3 && k[3..].clone() == n { wanted(dir, r.1, "wants", "$base.service") } }
+        }
+    }
+    if Sys.c_access(cstr("/etc/rc.local").view_of(), 1) == 0 { wanted(dir, "multi-user.target", "wants", "rc-local.service") }
+}
+
+/// The names that such scripts use for parts of the system.
+priv fn facility(w: str) -> Option<str> {
+    match w {
+        "$$local_fs" | "$$syslog" => .None
+        "$$network" => .Some("network-online.target")
+        "$$named" => .Some("nss-lookup.target")
+        "$$portmap" => .Some("rpcbind.target")
+        "$$remote_fs" => .Some("remote-fs.target")
+        "$$time" => .Some("time-sync.target")
+        "$$x-display-manager" => .Some("display-manager.service")
+        _ => if w.starts_with("$$") { .None } else { .Some("${before(w, ".sh") ?? w.clone()}.service") }
+    }
+}

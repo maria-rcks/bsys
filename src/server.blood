@@ -67,8 +67,9 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = Sys.c_umask(0)
     let ep = Sys.c_epoll_create(O_CLOEXEC)
     let f = facts(system, run)
-    if fresh { run_generators(ep) }
-    let x = read_index(unit_paths(system, f))
+    let paths = unit_paths(system, f)
+    if fresh { run_generators(); units_from_scripts("/run/systemd/generator.late", read_index(paths)) }
+    let x = read_index(paths)
     let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
     let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
     let state = open("$run/state", O_RDWR | O_CREAT, 384)

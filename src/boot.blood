@@ -62,13 +62,16 @@ priv fn loopback() needs { Sys, std.os.Libc } {
 
 /// Generators are small programs that write unit files for what isn't one: fstab, SysV scripts,
 /// consoles. All run at once, with ten seconds for all of them.
-pub fn run_generators(ep: i32) needs { Sys, std.os.Libc, std.sys.Env } {
+pub fn run_generators() needs { Sys, std.os.Libc, std.sys.Env } {
     let seen: Vec<str> = []
     let pids: Vec<i32> = []
     for d in ["/run/systemd/system-generators", "/etc/systemd/system-generators", "/usr/local/lib/systemd/system-generators", "/usr/lib/systemd/system-generators"] {
         for n in list(d) {
             if has(seen, n) { continue }
             seen.push(n.clone())
+            // These parts of systemd are bsys's own work below, or have nothing to say here.
+            if d.starts_with("/usr/lib/") && has(["systemd-fstab-generator", "systemd-getty-generator", "systemd-sysv-generator", "systemd-rc-local-generator", "systemd-debug-generator", "systemd-run-generator", "systemd-ssh-generator", "systemd-gpt-auto-generator", "systemd-hibernate-resume-generator", "systemd-system-update-generator", "systemd-tpm2-generator", "systemd-factory-reset-generator"], n) { continue }
+            if n == "systemd-cryptsetup-generator" && !exists("/etc/crypttab") { continue }
             let p = "$d/$n"
             if Sys.c_access(cstr(p).view_of(), 1) != 0 || (readlink(p) ?? "") == "/dev/null" { continue }
             let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
@@ -84,6 +87,8 @@ pub fn run_generators(ep: i32) needs { Sys, std.os.Libc, std.sys.Env } {
             if pid > 0 && a[4].black_box() == 17 { pids.push(pid.to_i32()) }
         }
     }
+    units_from_fstab("/run/systemd/generator")
+    units_for_consoles("/run/systemd/generator")
     let end = mono() + 10 * SEC
     while pids.len() > 0 && mono() < end {
         let left: Vec<i32> = []
@@ -92,7 +97,6 @@ pub fn run_generators(ep: i32) needs { Sys, std.os.Libc, std.sys.Env } {
         if pids.len() > 0 { sleep_ms(1) }
     }
     for p in pids { let _ = send(p, 9) }
-    let _ = ep
 }
 
 /// Every service is gone. The rest of the processes goes, the disks are written, and the machine

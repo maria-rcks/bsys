@@ -1,0 +1,611 @@
+/// `systemd-tmpfiles`: makes, corrects, cleans and removes files as the tmpfiles.d folders say.
+///
+/// It runs as root on folders that others may write to, so it never follows a path by its text
+/// alone: it opens one part after the other, and stops where a user could have led it astray.
+namespace bsys
+
+priv struct Rule {
+    kind: u8, mods: str, path: str, mode: Option<u32>, mode_mask: bool, mode_new: bool, user: Option<u32>, user_new: bool, group: Option<u32>, group_new: bool
+    age: Option<u64>, age_by: str, keep_first: bool, text: str, from: str
+}
+
+priv struct Work { root: str, create: bool, clean: bool, remove: bool, boot: bool, rules: Vec<Rule>, bad: bool, quiet: bool, dry: bool }
+
+/// A place in the file tree: the open folder above it, and the last part of the path.
+priv struct Place { dir: i32, name: str }
+
+fn Place.path(p: Place) -> str { "/proc/self/fd/${p.dir}/${p.name}" }
+
+pub fn tmpfiles(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let g = given(args)
+    let w = Work { root: g.get("--root"), create: g.said("--create"), clean: g.said("--clean"), remove: g.said("--remove"), boot: g.said("--boot"), rules: [], bad: false, quiet: false, dry: g.said("--dry-run") }
+    if g.said("--version") { say("systemd 257 (bsys)\n"); return 0 }
+    if g.said("--cat-config") { for f in settings_files("tmpfiles.d", w.root, g.rest) { say("# $f\n${read_text(f) ?? ""}\n") }; return 0 }
+    if !w.create && !w.clean && !w.remove { complain("You need to specify at least one of --clean, --create, --remove, or --purge."); return 1 }
+    let files = settings_files("tmpfiles.d", w.root, g.rest)
+    if g.said("--replace") {
+        // The given lines take the place of an installed file, unless /etc has its own.
+        let r = g.get("--replace")
+        let all = settings_files("tmpfiles.d", w.root, [])
+        let hit = false
+        for f in all { if base_of(f) == base_of(r) && !f.starts_with("${w.root}/usr/lib/") { hit = true } }
+        files = all.filter { f => base_of(f) != base_of(r) || hit }
+        if !hit { for x in g.rest { files.push(x.clone()) } }
+    }
+    let facts_ = facts(true, "/run/bsys")
+    let only = g.all("--prefix")
+    let not = g.all("--exclude-prefix")
+    if g.said("-E") || has(args, "-E") { for p in ["/dev", "/proc", "/run", "/sys"] { not.push(p.clone()) } }
+    for f in files {
+        if f != "-" && !exists(f) { complain("Failed to open '$f', ignoring: No such file or directory"); w.bad = true; continue }
+        for l in lines_in(f) {
+            let r = read_rule(l, f, facts_, w.root) ?? { w.bad = true; continue }
+            if has_mod(r, '!') && !w.boot { continue }
+            if only.len() > 0 { let hit = false; for p in only { if under(r.path, p) { hit = true } }; if !hit { continue } }
+            let out_ = false
+            for p in not { if under(r.path, p) { out_ = true } }
+            if out_ { continue }
+            // The first line for a path counts. Lines that only add to a file may stand together.
+            let double = false
+            for o in w.rules { if o.path == r.path && !adds(o.kind) && !adds(r.kind) { double = true } }
+            if double { continue }
+            w.rules.push(move r)
+        }
+    }
+    // Folders before what lies in them.
+    w.rules.sort_by { a, b => a.path.cmp(b.path) }
+    if w.remove { for r in w.rules.clone() { w.take_away(r) } }
+    if w.clean { for r in w.rules.clone() { w.tidy(r) } }
+    if w.create { for r in w.rules.clone() { w.make(r) } }
+    if w.bad { 73 } else { 0 }
+}
+
+priv fn under(path: str, top: str) -> bool { let t = before(top, "/") ?? top.clone(); path == t || path.starts_with("$t/") || t.len() == 0 }
+
+priv fn has_mod(r: Rule, c: u8) -> bool { at_byte(r.mods, c) < r.mods.len() }
+
+/// Kinds that change something about a path besides making it.
+priv fn adds(k: u8) -> bool { k == 'w' || k == 'a' || k == 'A' || k == 't' || k == 'T' || k == 'h' || k == 'H' || k == 'z' || k == 'Z' || k == 'x' || k == 'X' || k == 'r' || k == 'R' }
+
+priv fn read_rule(l: str, from: str, f: Facts, root: str) -> Option<Rule> needs { Sys, std.os.Libc } {
+    // Six words, and then the rest of the line as it is.
+    let words_: Vec<str> = []
+    let d: [u8] = l
+    let i: u64 = 0
+    while words_.len() < 6 && i < d.len() {
+        while i < d.len() && is_blank(d[i]) { i += 1 }
+        if i >= d.len() { break }
+        let a = i
+        let quote: u8 = 0
+        while i < d.len() && (quote != 0 || !is_blank(d[i])) { if d[i] == '\\' && i + 1 < d.len() { i += 1 } else if quote != 0 && d[i] == quote { quote = 0 } else if quote == 0 && (d[i] == '"' || d[i] == '\'') { quote = d[i] }; i += 1 }
+        let one = split_words(l[a..std.num.min(i, d.len())].clone(), true, false) ?? { complain("$from: '$l' has an open quote"); return .None }
+        words_.push(if one.len() > 0 { one[0].clone() } else { "" })
+    }
+    while i < d.len() && is_blank(d[i]) { i += 1 }
+    let rest = if i < d.len() { l[i..].clone() } else { "" }
+    if words_.len() < 2 { complain("$from: '$l' names no path"); return .None }
+    let k: [u8] = words_[0]
+    if k.len() == 0 || std.bytes.find_byte(b"FfwdDevqQpLcbCxXrRzZtThHaA", 0, 26, k[0]) == 26 { complain("$from: '${words_[0]}' is no kind of line"); return .None }
+    // An old way to write `f+`.
+    if k[0] == 'F' { words_[0] = "f+${words_[0][1..].clone()}" }
+    let k: [u8] = words_[0]
+    let path = expand_tmp(words_[1], f, root)
+    if !path.starts_with("/") { complain("$from: the path '${words_[1]}' does not begin with /"); return .None }
+    let r = Rule { kind: k[0], mods: words_[0][1..].clone(), path: clean_path(path), mode: .None, mode_mask: false, mode_new: false, user: .None, user_new: false, group: .None, group_new: false, age: .None, age_by: "", keep_first: false, text: rest.clone(), from: from.clone() }
+    if words_.len() > 2 && words_[2] != "-" && words_[2].len() > 0 {
+        let m = words_[2].clone()
+        while m.starts_with("~") || m.starts_with(":") { if m.starts_with("~") { r.mode_mask = true } else { r.mode_new = true }; m = m[1..].clone() }
+        r.mode = .Some(octal(m) ?? { complain("$from: '${words_[2]}' is no mode"); return .None })
+    }
+    if words_.len() > 3 && words_[3] != "-" && words_[3].len() > 0 {
+        let u = words_[3].clone()
+        if u.starts_with(":") { r.user_new = true; u = u[1..].clone() }
+        r.user = .Some(id_in(root, "passwd", expand_tmp(u, f, root)) ?? { complain("$from: there is no user '$u'"); return .None })
+    }
+    if words_.len() > 4 && words_[4] != "-" && words_[4].len() > 0 {
+        let u = words_[4].clone()
+        if u.starts_with(":") { r.group_new = true; u = u[1..].clone() }
+        r.group = .Some(id_in(root, "group", expand_tmp(u, f, root)) ?? { complain("$from: there is no group '$u'"); return .None })
+    }
+    if words_.len() > 5 && words_[5] != "-" && words_[5].len() > 0 {
+        let a = words_[5].clone()
+        if a.starts_with("~") { r.keep_first = true; a = a[1..].clone() }
+        let c = at_byte(a, ':')
+        if c < a.len() { r.age_by = a[0..c].clone(); a = a[c + 1..].clone() }
+        r.age = .Some(span(a, SEC) ?? { complain("$from: '${words_[5]}' is no age"); return .None })
+    }
+    if rest.len() > 0 { r.text = if "fwLCaAtThH".contains(words_[0][0..1].clone()) || "cb".contains(words_[0][0..1].clone()) { expand_tmp(rest, f, root) } else { rest } }
+    if rest == "-" { r.text = "" }
+    if (r.kind == 'f' || r.kind == 'w') && !has_mod(r, '~') { r.text = unescape_text(r.text) }
+    if has_mod(r, '~') || has_mod(r, '^') {
+        if has_mod(r, '~') { complain("$from: base64 text is not supported yet"); return .None }
+        // From a credential, which a machine rarely has at this point.
+        return .None
+    }
+    .Some(r)
+}
+
+priv fn unescape_text(t: str) -> str {
+    let d: [u8] = t
+    let w = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() { if d[i] == '\\' && i + 1 < d.len() { i = escape_at(d, i + 1, mut w) } else { w.push_byte(d[i]); i += 1 } }
+    std.text.from_utf8_lossy(w)
+}
+
+/// The codes of tmpfiles.d, where a few differ from those of unit files.
+priv fn expand_tmp(s: str, f: Facts, root: str) -> str needs { Sys, std.os.Libc } {
+    if at_byte(s, '%') == s.len() { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '%' || i + 1 >= d.len() { out.push_byte(d[i]); i += 1; continue }
+        let v: str = match d[i + 1] {
+            '%' => "%", 'b' => f.boot.clone(), 'm' => f.machine.clone(), 'v' => f.release.clone(), 'H' => f.host.clone(), 'l' => f.host[0..at_byte(f.host, '.')].clone(), 'a' => "x86-64"
+            'S' => "/var/lib", 'C' => "/var/cache", 'L' => "/var/log", 't' => "/run", 'T' => "/tmp", 'V' => "/var/tmp", 'h' => "/root", 'u' | 'g' => "root", 'U' | 'G' => "0"
+            'o' => os_release(root, "ID"), 'w' => os_release(root, "VERSION_ID"), 'B' => os_release(root, "BUILD_ID"), 'W' => os_release(root, "VARIANT_ID"), 'M' => os_release(root, "IMAGE_ID"), 'A' => os_release(root, "IMAGE_VERSION")
+            _ => "%"
+        }
+        out.push_str(v)
+        i += 2
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn os_release(root: str, key: str) -> str needs { Sys, std.os.Libc } {
+    for l in (read_text("$root/etc/os-release") ?? "").split("\n") { if after(l, "$key=") is .Some(v) { return v.replace("\"", "") } }
+    ""
+}
+
+/// A user's or group's number, by the files of the system it is for.
+priv fn id_in(root: str, file: str, who: str) -> Option<u32> needs { Sys, std.os.Libc } {
+    if number(who) is .Some(n) { return if n < 0xffff_ffff { .Some(n.to_u32()) } else { .None } }
+    for l in (read_text("$root/etc/$file") ?? "").split("\n") { let p = l.split(":"); if p.len() > 2 && p[0] == who { return if number(p[2]) is .Some(n) { .Some(n.to_u32()) } else { .None } } }
+    if who == "root" { .Some(0) } else { .None }
+}
+
+/// Opens the folders down to a path, one by one. A link is followed only when root made it, or the
+/// owner of the folder it lies in; and a folder that one user owns never leads to one of another.
+/// With `make`, folders that are missing are made.
+priv fn Work.reach(w: Work, path: str, make: bool) -> Option<Place> needs { Sys, std.os.Libc } {
+    let top = open(if w.root.len() > 0 { w.root.clone() } else { "/" }, 0x200000 | O_DIRECTORY, 0)
+    if top < 0 { return .None }
+    let dir = top
+    let uid: u32 = 0
+    let parts = path.split("/").filter { x => x.len() > 0 }
+    parts.reverse()
+    let hops: u64 = 0
+    while (try parts.pop()).ok() is .Some(name) {
+        if parts.len() == 0 { return .Some(Place { dir, name }) }
+        let here = "/proc/self/fd/$dir/$name"
+        let i = link_info(here)
+        if i is .None && make && !w.dry { let _ = mkdir(here, 493); i = link_info(here) }
+        let .Some(st) = i else { close(dir); return .None }
+        // From a user's folder it only goes on to what the same user owns.
+        if uid != 0 && st.uid != uid { complain("Detected unsafe path transition at '$name' in '$path'"); close(dir); return .None }
+        if st.is_link() {
+            hops += 1
+            let to = readlink(here) ?? { close(dir); return .None }
+            if hops > 20 { close(dir); return .None }
+            let more = to.split("/").filter { x => x.len() > 0 && x != "." }
+            if to.starts_with("/") {
+                close(dir)
+                dir = open(if w.root.len() > 0 { w.root.clone() } else { "/" }, 0x200000 | O_DIRECTORY, 0)
+                uid = 0
+            }
+            more.reverse()
+            for m in more { parts.push(m.clone()) }
+            continue
+        }
+        // O_PATH, O_NOFOLLOW
+        let next = open(here, 0x200000 | O_DIRECTORY | 0x20000, 0)
+        close(dir)
+        if next < 0 { return .None }
+        dir = next
+        uid = st.uid
+    }
+    close(dir)
+    .None
+}
+
+/// Every path a rule stands for: itself, or with `*` those that are there.
+priv fn Work.paths(w: Work, r: Rule) -> Vec<str> needs { Sys, std.os.Libc } {
+    if !is_glob(r.path) { return [r.path.clone()] }
+    ["/$p" for p in spread(if w.root.len() > 0 { w.root.clone() } else { "/" }, r.path[1..].clone())]
+}
+
+fn Work.make(mut w: Work, r: Rule) needs { Sys, std.os.Libc } {
+    if w.dry { return }
+    let ok = true
+    match r.kind {
+        'x' | 'X' | 'r' | 'R' => return
+        'w' | 'e' | 'z' | 'Z' | 'a' | 'A' | 't' | 'T' | 'h' | 'H' => {
+            for p in w.paths(r) {
+                let .Some(at) = w.reach(p, false) else { continue }
+                let i = link_info(at.path())
+                if i is .None { close(at.dir); continue }
+                match r.kind {
+                    'w' => { let fd = open(at.path(), O_WRONLY | O_NONBLOCK | 0x20000 | (if has_mod(r, '+') { O_APPEND } else { 0 }), 0); if fd < 0 || write(fd, r.text) != 0 { ok = false }; close(fd) }
+                    'e' => if i is .Some(x) && x.is_dir() { ok = own(at, r, false) }
+                    'z' => ok = own(at, r, false)
+                    'Z' => ok = own_all(at, r)
+                    'a' | 'A' => ok = access_list(at, r.text, r.kind == 'A', has_mod(r, '+'))
+                    't' | 'T' => ok = attributes(at, r.text, r.kind == 'T')
+                    _ => ok = file_flags(at, r.text, r.kind == 'H')
+                }
+                close(at.dir)
+            }
+        }
+        _ => {
+            if r.kind == 'C' && !exists("${w.root}${if r.text.len() > 0 { r.text.clone() } else { "/usr/share/factory${r.path}" }}") { return }
+            let .Some(at) = w.reach(r.path, true) else { complain("Failed to create '${r.path}'"); w.bad = true; return }
+            ok = w.make_one(at, r)
+            close(at.dir)
+        }
+    }
+    if !ok && !has_mod(r, '-') { complain("Failed to apply '${r.path}' (${r.from})"); w.bad = true }
+}
+
+fn Work.make_one(mut w: Work, at: Place, r: Rule) -> bool needs { Sys, std.os.Libc } {
+    let p = at.path()
+    let was = link_info(p)
+    let new_ = was is .None
+    match r.kind {
+        'f' => {
+            if was is .Some(i) && !i.is_file() && !i.is_link() { return false }
+            let fresh = new_ || has_mod(r, '+')
+            if was is .Some(i) && i.is_link() { return if info(p) is .Some(_) { true } else { false } }
+            if fresh {
+                let fd = open(p, O_WRONLY | O_CREAT | 0x20000 | (if has_mod(r, '+') { O_TRUNC } else { 0 }), 384)
+                if fd < 0 { return false }
+                let done = r.text.len() == 0 || write(fd, r.text) == 0
+                close(fd)
+                if !done { return false }
+            }
+            return own_as(at, r, new_, 420)
+        }
+        'd' | 'D' | 'v' | 'q' | 'Q' => {
+            if was is .Some(i) && !i.is_dir() {
+                // A link to a folder is as good as the folder.
+                if i.is_link() && info(p) is .Some(x) && x.is_dir() { return true }
+                if !has_mod(r, '=') { return false }
+                let _ = unlink(p)
+                new_ = true
+            }
+            if new_ && mkdir(p, 493) != 0 { return false }
+            return own_as(at, r, new_, 493)
+        }
+        'p' => {
+            if was is .Some(i) { if i.mode & 0xf000 == 0x1000 { return own_as(at, r, false, 420) }; if !has_mod(r, '+') { return true }; remove_tree(p) }
+            if !(try { Sys.c_mkfifo(cstr(p).view_of(), 420)? == 0 } catch { std.os.Errno { .. } => false }) { return false }
+            return own_as(at, r, true, 420)
+        }
+        'L' => {
+            let to = if r.text.len() > 0 { r.text.clone() } else { "/usr/share/factory${r.path}" }
+            if has_mod(r, '?') && !exists("${w.root}${if to.starts_with("/") { to.clone() } else { "${dir_of(r.path)}/$to" }}") { return true }
+            if was is .Some(i) {
+                if i.is_link() && (readlink(p) ?? "") == to { return true }
+                if !has_mod(r, '+') { return true }
+                remove_tree(p)
+            }
+            return symlink(to, p) == 0
+        }
+        'c' | 'b' => {
+            let f = r.text.split(":")
+            let major = if f.len() == 2 { number(f[0]) ?? return false } else { return false }
+            let minor = number(f[1]) ?? return false
+            if was is .Some(i) { if i.mode & 0xf000 == (if r.kind == 'c' { 0x2000 } else { 0x6000 }) { return own_as(at, r, false, 420) }; if !has_mod(r, '+') { return true }; remove_tree(p) }
+            let q = cstr(p)
+            let len = q.len()
+            let a = Sys.c_addr(mut q.slice_mut(0, len), b"\0", 0)
+            let ok = try { Sys.c_syscall(133, a, (if r.kind == 'c' { 0x2000 } else { 0x6000 }) | 420, minor & 255 | major << 8 | (minor & ~255) << 12, 0, 0)? == 0 } catch { std.os.Errno { code } => code == 1 }
+            if q.byte(0).black_box() == 0 { return false }
+            return !ok || own_as(at, r, true, 420)
+        }
+        'C' => {
+            let from = if r.text.len() > 0 { r.text.clone() } else { "/usr/share/factory${r.path}" }
+            let src = "${w.root}$from"
+            let .Some(s) = link_info(src) else { return true }
+            // A folder that holds something already is left alone.
+            if was is .Some(i) && !(s.is_dir() && i.is_dir() && (has_mod(r, '+') || list(p).len() == 0)) { return true }
+            if !copy_tree(src, p) { return false }
+            return own_as(at, r, true, s.mode & 0xfff)
+        }
+        _ => true
+    }
+    true
+}
+
+/// Owner and mode of what was made or found. Without a mode in the line, `usual` for a new one.
+priv fn own_as(at: Place, r: Rule, fresh: bool, usual: u32) -> bool needs { Sys, std.os.Libc } {
+    if r.mode is .None && fresh { let one = r.clone(); one.mode = .Some(usual); return own(at, one, fresh) }
+    own(at, r, fresh)
+}
+
+priv fn own(at: Place, r: Rule, fresh: bool) -> bool needs { Sys, std.os.Libc } {
+    let fd = open(at.path(), 0x200000 | 0x20000, 0)
+    if fd < 0 { return false }
+    let ok = own_fd(fd, r, fresh)
+    close(fd)
+    ok
+}
+
+priv fn own_fd(fd: i32, r: Rule, fresh: bool) -> bool needs { Sys, std.os.Libc } {
+    let .Some(i) = fd_info(fd) else { return false }
+    // A second name for a file elsewhere could be a trap for exactly this.
+    if !i.is_dir() && i.links > 1 && i.uid != 0 && read_text("/proc/sys/fs/protected_hardlinks") != .Some("1\n") { return false }
+    if i.is_link() && r.mode is .Some(_) && r.user is .None && r.group is .None { return true }
+    let uid = if r.user is .Some(u) && (fresh || !r.user_new) { u } else if fresh && r.user is .None { 0 } else { i.uid }
+    let gid = if r.group is .Some(g) && (fresh || !r.group_new) { g } else if fresh && r.group is .None { 0 } else { i.gid }
+    let mode = i.mode & 0xfff
+    if r.mode is .Some(m) && (fresh || !r.mode_new) {
+        mode = m
+        if r.mode_mask {
+            // No right that nobody had before, and no way into folders for files.
+            if mode & 73 != 0 && i.mode & 73 == 0 && !i.is_dir() { mode = mode & ~73 }
+            if i.mode & 146 == 0 { mode = mode & ~146 }
+            if i.mode & 292 == 0 { mode = mode & ~292 }
+            if !i.is_dir() { mode = mode & ~0xe00 }
+        }
+    }
+    let at = "/proc/self/fd/$fd"
+    if uid != i.uid || gid != i.gid { if Sys.c_chown(cstr(at).view_of(), uid, gid) != 0 { return false } }
+    if !i.is_link() && (mode != i.mode & 0xfff || uid != i.uid || gid != i.gid) { if Sys.c_chmod(cstr(at).view_of(), mode) != 0 { return false } }
+    true
+}
+
+priv fn own_all(at: Place, r: Rule) -> bool needs { Sys, std.os.Libc } {
+    let fd = open(at.path(), 0x200000 | 0x20000, 0)
+    if fd < 0 { return false }
+    let ok = own_fd(fd, r, false)
+    if fd_info(fd) is .Some(i) && i.is_dir() { for n in list("/proc/self/fd/$fd") { if !own_all(Place { dir: fd, name: n.clone() }, r) { ok = false } } }
+    close(fd)
+    ok
+}
+
+/// Copies files, folders and links with their owners and modes.
+pub fn copy_tree(from: str, to: str) -> bool needs { Sys, std.os.Libc } {
+    let .Some(i) = link_info(from) else { return false }
+    if i.is_link() { if symlink(readlink(from) ?? return false, to) != 0 && !exists(to) { return false } }
+    else if i.is_dir() {
+        if link_info(to) is .None && mkdir(to, 448) != 0 { return false }
+        for n in list(from) { if link_info("$to/$n") is .None && !copy_tree("$from/$n", "$to/$n") { return false } }
+    } else if i.is_file() {
+        let a = open(from, O_RDONLY, 0)
+        let b = open(to, O_WRONLY | O_CREAT | O_TRUNC | 0x20000, 384)
+        if a < 0 || b < 0 { close(a); close(b); return false }
+        let part = std.bytes.Bytes.zeroed(1 << 18)
+        let ok = true
+        loop {
+            let n = read(a, mut part.slice_mut(0, 1 << 18))
+            if n <= 0 { ok = n == 0; break }
+            if write(b, part.view_range(0, n.to_u64())) != 0 { ok = false; break }
+            continue()
+        }
+        close(a)
+        close(b)
+        if !ok { return false }
+    } else { return true }
+    let _ = Sys.c_lchown(cstr(to).view_of(), i.uid, i.gid)
+    if !i.is_link() { let _ = Sys.c_chmod(cstr(to).view_of(), i.mode & 0xfff) }
+    true
+}
+
+/// `r`, `R` and `D`: gone at a start.
+fn Work.take_away(mut w: Work, r: Rule) needs { Sys, std.os.Libc } {
+    if r.kind != 'r' && r.kind != 'R' && r.kind != 'D' || w.dry { return }
+    for p in w.paths(r) {
+        let .Some(at) = w.reach(p, false) else { continue }
+        let q = at.path()
+        match r.kind {
+            'r' => if link_info(q) is .Some(i) { if i.is_dir() { let _ = Sys.c_rmdir(cstr(q).view_of()) } else { let _ = unlink(q) } }
+            'R' => remove_tree(q)
+            _ => if link_info(q) is .Some(i) && i.is_dir() { let _ = w.tidy_in(q, p, r, std.u64.MAX, i.dev, false, 0) }
+        }
+        close(at.dir)
+    }
+}
+
+/// Removes what nobody has touched for as long as a line says.
+fn Work.tidy(mut w: Work, r: Rule) needs { Sys, std.os.Libc } {
+    let .Some(age) = r.age else { return }
+    if at_byte("dDevqQCxX", r.kind) == 9 || r.kind == 'x' || r.kind == 'X' || w.dry { return }
+    let now = wall()
+    if age > now { return }
+    let limit = (now - age) * 1000
+    for p in w.paths(r) {
+        let .Some(at) = w.reach(p, false) else { continue }
+        let q = at.path()
+        if link_info(q) is .Some(i) && i.is_dir() { let _ = w.tidy_in(q, p, r, limit, i.dev, r.keep_first, 0) }
+        close(at.dir)
+    }
+}
+
+/// Answers whether the folder is empty now.
+fn Work.tidy_in(mut w: Work, dir: str, path: str, r: Rule, limit: u64, dev: u64, keep_level: bool, deep: u64) -> bool needs { Sys, std.os.Libc } {
+    if deep > 100 { return false }
+    // A program that works in a folder can lock it against this.
+    let fd = open(dir, O_RDONLY | O_DIRECTORY | 0x20000, 0)
+    if fd < 0 { return false }
+    let locked_ = deep > 0 && !(try { Sys.c_syscall(73, fd.to_u64(), 2 | 4, 0, 0, 0)? == 0 } catch { std.os.Errno { .. } => false })
+    let empty = true
+    if !locked_ {
+        for n in list(dir) {
+            let q = "$dir/$n"
+            let shown = "$path/$n"
+            let st = std.sys.zero_stat()
+            if Sys.c_lstat(cstr(q).view_of(), mut st) != 0 { continue }
+            let .Some(i) = link_info(q) else { continue }
+            if i.dev != dev || w.spoken_for(shown) { empty = false; continue }
+            let at_ = st.words[9].to_u64() * NSEC + st.words[10].to_u64()
+            let mt = i.mtime_ns
+            let ct = st.words[13].to_u64() * NSEC + st.words[14].to_u64()
+            if i.is_dir() {
+                let bare = w.tidy_in(q, shown, r, limit, dev, false, deep + 1)
+                // With letters, a folder only goes when one of them speaks of folders.
+                let named = r.age_by.len() == 0 || at_byte(r.age_by, 'A') + at_byte(r.age_by, 'M') + at_byte(r.age_by, 'C') < r.age_by.len() * 3
+                let old = named && (!counts(r, 'A', 'a', false) || at_ < limit) && (!counts(r, 'M', 'm', true) || mt < limit) && (!counts(r, 'C', 'c', false) || ct < limit)
+                if !bare || keep_level || !old || Sys.c_rmdir(cstr(q).view_of()) != 0 { empty = false }
+                continue
+            }
+            let old = (!counts(r, 'a', 'a', true) || at_ < limit) && (!counts(r, 'm', 'm', true) || mt < limit) && (!counts(r, 'c', 'c', true) || ct < limit)
+            let kind = i.mode & 0xf000
+            // Sticky files, devices, sockets that are listened on, and other people's lists stay.
+            if keep_level || !old || i.mode & 0x200 != 0 && i.uid == 0 || kind == 0x2000 || kind == 0x6000 || kind == 0xc000 && socket_lives(shown) || deep == 0 && i.uid == 0 && (n == "lost+found" || n == ".journal" || n == "aquota.user" || n == "aquota.group") { empty = false; continue }
+            if unlink(q) != 0 { empty = false }
+        }
+    } else { empty = false }
+    close(fd)
+    empty
+}
+
+/// Which times count, by the letters in front of the age. Without letters: all for files, and for
+/// folders all but the time of the last change to the folder itself.
+priv fn counts(r: Rule, big: u8, small: u8, usual: bool) -> bool {
+    if r.age_by.len() == 0 { return if big != small { usual || big == 'A' } else { usual } }
+    at_byte(r.age_by, big) < r.age_by.len()
+}
+
+priv fn socket_lives(path: str) -> bool needs { Sys, std.os.Libc } { (read_text("/proc/net/unix") ?? "").contains(" $path\n") }
+
+/// Whether another line speaks of a path, so that the cleaning of the folder above leaves it alone.
+priv fn Work.spoken_for(w: Work, path: str) -> bool {
+    for r in w.rules {
+        if r.kind == 'r' || r.kind == 'R' || r.kind == 'z' || r.kind == 'Z' { continue }
+        let a = r.path.split("/")
+        let b = path.split("/")
+        // `x` also covers what lies below.
+        if a.len() > b.len() || a.len() < b.len() && r.kind != 'x' { continue }
+        let hit = true
+        for i in 0..a.len() { if !glob(a[i], b[i]) { hit = false; break } }
+        if hit { return true }
+    }
+    false
+}
+
+/// `h` and `H`: the flags that chattr sets, such as `+C`.
+priv fn file_flags(at: Place, text: str, deep: bool) -> bool needs { Sys, std.os.Libc } {
+    let p = at.path()
+    let fd = open(p, O_RDONLY | O_NONBLOCK | 0x20000, 0)
+    if fd < 0 { return true }
+    let bits: u32 = 0
+    let how: u8 = '+'
+    let d: [u8] = text
+    for c in d {
+        if c == '+' || c == '-' || c == '=' { how = c; continue }
+        bits = bits | (match c { 's' => 1, 'u' => 2, 'c' => 4, 'S' => 8, 'i' => 16, 'a' => 32, 'd' => 64, 'A' => 128, 'j' => 0x4000, 't' => 0x8000, 'D' => 0x10000, 'T' => 0x20000, 'C' => 0x800000, 'P' => 0x20000000, _ => 0u32 })
+    }
+    let v: [u64; 1] = [0]
+    let a = Sys.c_addr64(mut v, b"\0", 0)
+    if Sys.c_ioctl(fd, 0x80086601u32.to_i32(), a) == 0 {
+        let was = (v[0].black_box() & 0xffff_ffff).to_u32()
+        v[0] = (if how == '+' { was | bits } else if how == '-' { was & ~bits } else { bits }).to_u64()
+        // Many file systems don't know them. That is no failure.
+        let _ = Sys.c_ioctl(fd, 0x40086602, a)
+    }
+    if deep && fd_info(fd) is .Some(i) && i.is_dir() { for n in list(p) { let _ = file_flags(Place { dir: fd, name: n.clone() }, text, true) } }
+    close(fd)
+    true
+}
+
+/// `t` and `T`: `user.name=value`, several with blanks between.
+priv fn attributes(at: Place, text: str, deep: bool) -> bool needs { Sys, std.os.Libc } {
+    let ok = true
+    for w in split_words(text, true, false) ?? [] {
+        let e = at_byte(w, '=')
+        if e == w.len() { continue }
+        if !set_attribute(at.path(), w[0..e].clone(), std.bytes.of_str(w[e + 1..].clone())) { ok = false }
+    }
+    if deep && link_info(at.path()) is .Some(i) && i.is_dir() {
+        let fd = open(at.path(), 0x200000 | O_DIRECTORY | 0x20000, 0)
+        for n in list(at.path()) { if !attributes(Place { dir: fd, name: n.clone() }, text, true) { ok = false } }
+        close(fd)
+    }
+    ok
+}
+
+/// Files that can't hold such an attribute are passed over.
+pub fn set_attribute(path: str, name: str, value: Vec<u8>) -> bool needs { Sys, std.os.Libc } {
+    let p = cstr(path)
+    let n = cstr(name)
+    let v = value.clone()
+    let size_ = v.len()
+    v.push(0)
+    let pl = p.len()
+    let nl = n.len()
+    let a = Sys.c_addr(mut p.slice_mut(0, pl), b"\0", 0)
+    let b = Sys.c_addr(mut n.slice_mut(0, nl), b"\0", 0)
+    let c = Sys.c_addr(mut v.slice_mut(0, size_ + 1), b"\0", 0)
+    let r: i64 = try { Sys.c_syscall(189, a, b, c, size_, 0)? } catch { std.os.Errno { code } => code.to_i64() }
+    if p.byte(0).black_box() == 0 || n.byte(0).black_box() == 0 || v[size_].black_box() != 0 { return false }
+    r == 0 || r == 95
+}
+
+/// `a` and `A`: who else may use a file, as setfacl writes it. The kernel keeps such a list in an
+/// attribute: a version, then for each entry a kind, rights and a number.
+priv fn access_list(at: Place, text: str, deep: bool, add: bool) -> bool needs { Sys, std.os.Libc } {
+    let .Some(i) = link_info(at.path()) else { return true }
+    if i.is_link() { return true }
+    let ok = true
+    for usual in [false, true] {
+        if usual && !i.is_dir() { continue }
+        let some: Vec<(u16, u16, u32)> = []
+        for e in text.split(",") {
+            let f = e.trim().split(":")
+            let d = f.len() > 0 && (f[0] == "d" || f[0] == "default")
+            if d != usual { continue }
+            let q: Vec<str> = if d { f.slice(1, f.len()) } else { f }
+            if q.len() < 2 { continue }
+            let who = if q.len() > 2 { q[1].clone() } else { "" }
+            let how = q[q.len() - 1].clone()
+            let may: u16 = 0
+            let b: [u8] = how
+            for c in b { may = may | (match c { 'r' => 4, 'w' => 2, 'x' => 1, 'X' => if i.is_dir() || i.mode & 73 != 0 { 1 } else { 0 }, _ => 0u16 }) }
+            match q[0] {
+                "u" | "user" => if who.len() == 0 { some.push((1, may, 0xffff_ffff)) } else { some.push((2, may, id_in("", "passwd", who) ?? { ok = false; continue })) }
+                "g" | "group" => if who.len() == 0 { some.push((4, may, 0xffff_ffff)) } else { some.push((8, may, id_in("", "group", who) ?? { ok = false; continue })) }
+                "m" | "mask" => some.push((16, may, 0xffff_ffff))
+                "o" | "other" => some.push((32, may, 0xffff_ffff))
+                _ => ok = false
+            }
+        }
+        if some.len() == 0 { continue }
+        let name = if usual { "system.posix_acl_default" } else { "system.posix_acl_access" }
+        if add {
+            // Entries that are there and not named again stay.
+            for o in read_list(at.path(), name) { if some.find_index({ s => s.0 == o.0 && s.2 == o.2 }) is .None && o.0 != 16 { some.push(o) } }
+        }
+        // The three of the plain mode have to be in every list, and a mask when there are more.
+        for base in [(1u16, 6u32), (4, 3), (32, 0)] { if some.find_index({ s => s.0 == base.0 }) is .None { some.push((base.0, (i.mode >> base.1 & 7).to_u16(), 0xffff_ffff)) } }
+        if some.find_index({ s => s.0 == 16 }) is .None && some.len() > 3 { let m: u16 = 0; for s in some { if s.0 == 2 || s.0 == 4 || s.0 == 8 { m = m | s.1 } }; some.push((16, m, 0xffff_ffff)) }
+        some.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.2.cmp(b.2) } }
+        let out = std.bytes.Bytes.new()
+        out.push_u32_le(2)
+        for s in some { out.push_u16_le(s.0); out.push_u16_le(s.1); out.push_u32_le(s.2) }
+        if !set_attribute(at.path(), name, std.bytes.Bytes.into_vec(move out)) { ok = false }
+    }
+    if deep && i.is_dir() {
+        let fd = open(at.path(), 0x200000 | O_DIRECTORY | 0x20000, 0)
+        for n in list(at.path()) { if !access_list(Place { dir: fd, name: n.clone() }, text, true, add) { ok = false } }
+        close(fd)
+    }
+    ok
+}
+
+priv fn read_list(path: str, name: str) -> Vec<(u16, u16, u32)> needs { Sys, std.os.Libc } {
+    let p = cstr(path)
+    let n = cstr(name)
+    let v = std.bytes.Bytes.zeroed(4096)
+    let pl = p.len()
+    let nl = n.len()
+    let a = Sys.c_addr(mut p.slice_mut(0, pl), b"\0", 0)
+    let b = Sys.c_addr(mut n.slice_mut(0, nl), b"\0", 0)
+    let c = Sys.c_addr(mut v.slice_mut(0, 4096), b"\0", 0)
+    let r: i64 = try { Sys.c_syscall(192, a, b, c, 4096, 0)? } catch { std.os.Errno { .. } => 0 }
+    let out: Vec<(u16, u16, u32)> = []
+    if r < 4 || p.byte(0).black_box() == 0 || n.byte(0).black_box() == 0 { return out }
+    let at: u64 = 4
+    while at + 8 <= r.to_u64() { out.push((std.bytes.load_u16_le(v, at), std.bytes.load_u16_le(v, at + 2), std.bytes.load_u32_le(v, at + 4))); at += 8 }
+    out
+}

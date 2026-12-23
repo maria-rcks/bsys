@@ -1,0 +1,340 @@
+/// Small jobs at the start of a machine, each a program of its own in systemd. They read folders of
+/// settings, where a file in /etc hides one of the same name in /run, and that one hides /usr/lib.
+namespace bsys
+
+/// The files of such a folder, by name, each once. With `given`, only those: a path, or a name that
+/// is looked for in the usual folders.
+pub fn settings_files(kind: str, root: str, given: Vec<str>) -> Vec<str> needs { Sys, std.os.Libc } {
+    let tops: Vec<str> = ["$root/etc/$kind", "$root/run/$kind", "$root/usr/local/lib/$kind", "$root/usr/lib/$kind"]
+    let out: Vec<str> = []
+    if given.len() > 0 {
+        for g in given {
+            if g.contains("/") || g == "-" { out.push(g.clone()); continue }
+            let found = g.clone()
+            for t in tops { if exists("$t/$g") { found = "$t/$g"; break } }
+            out.push(move found)
+        }
+        return out
+    }
+    let names_: Vec<str> = []
+    for t in tops { for n in list(t) { if n.ends_with(".conf") && !has(names_, n) { names_.push(n.clone()); out.push("$t/$n") } } }
+    out.sort_by { a, b => base_of(a).cmp(base_of(b)) }
+    out
+}
+
+/// The lines that say something.
+pub fn lines_in(path: str) -> Vec<str> needs { Sys, std.os.Libc } {
+    let out: Vec<str> = []
+    let t = if path == "-" { read_input() } else { read_text(path) ?? "" }
+    for l in t.split("\n") { let s = l.trim(); if s.len() > 0 && !s.starts_with("#") && !s.starts_with(";") { out.push(s) } }
+    out
+}
+
+priv fn read_input() -> str needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.zeroed(65536)
+    loop {
+        let n = read(0, mut part.slice_mut(0, 65536))
+        if n <= 0 || b.len() > 1 << 26 { break }
+        b.push_bytes(part.view_range(0, n.to_u64()))
+        continue()
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Runs a program and waits. Answers its status, 127 when it doesn't start.
+pub fn run_program(args: Vec<str>) -> i32 needs { Sys, std.os.Libc } {
+    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
+    let at = Sys.c_addr64(mut a, b"\0", 0)
+    let w = CWords.new(args)
+    let e = CWords.new(["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"])
+    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    if pid == 0 {
+        for d in ["/usr/sbin", "/usr/bin", "/sbin", "/bin"] { let _ = try Sys.c_execve(cstr(if args[0].starts_with("/") { args[0].clone() } else { "$d/${args[0]}" }).view_of(), w.at.view_of(), e.at.view_of()) }
+        Sys.c_exit(127)
+    }
+    if pid < 0 || a[4].black_box() != 17 || !w.alive() || !e.alive() { return 127 }
+    let st: i32 = 0
+    while Sys.c_waitpid(pid.to_i32(), mut st, 0) < 0 { sleep_ms(1) }
+    if st & 0x7f != 0 { 128 + (st & 0x7f) } else { st >> 8 & 0xff }
+}
+
+/// Splits options `--name=value` from the rest.
+pub struct Given { names: Vec<str>, values: Vec<str>, rest: Vec<str> }
+
+pub fn given(args: Vec<str>) -> Given {
+    let g = Given { names: [], values: [], rest: [] }
+    for a in args {
+        if !a.starts_with("--") || a == "--" { if a != "--" { g.rest.push(a.clone()) }; continue }
+        let e = at_byte(a, '=')
+        g.names.push(a[0..e].clone())
+        g.values.push(if e < a.len() { a[e + 1..].clone() } else { "" })
+    }
+    g
+}
+
+pub fn Given.said(g: Given, n: str) -> bool { has(g.names, n) }
+pub fn Given.get(g: Given, n: str) -> str { for i in 0..g.names.len() { if g.names[i] == n { return g.values[i].clone() } }; "" }
+pub fn Given.all(g: Given, n: str) -> Vec<str> { let out: Vec<str> = []; for i in 0..g.names.len() { if g.names[i] == n { out.push(g.values[i].clone()) } }; out }
+
+/// sysctl.d: `kernel.x = 1`, `net.ipv4.conf.*.y=2`, `-may.fail=3`, and `-a.b` to leave one out of a pattern.
+pub fn sysctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let g = given(args)
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    let bad = false
+    let skip: Vec<str> = []
+    for f in settings_files("sysctl.d", "", g.rest) {
+        for l in lines_in(f) {
+            let e = at_byte(l, '=')
+            let soft = l.starts_with("-")
+            let raw = (if soft { l[1..e].clone() } else { l[0..e].clone() }).trim()
+            let p = sysctl_path(raw)
+            if e == l.len() { if soft { skip.push(p) } else { complain("$f: '$l' is no assignment"); bad = true }; continue }
+            if keys.find_index({ k => k == "${if soft { "-" } else { "" }}$p" }) is .Some(i) { let _ = keys.remove(i) ?? ""; let _ = values.remove(i) ?? "" }
+            keys.push("${if soft { "-" } else { "" }}$p")
+            values.push(l[e + 1..].trim())
+        }
+    }
+    let only = g.all("--prefix")
+    let plain: Vec<str> = []
+    for k in keys { if !is_glob(k) { plain.push(after(k, "-") ?? k.clone()) } }
+    for i in 0..keys.len() {
+        let soft = keys[i].starts_with("-")
+        let k = after(keys[i], "-") ?? keys[i].clone()
+        let paths: Vec<str> = if is_glob(k) { spread("/proc/sys", k).filter { p => !has(plain, p) && !has(skip, p) } } else { [k.clone()] }
+        for p in paths {
+            if only.len() > 0 { let hit = false; for o in only { let q = sysctl_path(after(o, "/proc/sys/") ?? after(o, "/") ?? o.clone()); if p == q || p.starts_with("$q/") { hit = true } }; if !hit { continue } }
+            let r = poke("/proc/sys/$p", "${values[i]}\n")
+            // What this kernel doesn't have, or won't change, is no reason to stop.
+            if r != 0 && !soft && r != 0 - ENOENT && r != -1 && r != -13 && r != -30 { complain("Couldn't write '${values[i]}' to '$p' (error ${0 - r})"); bad = true }
+        }
+    }
+    if bad { 1 } else { 0 }
+}
+
+/// `net.ipv4.conf.eth0/1.x`: the first of `.` and `/` separates, and the other one is part of a name.
+priv fn sysctl_path(k: str) -> str {
+    let b: [u8] = k
+    let dot = at_byte(k, '.')
+    let slash = at_byte(k, '/')
+    if slash < dot { return k.clone() }
+    let out = std.bytes.Bytes.new()
+    for c in b { out.push_byte(if c == '.' { '/' } else if c == '/' { '.' } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The paths below `top` that a pattern fits, part by part.
+pub fn spread(top: str, pattern: str) -> Vec<str> needs { Sys, std.os.Libc } {
+    let out: Vec<str> = [""]
+    for part in pattern.split("/") {
+        if part.len() == 0 { continue }
+        let next: Vec<str> = []
+        for o in out {
+            let lead = if o.len() > 0 { "$o/" } else { "" }
+            if !is_glob(part) { if link_info("$top/$lead$part") is .Some(_) { next.push("$lead$part") }; continue }
+            for n in list("$top/$o") { if glob(part, n) && (!n.starts_with(".") || part.starts_with(".")) { next.push("$lead$n") } }
+        }
+        out = move next
+    }
+    out.filter { o => o.len() > 0 }
+}
+
+/// modules-load.d, and `modules_load=` on the kernel's command line.
+pub fn modules_load(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let all: Vec<str> = []
+    for w in fields(read_text("/proc/cmdline") ?? "") {
+        let v = after(w, "modules_load=") ?? after(w, "modules-load=") ?? continue
+        for m in v.split(",") { if m.len() > 0 { add_new(mut all, m) } }
+    }
+    for f in settings_files("modules-load.d", "", given(args).rest) { for l in lines_in(f) { add_new(mut all, l) } }
+    if all.len() == 0 { return 0 }
+    let words_: Vec<str> = ["modprobe", "-a", "-b", "-q", "--"]
+    words_.append_move(move all)
+    // One that this kernel doesn't have is not an error, as with systemd.
+    if run_program(words_) == 127 { complain("There is no modprobe"); return 1 }
+    0
+}
+
+/// binfmt.d: how the kernel starts files of other kinds.
+pub fn binfmt(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let g = given(args)
+    if g.said("--unregister") { let _ = poke("/proc/sys/fs/binfmt_misc/status", "-1"); return 0 }
+    let bad = false
+    if g.rest.len() == 0 { let _ = poke("/proc/sys/fs/binfmt_misc/status", "-1") }
+    for f in settings_files("binfmt.d", "", g.rest) {
+        for l in lines_in(f) {
+            let b: [u8] = l
+            let sep = if b.len() > 0 { b[0] } else { ':' }
+            let p = l.split(if sep == ':' { ":" } else { l[0..1].clone() })
+            if p.len() > 1 { let _ = poke("/proc/sys/fs/binfmt_misc/${p[1]}", "-1") }
+            let r = poke("/proc/sys/fs/binfmt_misc/register", l)
+            if r != 0 { complain("$f: the kernel refused '$l' (error ${0 - r})"); bad = true }
+        }
+    }
+    if bad { 1 } else { 0 }
+}
+
+/// Keeps some of the kernel's randomness over a restart, so that the next start isn't guessable.
+pub fn random_seed(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let path = "/var/lib/systemd/random-seed"
+    if args.len() > 0 && args[0] == "load" {
+        if read_all(path) is .Some(b) && b.len() > 0 {
+            let fd = open("/dev/urandom", O_WRONLY, 0)
+            let _ = write(fd, b.view_range(0, std.num.min(b.len(), 4096)))
+            close(fd)
+        }
+    }
+    // A new one at once: the same seed must never serve two starts.
+    let b = std.bytes.Bytes.zeroed(512)
+    let at = Sys.c_addr(mut b.slice_mut(0, 512), b"\0", 0)
+    let n: i64 = try { Sys.c_syscall(318, at, 512, 0, 0, 0)? } catch { std.os.Errno { .. } => 0 }
+    if n != 512 { return 1 }
+    let _ = mkdirs("/var/lib/systemd", 493)
+    let _ = Sys.c_umask(63)
+    if replace_file(path, b, 384, true) == 0 { 0 } else { 1 }
+}
+
+/// The root and the kernel's file systems get the options that /etc/fstab says.
+pub fn remount_fs() -> u8 needs { Sys, std.os.Libc } {
+    let code: u8 = 0
+    let seen = false
+    for e in read_fstab("/etc/fstab") {
+        if e.at != "/" && e.at != "/usr" && !has(["/proc", "/sys", "/dev", "/dev/shm", "/dev/pts", "/run", "/run/lock"], e.at) { continue }
+        if e.at == "/" { seen = true }
+        if !is_mount(e.at) { continue }
+        if run_program(["mount", "-o", "remount", e.at.clone()]) != 0 { complain("${e.at} could not get the options from /etc/fstab"); code = 1 }
+    }
+    // Without a line for it, the root becomes writable when the kernel was told so.
+    if !seen && on_command_line("rw") { if run_program(["mount", "-o", "remount,rw", "/"]) != 0 { code = 1 } }
+    code
+}
+
+pub fn user_sessions(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    if args.len() > 0 && args[0] == "stop" { return if replace_file("/run/nologin", "System is going down.\n", 420, false) == 0 { 0 } else { 1 } }
+    for p in ["/run/nologin", "/etc/nologin"] { if exists(p) { let _ = unlink(p) } }
+    0
+}
+
+/// Looks a file system over before it is mounted, with the program for its kind.
+pub fn check_disk(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    if on_command_line("fsck.mode=skip") || on_command_line("fastboot") { return 0 }
+    let dev = if args.len() > 0 { args[0].clone() } else {
+        // The root. When it is writable already, the initramfs has looked.
+        if can_write("/") { return 0 }
+        let r = ""
+        for w in fields(read_text("/proc/cmdline") ?? "") { if after(w, "root=") is .Some(v) { r = v } }
+        if !r.starts_with("/dev/") { return 0 }
+        r
+    }
+    let real = dev.clone()
+    for _ in 0..8 { let .Some(t) = readlink(real) else { break }; real = if t.starts_with("/") { t } else { clean_path("${dir_of(real)}/$t") } }
+    let fs = file_system_of(real)
+    if fs.len() == 0 { return 0 }
+    let tool = ""
+    for d in ["/usr/sbin", "/sbin", "/usr/bin"] { if exists("$d/fsck.$fs") { tool = "$d/fsck.$fs" } }
+    if tool.len() == 0 { return 0 }
+    let how = if on_command_line("fsck.mode=force") || on_command_line("forcefsck") { "-f" } else { "-a" }
+    let code = run_program(if how == "-f" { [tool, "-a", "-f", real] } else { [tool, "-a", real] })
+    // 1: repaired. 2: repaired, but the root was in use, so start again. 4 and up: not repaired.
+    if code & 2 != 0 { let _ = ask("/run/bsys", "reboot", []); return 0 }
+    if code & ~1 != 0 { complain("fsck of $dev ended with $code"); return 1 }
+    0
+}
+
+/// What kind of file system lies on a device: only those that have a check worth running.
+priv fn file_system_of(dev: str) -> str needs { Sys, std.os.Libc } {
+    let fd = open(dev, O_RDONLY, 0)
+    if fd < 0 { return "" }
+    let b = std.bytes.Bytes.zeroed(70000)
+    let n: i64 = try { Sys.c_pread(fd, mut b.slice_mut(0, 70000), 0)? } catch { std.os.Errno { .. } => 0 }
+    close(fd)
+    if n < 4096 { return "" }
+    let d: [u8] = b.view_range(0, n.to_u64())
+    if std.bytes.load_u16_le(d, 1080) == 0xef53 {
+        let more = std.bytes.load_u32_le(d, 1116)
+        let needs_ = std.bytes.load_u32_le(d, 1120)
+        return if needs_ & 0x40 != 0 || more & 0x400 != 0 { "ext4" } else if std.bytes.load_u32_le(d, 1116) & 4 != 0 { "ext3" } else { "ext2" }
+    }
+    if d[0..4].starts_with(b"XFSB") { return "xfs" }
+    if d.len() > 65616 && d[65600..65608].starts_with(b"_BHRfS_M") { return "btrfs" }
+    if d[510] == 0x55 && d[511] == 0xaa && (d[54..57].starts_with(b"FAT") || d[82..87].starts_with(b"FAT32")) { return "vfat" }
+    if std.bytes.load_u32_le(d, 1024) == 0xf2f52010 { return "f2fs" }
+    ""
+}
+
+/// `a//b/../c/.` as `a/c`.
+pub fn clean_path(p: str) -> str {
+    let out: Vec<str> = []
+    for w in p.split("/") { if w.len() == 0 || w == "." { continue }; if w == ".." { if out.len() > 0 { out.truncate(out.len() - 1) }; continue }; out.push(w.clone()) }
+    if p.starts_with("/") { "/${join(out, "/")}" } else { join(out, "/") }
+}
+
+/// Writes the machine's name to the disk when it lived in memory until now.
+pub fn machine_id_setup(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let g = given(args)
+    let path = "${g.get("--root")}/etc/machine-id"
+    if g.said("--commit") {
+        let id = (read_text(path) ?? "").trim()
+        if id.len() != 32 || !is_mount("/etc/machine-id") { return 0 }
+        if Sys.c_umount(cstr("/etc/machine-id").view_of(), 2) != 0 { return 1 }
+        return if replace_file(path, "$id\n", 292, true) == 0 { 0 } else { 1 }
+    }
+    let id = (read_text(path) ?? "").trim()
+    if id.len() != 32 {
+        id = (read_text("/proc/sys/kernel/random/uuid") ?? "").trim().replace("-", "")
+        if replace_file(path, "$id\n", 292, true) != 0 { complain("$path can't be written"); return 1 }
+    }
+    if g.said("--print") { say("$id\n") }
+    0
+}
+
+pub fn detect_virt(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let k = virtual_kind()
+    let word = k.1.clone()
+    for a in args {
+        if (a == "-c" || a == "--container") && k.0 != "container" { word = "none" }
+        if (a == "-v" || a == "--vm") && k.0 != "vm" { word = "none" }
+        if a == "-r" || a == "--chroot" { return if info("/proc/1/root") is .Some(i) && info("/") is .Some(r) && i.ino == r.ino && i.dev == r.dev { 1 } else { 0 } }
+    }
+    if !has(args, "-q") && !has(args, "--quiet") { say("$word\n") }
+    if word == "none" { 1 } else { 0 }
+}
+
+/// `systemd-escape`: names for units from any text.
+pub fn escape_words(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let g = given(args)
+    let path = g.said("--path") || has(args, "-p")
+    let back = g.said("--unescape") || has(args, "-u")
+    let first = true
+    for w in g.rest {
+        if w == "-p" || w == "-u" || w == "-m" { continue }
+        let o = if back { let t = unescape_name(w); if path { "/$t" } else { t } } else if g.said("--mangle") || has(args, "-m") { full_names([w.clone()], "service")[0].clone() } else { escape_name(w, path) }
+        if g.said("--suffix") { o = "$o.${g.get("--suffix")}" }
+        if g.said("--template") { let t = g.get("--template"); o = "${prefix_of(t)}@$o.${type_of(t)}" }
+        if !first { say(" ") }
+        first = false
+        say(o)
+    }
+    say("\n")
+    0
+}
+
+/// `systemd-notify`: tells the manager how a service is doing.
+pub fn notify(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let g = given(args)
+    if g.said("--booted") { return if exists("/run/systemd/system") { 0 } else { 1 } }
+    let text = ""
+    if g.said("--ready") { text.push("READY=1\n") }
+    if g.said("--reloading") { text.push("RELOADING=1\nMONOTONIC_USEC=${mono()}\n") }
+    if g.said("--stopping") { text.push("STOPPING=1\n") }
+    if g.said("--pid") { let p = g.get("--pid"); text.push("MAINPID=${if p.len() > 0 && p != "auto" { p } else { "${Sys.c_getppid()}" }}\n") }
+    if g.said("--status") { text.push("STATUS=${g.get("--status")}\n") }
+    for w in g.rest { text.push("$w\n") }
+    let to = env("NOTIFY_SOCKET") ?? { complain("No status data could be sent: $$NOTIFY_SOCKET was not set"); return 1 }
+    let fd: i32 = try { Sys.c_socket(1, 2 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
+    let a = unix_address(to)
+    let ok = fd >= 0 && try { Sys.c_connect(fd, a.view_of(), a.len().to_u32())? == 0 } catch { std.os.Errno { .. } => false } && write(fd, text) == 0
+    close(fd)
+    if ok { 0 } else { 1 }
+}

@@ -1,0 +1,194 @@
+/// `systemd-sysusers`: makes the users and groups that packages need, as sysusers.d says.
+namespace bsys
+
+priv struct NewUser { name: str, uid: Option<u32>, gid: Option<u32>, group: str, info: str, home: str, shell: str, locked: bool }
+priv struct NewGroup { name: str, gid: Option<u32> }
+
+priv struct Accounts { passwd: Vec<str>, group: Vec<str>, shadow: Vec<str>, gshadow: Vec<str>, uids: Set<u32>, gids: Set<u32>, users: Map<str, u32>, groups: Map<str, u32>, changed: bool }
+
+pub fn sysusers(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let g = given(args)
+    let root = g.get("--root")
+    if g.said("--version") { say("systemd 257 (bsys)\n"); return 0 }
+    let texts: Vec<str> = []
+    if g.said("--inline") { for l in g.rest { texts.push(l.clone()) } } else {
+        let files = settings_files("sysusers.d", root, g.rest)
+        if g.said("--replace") {
+            let r = g.get("--replace")
+            let all = settings_files("sysusers.d", root, [])
+            let hit = false
+            for f in all { if base_of(f) == base_of(r) && !f.starts_with("$root/usr/lib/") { hit = true } }
+            files = all.filter { f => base_of(f) != base_of(r) || hit }
+            if !hit { for x in g.rest { files.push(x.clone()) } }
+        }
+        for f in files { for l in lines_in(f) { texts.push(l.clone()) } }
+    }
+    let users: Vec<NewUser> = []
+    let groups: Vec<NewGroup> = []
+    let members: Vec<(str, str)> = []
+    let ranges: Vec<(u32, u32)> = []
+    let facts_ = facts(true, "/run/bsys")
+    let bad = false
+    for t in texts {
+        let w = split_words(t, true, false) ?? { complain("'$t' has an open quote"); bad = true; continue }
+        for x in mut w { x = expand_tmp(x, facts_, root); if x == "-" { x = "" } }
+        while w.len() < 6 { w.push("") }
+        let name = w[1].clone()
+        if w[0] != "r" && !name_fits(name) { complain("'$name' is no valid name for a user or group"); bad = true; continue }
+        match w[0] {
+            "u" | "u!" => {
+                if users.find_index({ u => u.name == name }) is .Some(_) { continue }
+                let u = NewUser { name: name.clone(), uid: .None, gid: .None, group: "", info: w[3].clone(), home: if w[4].len() > 0 { clean_path(w[4]) } else { "/" }, shell: w[5].clone(), locked: w[0] == "u!" }
+                if w[2].starts_with("/") {
+                    // The owner of a file has that number already.
+                    if info("$root${w[2]}") is .Some(i) { u.uid = .Some(i.uid); u.gid = .Some(i.gid) }
+                } else if w[2].len() > 0 {
+                    let c = at_byte(w[2], ':')
+                    let a = w[2][0..c].clone()
+                    if a.len() > 0 && a != "-" { u.uid = .Some((number(a) ?? { complain("'${w[2]}' is no user number"); bad = true; continue }).to_u32()) }
+                    if c < w[2].len() { let b = w[2][c + 1..].clone(); if number(b) is .Some(n) { u.gid = .Some(n.to_u32()) } else { u.group = b } } else { u.gid = u.uid }
+                }
+                users.push(move u)
+            }
+            "g" => {
+                if groups.find_index({ u => u.name == name }) is .Some(_) { continue }
+                let n: Option<u32> = if w[2].starts_with("/") { if info("$root${w[2]}") is .Some(i) { .Some(i.gid) } else { .None } } else if number(w[2]) is .Some(x) { .Some(x.to_u32()) } else { .None }
+                groups.push(NewGroup { name, gid: n })
+            }
+            "m" => if w[2].len() > 0 { members.push((name, w[2].clone())) }
+            "r" => {
+                let r = w[2].split("-")
+                let a = number(r[0]) ?? { bad = true; continue }
+                ranges.push((a.to_u32(), (if r.len() > 1 { number(r[1]) ?? a } else { a }).to_u32()))
+            }
+            _ => { complain("'${w[0]}' is no kind of line"); bad = true }
+        }
+    }
+    let a = read_accounts(root)
+    let top = login_range(root)
+    if ranges.len() == 0 { ranges.push(top) }
+    // Members that no line makes are made too.
+    for m in members {
+        if !a.users.contains(m.0) && users.find_index({ u => u.name == m.0 }) is .None { users.push(NewUser { name: m.0.clone(), uid: .None, gid: .None, group: "", info: "", home: "/", shell: "", locked: false }) }
+        if !a.groups.contains(m.1) && groups.find_index({ u => u.name == m.1 }) is .None && users.find_index({ u => u.name == m.1 }) is .None { groups.push(NewGroup { name: m.1.clone(), gid: .None }) }
+    }
+    for n in groups { if !a.groups.contains(n.name) { if !a.add_group(n.name, n.gid, ranges) { bad = true } } }
+    for u in users {
+        if a.users.contains(u.name) { continue }
+        let gid: u32 = 0
+        if u.group.len() > 0 { gid = a.groups.lookup(u.group) ?? { complain("Group ${u.group} not found."); continue } }
+        else if u.gid is .Some(n) && u.uid != u.gid && a.gids.contains(n) { gid = n }
+        else {
+            if !a.groups.contains(u.name) { if !a.add_group(u.name, if u.gid is .Some(_) { u.gid } else { u.uid }, ranges) { bad = true; continue } }
+            gid = a.groups.lookup(u.name) ?? continue
+        }
+        let uid: u32 = 0
+        if u.uid is .Some(n) && !a.uids.contains(n) { uid = n }
+        else if !a.uids.contains(gid) && !a.gids_of_others(gid, u.name) { uid = gid }
+        else { uid = a.free(ranges) ?? { complain("No number is free for the user '${u.name}'"); bad = true; continue } }
+        let shell = if u.shell.len() > 0 { u.shell.clone() } else if uid == 0 { "/bin/sh" } else { "/usr/sbin/nologin" }
+        say("Creating user '${u.name}' (${if u.info.len() > 0 { u.info.clone() } else { "n/a" }}) with UID $uid and GID $gid.\n")
+        a.passwd.push("${u.name}:x:$uid:$gid:${u.info}:${u.home}:$shell")
+        // `!*` can't be unlocked by passwd -u alone.
+        a.shadow.push("${u.name}:!*:${wall() / SEC / 86400}:::::${if u.locked { "1" } else { "" }}:")
+        let _ = a.uids.insert(uid)
+        a.users.insert(u.name.clone(), uid)
+        a.changed = true
+    }
+    for m in members { a.join_group(m.0, m.1) }
+    if !a.changed || g.said("--dry-run") { return if bad { 1 } else { 0 } }
+    if !a.store(root) { complain("The files in $root/etc can't be written"); return 1 }
+    if bad { 1 } else { 0 }
+}
+
+priv fn name_fits(n: str) -> bool {
+    let b: [u8] = n
+    if b.len() == 0 || b.len() > 31 || !(std.text.is_ascii_alpha(b[0]) || b[0] == '_') { return false }
+    for c in b { if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '.' { return false } }
+    true
+}
+
+/// The numbers for users of the system, as /etc/login.defs has them.
+priv fn login_range(root: str) -> (u32, u32) needs { Sys, std.os.Libc } {
+    let lo: u32 = 100
+    let hi: u32 = 999
+    for l in lines_in("$root/etc/login.defs") { let f = fields(l); if f.len() > 1 && f[0] == "SYS_UID_MIN" { lo = (number(f[1]) ?? 100).to_u32() }; if f.len() > 1 && f[0] == "SYS_UID_MAX" { hi = (number(f[1]) ?? 999).to_u32() } }
+    (std.num.max(lo, 1), hi)
+}
+
+priv fn read_accounts(root: str) -> Accounts needs { Sys, std.os.Libc } {
+    let get_ = ["passwd", "group", "shadow", "gshadow"]
+    let all: Vec<Vec<str>> = []
+    for f in get_ { all.push((read_text("$root/etc/$f") ?? "").split("\n").filter { l => l.len() > 0 }) }
+    let a = Accounts { passwd: all[0].clone(), group: all[1].clone(), shadow: all[2].clone(), gshadow: all[3].clone(), uids: Set.new(), gids: Set.new(), users: Map.new(), groups: Map.new(), changed: false }
+    for l in a.passwd { let p = l.split(":"); if p.len() > 3 && number(p[2]) is .Some(n) { let _ = a.uids.insert(n.to_u32()); a.users.insert(p[0].clone(), n.to_u32()) } }
+    for l in a.group { let p = l.split(":"); if p.len() > 2 && number(p[2]) is .Some(n) { let _ = a.gids.insert(n.to_u32()); a.groups.insert(p[0].clone(), n.to_u32()) } }
+    a
+}
+
+/// From the top of the range down, a number that neither a user nor a group has.
+fn Accounts.free(a: Accounts, ranges: Vec<(u32, u32)>) -> Option<u32> {
+    for r in ranges {
+        let n = r.1
+        while n >= r.0 && n > 0 { if !a.uids.contains(n) && !a.gids.contains(n) { return .Some(n) }; n -= 1 }
+    }
+    .None
+}
+
+fn Accounts.gids_of_others(a: Accounts, gid: u32, name: str) -> bool { a.gids.contains(gid) && a.groups.lookup(name) != .Some(gid) }
+
+fn Accounts.add_group(mut a: Accounts, name: str, want: Option<u32>, ranges: Vec<(u32, u32)>) -> bool needs { Sys, std.os.Libc } {
+    let gid: u32 = 0
+    if want is .Some(n) && !a.gids.contains(n) { gid = n } else { gid = a.free(ranges) ?? { complain("No number is free for the group '$name'"); return false } }
+    say("Creating group '$name' with GID $gid.\n")
+    a.group.push("$name:x:$gid:")
+    a.gshadow.push("$name:!*::")
+    let _ = a.gids.insert(gid)
+    a.groups.insert(name.clone(), gid)
+    a.changed = true
+    true
+}
+
+fn Accounts.join_group(mut a: Accounts, user: str, group: str) needs { Sys, std.os.Libc } {
+    for list in [false, true] {
+        let n = if list { a.gshadow.len() } else { a.group.len() }
+        for i in 0..n {
+            let l = if list { a.gshadow[i].clone() } else { a.group[i].clone() }
+            let p = l.split(":")
+            if p.len() < 4 || p[0] != group || has(p[3].split(","), user) { continue }
+            p[3] = if p[3].len() > 0 { "${p[3]},$user" } else { user.clone() }
+            if list { a.gshadow[i] = join(p, ":") } else { a.group[i] = join(p, ":"); say("Adding user '$user' to group '$group'.\n") }
+            a.changed = true
+        }
+    }
+}
+
+/// Writes all four files under the lock that passwd and useradd take too.
+fn Accounts.store(a: Accounts, root: str) -> bool needs { Sys, std.os.Libc } {
+    let fd = open("$root/etc/.pwd.lock", O_WRONLY | O_CREAT, 384)
+    if fd < 0 { return false }
+    // struct flock: write lock on all of it. Waits for somebody who has it.
+    let l: [u64; 4] = [1, 0, 0, 0]
+    let at = Sys.c_addr64(mut l, b"\0", 0)
+    let _ = try Sys.c_syscall(72, fd.to_u64(), 7, at, 0, 0)
+    let ok = l[1].black_box() == 0
+    let gid: u32 = 0
+    for g in a.group { let p = g.split(":"); if p.len() > 2 && p[0] == "shadow" { gid = (number(p[2]) ?? 0).to_u32() } }
+    // The groups come first, so that no user ever stands there without one.
+    for f in [("group", a.group.clone(), 420u32), ("gshadow", a.gshadow.clone(), 416), ("passwd", a.passwd.clone(), 420), ("shadow", a.shadow.clone(), 416)] {
+        let p = "$root/etc/${f.0}"
+        let was = info(p)
+        let text = "${join(f.1, "\n")}\n"
+        if was is .Some(_) { let _ = copy_file(p, "$p-") }
+        if replace_file(p, text, if was is .Some(i) { i.mode & 0xfff } else { f.2 }, true) != 0 { ok = false; continue }
+        if f.0.ends_with("shadow") { let _ = Sys.c_chown(cstr(p).view_of(), 0, if was is .Some(i) { i.gid } else { gid }) }
+    }
+    close(fd)
+    ok
+}
+
+priv fn copy_file(from: str, to: str) -> bool needs { Sys, std.os.Libc } {
+    let .Some(b) = read_all(from) else { return false }
+    let .Some(i) = info(from) else { return false }
+    replace_file(to, b, i.mode & 0xfff, false) == 0 && Sys.c_chown(cstr(to).view_of(), i.uid, i.gid) == 0
+}

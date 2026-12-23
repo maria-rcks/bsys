@@ -87,7 +87,7 @@ pub fn split_words(s: str, codes: bool, marks: bool) -> Option<Vec<str>> {
 }
 
 /// Reads one code after a backslash and answers where the text goes on.
-priv fn escape_at(d: [u8], i: u64, mut w: std.bytes.Bytes) -> u64 {
+pub fn escape_at(d: [u8], i: u64, mut w: std.bytes.Bytes) -> u64 {
     let c = d[i]
     let plain: u8 = match c { 'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, '\\' => '\\', '"' => '"', '\'' => '\'', 's' => ' ', _ => 0 }
     if plain != 0 { w.push_byte(plain); return i + 1 }
