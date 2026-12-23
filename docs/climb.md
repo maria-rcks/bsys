@@ -38,6 +38,7 @@ Median of 3 boots, ms from the kernel's start, before any change:
 | logins | `pam_systemd.so` (587 KB) needs D-Bus and speaks to it for each login | a module of our own (107 KB) with a door of its own | a login has its session without D-Bus too |
 | slow disk | less code has to come from the disk | the same | last service 136 to 107, better in 11 of 12 rounds. SSH 510 to 493, in 12 of 12. 20 and 200 services on a fast disk: no difference in 12 rounds |
 | SSH beside a service that hangs in its start | a start counted as over only when every service was up, or after 33 s. Until then nothing was learned for the next start, so that one had no read-ahead | it is over too when no service waits for its turn anymore, 5 s after the start at the earliest | SSH 166 to 66 and 57 in two series of 6 rounds, better in 12 of 12 (busybox 109). The last service 84 and 73 to 50 and 42, in 10 of 12. One round of each series was slow, with SSH after 180 and 196 |
+| stop all of 200 | after a service's last process, its group's state and list of processes were read, and its folder looked at, before it was removed | the kernel removes a group only when it's empty, so one call does it all, unless `ExecStopPost=` still has to run in it | 16.2 to 13.4 ms, faster in 14 of 14 rounds. Starting, and stopping one: no difference |
 
 ## Tried and undone, or not worth it
 

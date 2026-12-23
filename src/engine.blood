@@ -877,6 +877,7 @@ fn Engine.kill_phase(mut e: Engine, i: u64, sub: Sub) needs { Sys, std.os.Libc, 
     // One that stopped saying it is alive leaves a core dump behind, if it can.
     let sig = if hard { e.u[i].final_signal } else if e.r[i].result == .Watchdog && sub == .StopSigterm { 6 } else { e.u[i].kill_signal }
     e.set(i, sub)
+    if e.emptied(i) { e.killed(i); return }
     let left = e.members(i)
     let main = e.r[i].main
     let control = e.r[i].control
@@ -929,11 +930,21 @@ pub fn Engine.look_at_killing(mut e: Engine) needs { Sys, std.os.Libc, std.sys.E
 }
 
 fn Engine.look_at(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
-    if !e.still(i) { e.killed(i); return }
+    if e.emptied(i) || !e.still(i) { e.killed(i); return }
     // Only the main process got the first signal; the others follow once it is gone.
     if e.u[i].kill_mode == .Mixed && e.r[i].main < 0 && e.r[i].control < 0 {
         for p in group_pids(e.r[i].group) { let _ = send(p, e.u[i].final_signal) }
     }
+}
+
+/// Removes the group of a service that has nothing more to run. The kernel does that only when no
+/// process is left in it, so this one call also answers whether everything is gone.
+fn Engine.emptied(mut e: Engine, i: u64) -> bool needs { Sys, std.os.Libc } {
+    if e.r[i].main > 0 || e.r[i].control > 0 || e.r[i].group.len() == 0 { return false }
+    let last = e.r[i].sub == .FinalSigterm || e.r[i].sub == .FinalSigkill
+    if !last && e.u[i].stop_post.len() > 0 || Sys.c_rmdir(cstr(e.r[i].group).view_of()) != 0 { return false }
+    e.r[i].group = ""
+    true
 }
 
 /// Everything of the service is gone. What now?
