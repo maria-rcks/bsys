@@ -1,0 +1,742 @@
+/// Units: what the files on the disk say, as typed values.
+namespace bsys
+
+@derive(Copy, Eq)
+pub enum Kind { Service, Socket, Target, Timer, Path, Slice, Scope, Mount, Other }
+
+@derive(Copy, Eq)
+pub enum Load { Loaded, NotFound, Masked, Bad }
+
+@derive(Copy, Eq)
+pub enum How { Simple, Exec, Forking, Oneshot, Notify, NotifyReload, Dbus, Idle }
+
+@derive(Copy, Eq)
+pub enum Again { No, Always, OnSuccess, OnFailure, OnAbnormal, OnAbort, OnWatchdog }
+
+@derive(Copy, Eq)
+pub enum KillMode { Group, Mixed, Process, None }
+
+pub struct Command { path: str, args: Vec<str>, may_fail: bool, raw_env: bool, full_rights: bool }
+
+/// A test before the start: `ConditionPathExists=!/x` and its family.
+pub struct Check { what: str, value: str, any: bool, not: bool, hard: bool }
+
+@derive(Copy)
+pub struct Limit { what: i32, soft: u64, hard: u64 }
+
+pub struct Folder { kind: str, name: str, mode: u32 }
+
+pub struct Listen { kind: str, address: str }
+
+pub struct TimerRule { base: str, span: u64, calendar: str }
+
+pub struct Unit {
+    name: str, kind: Kind, load: Load = .NotFound, error: str = "", fragment: str = "", dropins: Vec<str> = [], aliases: Vec<str> = []
+    description: str = "", docs: Vec<str> = []
+    required: Vec<str> = [], wants: Vec<str> = [], binds_to: Vec<str> = [], part_of: Vec<str> = [], requisite: Vec<str> = []
+    conflicts: Vec<str> = [], before: Vec<str> = [], after: Vec<str> = [], on_failure: Vec<str> = [], on_success: Vec<str> = []
+    upholds: Vec<str> = [], mounts_for: Vec<str> = [], also: Vec<str> = []
+    wanted_by: Vec<str> = [], required_by: Vec<str> = [], alias: Vec<str> = [], default_instance: str = ""
+    default_deps: bool = true, checks: Vec<Check> = [], no_manual_start: bool = false, no_manual_stop: bool = false, unneeded_stops: bool = false
+    limit_span: u64 = 10_000_000, limit_count: u64 = 5, job_timeout: u64 = 18446744073709551615
+    // Service
+    how: How = .Simple, how_set: bool = false, remain: bool = false, bus_name: str = "", pid_file: str = ""
+    condition: Vec<Command> = [], start_pre: Vec<Command> = [], start: Vec<Command> = [], start_post: Vec<Command> = []
+    reload: Vec<Command> = [], stop: Vec<Command> = [], stop_post: Vec<Command> = []
+    again: Again = .No, again_after: u64 = 100_000, ok_status: Vec<str> = [], never_again: Vec<str> = [], force_again: Vec<str> = []
+    start_timeout: u64 = 90_000_000, stop_timeout: u64 = 90_000_000, run_max: u64 = 18446744073709551615, watchdog: u64 = 0
+    notify_from: str = "", sockets: Vec<str> = []
+    kill_mode: KillMode = .Group, kill_signal: i32 = 15, final_signal: i32 = 9, send_hup: bool = false, send_kill: bool = true, reload_signal: i32 = 1
+    // How a program runs
+    user: str = "", group: str = "", groups: Vec<str> = [], dynamic_user: bool = false, work_dir: str = "", work_dir_may_miss: bool = false, root_dir: str = ""
+    env: Vec<str> = [], env_files: Vec<str> = [], pass_env: Vec<str> = [], unset_env: Vec<str> = []
+    umask: u32 = 18, nice: i32 = 0, oom_adjust: Option<i32> = .None, limits: Vec<Limit> = []
+    folders: Vec<Folder> = [], keep_run_dir: bool = false
+    stdin: str = "null", stdout: str = "journal", stderr: str = "inherit", tty: str = "/dev/console", ident: str = ""
+    no_new_rights: bool = false, caps_bound: Option<u64> = .None, caps_ambient: u64 = 0
+    private_tmp: bool = false, protect_system: str = "", protect_home: str = "", read_only: Vec<str> = [], read_write: Vec<str> = [], hidden: Vec<str> = []
+    // Shares of the machine
+    slice: str = "", memory_max: u64 = 18446744073709551615, memory_high: u64 = 18446744073709551615, memory_low: u64 = 0, memory_min: u64 = 0
+    swap_max: u64 = 18446744073709551615, cpu_quota: u64 = 0, cpu_weight: u64 = 0, io_weight: u64 = 0, tasks_max: u64 = 0, oom_group: bool = false, delegate: bool = false
+    // Socket
+    listen: Vec<Listen> = [], accept: bool = false, socket_service: str = "", socket_mode: u32 = 438, dir_mode: u32 = 493, socket_user: str = "", socket_group: str = ""
+    backlog: i32 = 4096, socket_links: Vec<str> = [], remove_on_stop: bool = false, fd_name: str = "", v6_only: str = "", reuse_port: bool = false, free_bind: bool = false
+    pass_cred: bool = false, no_delay: bool = false, keep_alive: bool = false, max_connections: u64 = 64, recv_buffer: u64 = 0, send_buffer: u64 = 0
+    // Timer and path
+    rules: Vec<TimerRule> = [], timer_unit: str = "", persistent: bool = false, random_delay: u64 = 0, accuracy: u64 = 60_000_000
+    watches: Vec<Listen> = [], make_dir: bool = false
+    /// Settings that are read but not applied yet. `status` and `bsys check` show them.
+    not_applied: Vec<str> = [], odd: Vec<str> = []
+}
+
+/// Where units live, and what the folders held when they were read.
+pub struct Index {
+    paths: Vec<str>, stamps: Vec<u64>
+    files: Map<str, str>
+    /// `x.service.d`, `x.target.wants` and the like, with every folder of that name.
+    folders: Map<str, Vec<str>>
+}
+
+pub fn unit_paths(system: bool, f: Facts) -> Vec<str> needs { std.sys.Env } {
+    let own: Vec<str> = if system {
+        ["/etc/systemd/system.control", "/run/systemd/system.control", "/run/systemd/transient", "/run/systemd/generator.early", "/etc/systemd/system", "/run/systemd/system",
+            "/run/systemd/generator", "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/run/systemd/generator.late"]
+    } else {
+        let c = f.conf_dir.clone()
+        let r = f.run_dir.clone()
+        let h = f.home.clone()
+        ["$c/systemd/user", "/etc/systemd/user", "$r/systemd/user", "/run/systemd/user", "$h/.local/share/systemd/user", "/usr/local/lib/systemd/user", "/usr/lib/systemd/user"]
+    }
+    let .Some(v) = env("SYSTEMD_UNIT_PATH") else { return own }
+    // As systemd reads it: an empty last part stands for the usual folders.
+    let out: Vec<str> = []
+    for p in v.split(":") { if p.len() > 0 { out.push(p.clone()) } }
+    if v.ends_with(":") { out.append_move(move own) }
+    out
+}
+
+pub fn read_index(paths: Vec<str>) -> Index needs { Sys, std.os.Libc } {
+    let x = Index { paths: paths.clone(), stamps: [], files: Map.new(), folders: Map.new() }
+    for p in paths {
+        let .Some(i) = info(p) else { x.stamps.push(0); continue }
+        x.stamps.push(i.mtime_ns)
+        for n in list(p) {
+            let full = "$p/$n"
+            if n.ends_with(".d") || n.ends_with(".wants") || n.ends_with(".requires") || n.ends_with(".upholds") {
+                let all = x.folders.lookup(n) ?? []
+                all.push(move full)
+                x.folders.insert(n.clone(), move all)
+            } else if kind_of(n) != .Other && !x.files.contains(n) { x.files.insert(n.clone(), move full) }
+        }
+    }
+    x
+}
+
+pub fn Index.stale(x: Index) -> bool needs { Sys } {
+    for i in 0..x.paths.len() {
+        let now: u64 = if info(x.paths[i]) is .Some(s) { s.mtime_ns } else { 0 }
+        if i >= x.stamps.len() || now != x.stamps[i] { return true }
+    }
+    false
+}
+
+pub fn kind_of(name: str) -> Kind {
+    match type_of(name) {
+        "service" => .Service
+        "socket" => .Socket
+        "target" => .Target
+        "timer" => .Timer
+        "path" => .Path
+        "slice" => .Slice
+        "scope" => .Scope
+        "mount" | "automount" | "swap" | "device" => .Mount
+        _ => .Other
+    }
+}
+
+pub fn good_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 255 || kind_of(name) == .Other { return false }
+    let b: [u8] = name
+    for c in b { if !(std.text.is_ascii_alnum(c) || c == ':' || c == '-' || c == '_' || c == '.' || c == '\\' || c == '@') { return false } }
+    b[0] != '@' && b[0] != '.'
+}
+
+/// The name a link leads to, for aliases: `a.service -> b.service`. Links to a file of the same
+/// name elsewhere are only a longer way to it.
+pub fn real_name(x: Index, name: str) -> str needs { Sys } {
+    let n = name.clone()
+    for _ in 0..8 {
+        let path = x.files.lookup(n) ?? ""
+        if path.len() == 0 {
+            let .Some(t) = template_of(n) else { return n }
+            path = x.files.lookup(t) ?? return n
+        }
+        let .Some(to) = readlink(path) else { return n }
+        let next = base_of(to)
+        if next == "null" || !good_name(next) { return n }
+        if instance_of(n) is .Some(i) && i.len() > 0 && instance_of(next) is .Some(ni) && ni.len() == 0 {
+            // A link from template to template keeps the instance.
+            let p = prefix_of(next)
+            let t = type_of(next)
+            next = "$p@$i.$t"
+        }
+        if next == n { return n }
+        n = move next
+    }
+    n
+}
+
+/// Loads one unit. It always answers: what is wrong with a unit is in `load` and `error`.
+pub fn load_unit(x: Index, f: Facts, name: str) -> Unit needs { Sys, std.os.Libc } {
+    let u = Unit { name: name.clone(), kind: kind_of(name) }
+    let sets: Vec<Setting> = []
+    let odd: Vec<str> = []
+    let path = x.files.lookup(name) ?? ""
+    if path.len() == 0 && template_of(name) is .Some(t) { path = x.files.lookup(t) ?? "" }
+    if path.len() > 0 {
+        u.fragment = path.clone()
+        let text = read_text(path)
+        if text is .Some(t) {
+            // An empty file or a link to /dev/null forbids the unit.
+            if t.len() == 0 { u.load = .Masked } else {
+                parse_settings(t, mut sets, mut odd)
+                u.load = .Loaded
+            }
+        } else {
+            u.load = .Bad
+            u.error = "the file can't be read"
+        }
+    }
+    if u.load != .Masked {
+        for p in drop_ins(x, name) {
+            if read_text(p) is .Some(t) {
+                parse_settings(t, mut sets, mut odd)
+                u.dropins.push(p.clone())
+            }
+        }
+    }
+    // Folders of links say what a unit wants, needs and upholds.
+    let extra: Vec<str> = linked(x, name, "wants")
+    u.wants.append_move(move extra)
+    let extra2: Vec<str> = linked(x, name, "requires")
+    u.required.append_move(move extra2)
+    let extra3: Vec<str> = linked(x, name, "upholds")
+    u.upholds.append_move(move extra3)
+    if u.load == .NotFound && (u.kind == .Slice || u.kind == .Target && u.wants.len() > 0) { u.load = .Loaded }
+    for s in sets { apply(mut u, s, f) }
+    for o in odd { u.odd.push(o.clone()) }
+    finish(mut u, f)
+    u
+}
+
+/// All drop-in files for a unit, in the order they count. A file in an earlier folder hides those
+/// of the same name in later ones.
+priv fn drop_ins(x: Index, name: str) -> Vec<str> needs { Sys, std.os.Libc } {
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    for d in drop_folders(name) {
+        let .Some(all) = x.folders.lookup(d) else { continue }
+        for folder in all {
+            for n in list(folder) {
+                if n.ends_with(".conf") && !has(names, n) {
+                    paths.push("$folder/$n")
+                    names.push(n.clone())
+                }
+            }
+        }
+    }
+    paths.sort_by { a, b => base_of(a).cmp(base_of(b)) }
+    paths
+}
+
+/// `a-b@c.service.d`, `a-b@.service.d`, `a-.service.d`, `service.d`: from the closest to the widest.
+priv fn drop_folders(name: str) -> Vec<str> {
+    let t = type_of(name)
+    let out: Vec<str> = ["$name.d"]
+    if template_of(name) is .Some(m) { out.push("$m.d") }
+    let p = prefix_of(name)
+    let b: [u8] = p
+    let i = b.len()
+    while i > 1 {
+        i -= 1
+        if b[i] == '-' && i + 1 < b.len() {
+            let head = p[0..i + 1].clone()
+            out.push("$head.$t.d")
+        }
+    }
+    out.push("$t.d")
+    out
+}
+
+priv fn linked(x: Index, name: str, what: str) -> Vec<str> needs { Sys, std.os.Libc } {
+    let out: Vec<str> = []
+    let keys: Vec<str> = ["$name.$what"]
+    if template_of(name) is .Some(m) { keys.push("$m.$what") }
+    for k in keys {
+        let .Some(all) = x.folders.lookup(k) else { continue }
+        for folder in all { for n in list(folder) { if good_name(n) { add_new(mut out, n) } } }
+    }
+    out
+}
+
+/// A list that an empty value starts again.
+priv fn names(mut to: Vec<str>, value: str, name: str, f: Facts) {
+    if value.len() == 0 { to.clear(); return }
+    for w in split_words(value, false, false) ?? [] {
+        let n = expand(w, name, "", f)
+        if good_name(n) { add_new(mut to, n) }
+    }
+}
+
+priv fn words(mut to: Vec<str>, value: str, name: str, f: Facts) {
+    if value.len() == 0 { to.clear(); return }
+    for w in split_words(value, true, false) ?? [] { to.push(expand(w, name, "", f)) }
+}
+
+priv fn flag(mut to: bool, value: str) { if yes_no(value) is .Some(b) { to = b } }
+priv fn time(mut to: u64, value: str) { if span(value, SEC) is .Some(t) { to = t } }
+priv fn amount(mut to: u64, value: str, whole: u64) { if size(value, whole) is .Some(t) { to = t } }
+
+priv fn commands(mut to: Vec<Command>, value: str, u_name: str, fragment: str, f: Facts) -> bool {
+    if value.len() == 0 { to.clear(); return true }
+    let .Some(ws) = split_words(value, true, true) else { return false }
+    let c = Command { path: "", args: [], may_fail: false, raw_env: false, full_rights: false }
+    let first = true
+    let ok = true
+    for w in ws {
+        if w == ";" {
+            if c.path.len() > 0 { to.push(std.mem.replace(mut c, Command { path: "", args: [], may_fail: false, raw_env: false, full_rights: false })) }
+            first = true
+            continue
+        }
+        if !first {
+            c.args.push(if w == "\\;" { ";" } else { expand(w, u_name, fragment, f) })
+            continue
+        }
+        first = false
+        let b: [u8] = w
+        let i: u64 = 0
+        let named = false
+        while i < b.len() {
+            if b[i] == '-' { c.may_fail = true }
+            else if b[i] == '@' { named = true }
+            else if b[i] == ':' { c.raw_env = true }
+            else if b[i] == '+' || b[i] == '!' { c.full_rights = true }
+            else { break }
+            i += 1
+        }
+        c.path = expand(w[i..].clone(), u_name, fragment, f)
+        if c.path.len() == 0 { ok = false }
+        // With `@` the next word is the name the program sees.
+        if !named { c.args.push(c.path.clone()) }
+    }
+    if c.path.len() > 0 {
+        if c.args.len() == 0 { c.args.push(c.path.clone()) }
+        to.push(move c)
+    }
+    ok
+}
+
+/// A small number with a sign.
+priv fn signed(v: str) -> Option<i32> {
+    let minus = v.starts_with("-")
+    let n = number(if minus { v[1..].clone() } else { v.clone() }) ?? return .None
+    if n > 100000 { return .None }
+    .Some(if minus { 0 - n.to_i32() } else { n.to_i32() })
+}
+
+priv fn limit_of(key: str) -> i32 {
+    match key {
+        "LimitCPU" => 0, "LimitFSIZE" => 1, "LimitDATA" => 2, "LimitSTACK" => 3, "LimitCORE" => 4, "LimitRSS" => 5, "LimitNPROC" => 6, "LimitNOFILE" => 7
+        "LimitMEMLOCK" => 8, "LimitAS" => 9, "LimitLOCKS" => 10, "LimitSIGPENDING" => 11, "LimitMSGQUEUE" => 12, "LimitNICE" => 13, "LimitRTPRIO" => 14, "LimitRTTIME" => 15
+        _ => -1
+    }
+}
+
+pub fn signal_of(s: str) -> Option<i32> {
+    let t = after(s.trim(), "SIG") ?? s.trim()
+    if number(t) is .Some(n) { return if n > 0 && n < 65 { .Some(n.to_i32()) } else { .None } }
+    let all: [str; 31] = ["HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS"]
+    for i in 0..31 { if all[i] == t { return .Some(i.to_i32() + 1) } }
+    if after(t, "RTMIN+") is .Some(r) && number(r) is .Some(n) && n < 31 { return .Some(34 + n.to_i32()) }
+    .None
+}
+
+pub fn signal_name(n: i32) -> str {
+    let all: [str; 31] = ["HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS"]
+    if n >= 1 && n <= 31 { all[(n - 1).to_u64()].clone() } else { "$n" }
+}
+
+const CAPS: str = "chown dac_override dac_read_search fowner fsetid kill setgid setuid setpcap linux_immutable net_bind_service net_broadcast net_admin net_raw ipc_lock ipc_owner sys_module sys_rawio sys_chroot sys_ptrace sys_pacct sys_admin sys_boot sys_nice sys_resource sys_time sys_tty_config mknod lease audit_write audit_control setfcap mac_override mac_admin syslog wake_alarm block_suspend audit_read perfmon bpf checkpoint_restore"
+pub const ALL_CAPS: u64 = 0x1ff_ffff_ffff
+
+/// The bit of one capability, or 0.
+pub fn cap_bit(name: str) -> u64 {
+    let all = fields(CAPS)
+    let n = lower(name)
+    for i in 0..all.len() { if n == "cap_${all[i]}" { let one: u64 = 1; return one << i } }
+    0
+}
+
+/// A list of capabilities as bits; `~` turns it around.
+priv fn caps(value: str, before_: u64, fresh: bool) -> u64 {
+    if value.len() == 0 { return 0 }
+    let not = value.starts_with("~")
+    let list = fields(if not { value[1..].clone() } else { value.clone() })
+    let bits: u64 = 0
+    for w in list { bits = bits | cap_bit(w) }
+    if not { (if fresh { ALL_CAPS } else { before_ }) & ~bits } else if fresh { bits } else { before_ | bits }
+}
+
+priv fn folders_of(mut u: Unit, kind: str, value: str, f: Facts) {
+    if value.len() == 0 { u.folders.retain { d => d.kind != kind }; return }
+    for w in split_words(value, true, false) ?? [] {
+        let n = expand(w, u.name, "", f)
+        // `name:link` also makes a link. The folder is what matters.
+        n = n[0..at_byte(n, ':')].clone()
+        if n.len() == 0 || n.starts_with("/") || n.contains("..") { u.odd.push("${kind}Directory=$w"); continue }
+        u.folders.push(Folder { kind: kind.clone(), name: move n, mode: 493 })
+    }
+}
+
+priv fn folder_mode(mut u: Unit, kind: str, value: str) {
+    let .Some(m) = octal(value) else { return }
+    // The mode may stand before or after the list, so it is kept as an entry without a name.
+    u.folders.push(Folder { kind: kind.clone(), name: "", mode: m })
+}
+
+/// One setting. What isn't known here ends in `not_applied`, so that nothing is dropped in silence.
+priv fn apply(mut u: Unit, s: Setting, f: Facts) {
+    let v = s.value.clone()
+    let n = u.name.clone()
+    match s.section {
+        "Unit" => unit_setting(mut u, s.key, v, n, f)
+        "Install" => match s.key {
+            "WantedBy" => names(mut u.wanted_by, v, n, f)
+            "RequiredBy" => names(mut u.required_by, v, n, f)
+            "Alias" => names(mut u.alias, v, n, f)
+            "Also" => names(mut u.also, v, n, f)
+            "DefaultInstance" => u.default_instance = move v
+            _ => u.not_applied.push(s.key.clone())
+        }
+        "Service" => if !service_setting(mut u, s.key, v, n, f) && !program_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v) { u.not_applied.push(s.key.clone()) }
+        "Socket" => if !socket_setting(mut u, s.key, v, n, f) && !program_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v) { u.not_applied.push(s.key.clone()) }
+        "Slice" | "Scope" => if !share_setting(mut u, s.key, v) { u.not_applied.push(s.key.clone()) }
+        "Timer" => timer_setting(mut u, s.key, v, n, f)
+        "Path" => path_setting(mut u, s.key, v, n, f)
+        _ => u.not_applied.push("[${s.section}] ${s.key}")
+    }
+}
+
+priv fn unit_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) {
+    match key {
+        "Description" => u.description = expand(v, n, u.fragment, f)
+        "Documentation" => words(mut u.docs, v, n, f)
+        "Requires" => names(mut u.required, v, n, f)
+        "Wants" => names(mut u.wants, v, n, f)
+        "BindsTo" => names(mut u.binds_to, v, n, f)
+        "PartOf" => names(mut u.part_of, v, n, f)
+        "Requisite" => names(mut u.requisite, v, n, f)
+        "Conflicts" => names(mut u.conflicts, v, n, f)
+        "Before" => names(mut u.before, v, n, f)
+        "After" => names(mut u.after, v, n, f)
+        "OnFailure" => names(mut u.on_failure, v, n, f)
+        "OnSuccess" => names(mut u.on_success, v, n, f)
+        "Upholds" => names(mut u.upholds, v, n, f)
+        "RequiresMountsFor" | "WantsMountsFor" => words(mut u.mounts_for, v, n, f)
+        "DefaultDependencies" => flag(mut u.default_deps, v)
+        "RefuseManualStart" => flag(mut u.no_manual_start, v)
+        "RefuseManualStop" => flag(mut u.no_manual_stop, v)
+        "StopWhenUnneeded" => flag(mut u.unneeded_stops, v)
+        "StartLimitIntervalSec" | "StartLimitInterval" => time(mut u.limit_span, v)
+        "StartLimitBurst" => u.limit_count = number(v) ?? u.limit_count
+        "JobTimeoutSec" | "JobRunningTimeoutSec" => time(mut u.job_timeout, v)
+        "AllowIsolate" | "IgnoreOnIsolate" | "CollectMode" | "SourcePath" => ()
+        _ => {
+            let what = after(key, "Condition")
+            let hard = what is .None
+            if hard { what = after(key, "Assert") }
+            let .Some(w) = what else { u.not_applied.push(key.clone()); return }
+            if v.len() == 0 { u.checks.retain { c => c.what != w || c.hard != hard }; return }
+            let any = v.starts_with("|")
+            let r = if any { v[1..].trim() } else { v.clone() }
+            let not = r.starts_with("!")
+            if not { r = r[1..].trim() }
+            u.checks.push(Check { what: move w, value: expand(r, n, u.fragment, f), any, not, hard })
+        }
+    }
+}
+
+priv fn service_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool {
+    let ok = true
+    let fr = u.fragment.clone()
+    match key {
+        "Type" => {
+            u.how_set = true
+            u.how = match v { "simple" => .Simple, "exec" => .Exec, "forking" => .Forking, "oneshot" => .Oneshot, "notify" => .Notify, "notify-reload" => .NotifyReload, "dbus" => .Dbus, "idle" => .Idle, _ => u.how }
+        }
+        "RemainAfterExit" => flag(mut u.remain, v)
+        "GuessMainPID" | "NonBlocking" | "RootDirectoryStartOnly" | "PermissionsStartOnly" => ()
+        "PIDFile" => {
+            let p = expand(v, n, fr, f)
+            u.pid_file = if p.len() == 0 || p.starts_with("/") { p } else { "${f.run_dir}/$p" }
+            // Old files say /var/run, which is a link to /run.
+            if after(u.pid_file, "/var/run/") is .Some(r) { u.pid_file = "/run/$r" }
+        }
+        "BusName" => u.bus_name = expand(v, n, fr, f)
+        "ExecCondition" => ok = commands(mut u.condition, v, n, fr, f)
+        "ExecStartPre" => ok = commands(mut u.start_pre, v, n, fr, f)
+        "ExecStart" => ok = commands(mut u.start, v, n, fr, f)
+        "ExecStartPost" => ok = commands(mut u.start_post, v, n, fr, f)
+        "ExecReload" => ok = commands(mut u.reload, v, n, fr, f)
+        "ExecStop" => ok = commands(mut u.stop, v, n, fr, f)
+        "ExecStopPost" => ok = commands(mut u.stop_post, v, n, fr, f)
+        "Restart" => u.again = match v { "no" => .No, "always" => .Always, "on-success" => .OnSuccess, "on-failure" => .OnFailure, "on-abnormal" => .OnAbnormal, "on-abort" => .OnAbort, "on-watchdog" => .OnWatchdog, _ => u.again }
+        "RestartSec" => time(mut u.again_after, v)
+        "TimeoutSec" => { time(mut u.start_timeout, v); time(mut u.stop_timeout, v); if u.start_timeout == 0 { u.start_timeout = std.u64.MAX }; if u.stop_timeout == 0 { u.stop_timeout = std.u64.MAX } }
+        "TimeoutStartSec" => { time(mut u.start_timeout, v); if u.start_timeout == 0 { u.start_timeout = std.u64.MAX } }
+        "TimeoutStopSec" => { time(mut u.stop_timeout, v); if u.stop_timeout == 0 { u.stop_timeout = std.u64.MAX } }
+        "RuntimeMaxSec" => { time(mut u.run_max, v); if u.run_max == 0 { u.run_max = std.u64.MAX } }
+        "WatchdogSec" => { time(mut u.watchdog, v); if u.watchdog == std.u64.MAX { u.watchdog = 0 } }
+        "SuccessExitStatus" => { if v.len() == 0 { u.ok_status.clear() }; for w in fields(v) { u.ok_status.push(w.clone()) } }
+        "RestartPreventExitStatus" => { if v.len() == 0 { u.never_again.clear() }; for w in fields(v) { u.never_again.push(w.clone()) } }
+        "RestartForceExitStatus" => { if v.len() == 0 { u.force_again.clear() }; for w in fields(v) { u.force_again.push(w.clone()) } }
+        "NotifyAccess" => u.notify_from = v.clone()
+        "Sockets" => names(mut u.sockets, v, n, f)
+        "KillMode" => u.kill_mode = match v { "control-group" => .Group, "mixed" => .Mixed, "process" => .Process, "none" => .None, _ => u.kill_mode }
+        "KillSignal" => u.kill_signal = signal_of(v) ?? u.kill_signal
+        "FinalKillSignal" => u.final_signal = signal_of(v) ?? u.final_signal
+        "ReloadSignal" => u.reload_signal = signal_of(v) ?? u.reload_signal
+        "SendSIGHUP" => flag(mut u.send_hup, v)
+        "SendSIGKILL" => flag(mut u.send_kill, v)
+        "StartLimitInterval" => time(mut u.limit_span, v)
+        "StartLimitBurst" => u.limit_count = number(v) ?? u.limit_count
+        _ => return false
+    }
+    if !ok { u.odd.push("$key=$v") }
+    true
+}
+
+/// How the program itself runs: who, where, with which rights.
+priv fn program_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool {
+    let fr = u.fragment.clone()
+    let lim = limit_of(key)
+    if lim >= 0 {
+        let c = at_byte(v, ':')
+        let one = limit_value(lim, v[0..c].clone())
+        let two = if c < v.len() { limit_value(lim, v[c + 1..].clone()) } else { one }
+        if one is .Some(a) && two is .Some(b) {
+            u.limits.retain { l => l.what != lim }
+            u.limits.push(Limit { what: lim, soft: a, hard: b })
+        } else { u.odd.push("$key=$v") }
+        return true
+    }
+    match key {
+        "User" => u.user = expand(v, n, fr, f)
+        "Group" => u.group = expand(v, n, fr, f)
+        "SupplementaryGroups" => words(mut u.groups, v, n, f)
+        "DynamicUser" => flag(mut u.dynamic_user, v)
+        "WorkingDirectory" => {
+            u.work_dir_may_miss = v.starts_with("-")
+            u.work_dir = expand(if u.work_dir_may_miss { v[1..].clone() } else { v.clone() }, n, fr, f)
+        }
+        "RootDirectory" => u.root_dir = expand(v, n, fr, f)
+        "Environment" => words(mut u.env, v, n, f)
+        "EnvironmentFile" => if v.len() == 0 { u.env_files.clear() } else { u.env_files.push(expand(v, n, fr, f)) }
+        "PassEnvironment" => words(mut u.pass_env, v, n, f)
+        "UnsetEnvironment" => words(mut u.unset_env, v, n, f)
+        "UMask" => u.umask = octal(v) ?? u.umask
+        "Nice" => u.nice = signed(v) ?? u.nice
+        "OOMScoreAdjust" => u.oom_adjust = signed(v)
+        "RuntimeDirectory" => folders_of(mut u, "Runtime", v, f)
+        "StateDirectory" => folders_of(mut u, "State", v, f)
+        "CacheDirectory" => folders_of(mut u, "Cache", v, f)
+        "LogsDirectory" => folders_of(mut u, "Logs", v, f)
+        "ConfigurationDirectory" => folders_of(mut u, "Configuration", v, f)
+        "RuntimeDirectoryMode" => folder_mode(mut u, "Runtime", v)
+        "StateDirectoryMode" => folder_mode(mut u, "State", v)
+        "CacheDirectoryMode" => folder_mode(mut u, "Cache", v)
+        "LogsDirectoryMode" => folder_mode(mut u, "Logs", v)
+        "ConfigurationDirectoryMode" => folder_mode(mut u, "Configuration", v)
+        "RuntimeDirectoryPreserve" => u.keep_run_dir = v == "yes" || v == "restart"
+        "StandardInput" => u.stdin = v.clone()
+        "StandardOutput" => u.stdout = expand(v, n, fr, f)
+        "StandardError" => u.stderr = expand(v, n, fr, f)
+        "TTYPath" => u.tty = expand(v, n, fr, f)
+        "SyslogIdentifier" => u.ident = expand(v, n, fr, f)
+        "NoNewPrivileges" => flag(mut u.no_new_rights, v)
+        "CapabilityBoundingSet" => u.caps_bound = .Some(caps(v, u.caps_bound ?? 0, u.caps_bound is .None))
+        "AmbientCapabilities" => u.caps_ambient = caps(v, u.caps_ambient, false)
+        "PrivateTmp" => u.private_tmp = yes_no(v) ?? (v == "disconnected")
+        "ProtectSystem" => u.protect_system = if v == "strict" || v == "full" { v.clone() } else if yes_no(v) ?? false { "yes" } else { "" }
+        "ProtectHome" => u.protect_home = if v == "read-only" || v == "tmpfs" { v.clone() } else if yes_no(v) ?? false { "yes" } else { "" }
+        "ReadOnlyPaths" | "ReadOnlyDirectories" => words(mut u.read_only, v, n, f)
+        "ReadWritePaths" | "ReadWriteDirectories" => words(mut u.read_write, v, n, f)
+        "InaccessiblePaths" | "InaccessibleDirectories" => words(mut u.hidden, v, n, f)
+        "IgnoreSIGPIPE" | "SyslogFacility" | "SyslogLevel" | "SyslogLevelPrefix" => ()
+        _ => return false
+    }
+    true
+}
+
+priv fn limit_value(what: i32, v: str) -> Option<u64> {
+    if v.trim() == "infinity" { return .Some(std.u64.MAX) }
+    if what == 0 || what == 15 { let t = span(v, if what == 0 { SEC } else { 1 }) ?? return .None; return .Some(if what == 0 { t / SEC } else { t }) }
+    size(v, 0)
+}
+
+/// The share of the machine a unit may use.
+priv fn share_setting(mut u: Unit, key: str, v: str) -> bool {
+    match key {
+        "Slice" => u.slice = v.clone()
+        "MemoryMax" | "MemoryLimit" => amount(mut u.memory_max, v, 0)
+        "MemoryHigh" => amount(mut u.memory_high, v, 0)
+        "MemoryLow" => amount(mut u.memory_low, v, 0)
+        "MemoryMin" => amount(mut u.memory_min, v, 0)
+        "MemorySwapMax" => amount(mut u.swap_max, v, 0)
+        "CPUQuota" => u.cpu_quota = if v.len() == 0 { 0 } else { percent(v) ?? u.cpu_quota }
+        "CPUWeight" => u.cpu_weight = if v == "idle" { 1 } else { number(v) ?? u.cpu_weight }
+        "IOWeight" => u.io_weight = number(v) ?? u.io_weight
+        "TasksMax" => u.tasks_max = if v.ends_with("%") { 0 } else { size(v, 0) ?? u.tasks_max }
+        "OOMPolicy" => u.oom_group = v == "kill"
+        "Delegate" => u.delegate = v.len() > 0 && (yes_no(v) ?? true)
+        "CPUAccounting" | "MemoryAccounting" | "IOAccounting" | "TasksAccounting" | "BlockIOAccounting" | "IPAccounting" => ()
+        _ => return false
+    }
+    true
+}
+
+priv fn socket_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool {
+    if after(key, "Listen") is .Some(kind) {
+        match kind {
+            "Stream" | "Datagram" | "SequentialPacket" | "FIFO" | "Netlink" => {
+                if v.len() == 0 { u.listen.clear(); return true }
+                let a = expand(v, n, u.fragment, f)
+                if after(a, "/var/run/") is .Some(r) { a = "/run/$r" }
+                u.listen.push(Listen { kind, address: move a })
+                return true
+            }
+            _ => return false
+        }
+    }
+    match key {
+        "Accept" => flag(mut u.accept, v)
+        "Service" => u.socket_service = expand(v, n, "", f)
+        "SocketMode" => u.socket_mode = octal(v) ?? u.socket_mode
+        "DirectoryMode" => u.dir_mode = octal(v) ?? u.dir_mode
+        "SocketUser" => u.socket_user = expand(v, n, "", f)
+        "SocketGroup" => u.socket_group = expand(v, n, "", f)
+        "Backlog" => u.backlog = std.num.min(number(v) ?? 4096, 1 << 20).to_i32()
+        "Symlinks" => words(mut u.socket_links, v, n, f)
+        "RemoveOnStop" => flag(mut u.remove_on_stop, v)
+        "FileDescriptorName" => u.fd_name = expand(v, n, "", f)
+        "BindIPv6Only" => u.v6_only = v.clone()
+        "ReusePort" => flag(mut u.reuse_port, v)
+        "FreeBind" => flag(mut u.free_bind, v)
+        "PassCredentials" => flag(mut u.pass_cred, v)
+        "NoDelay" => flag(mut u.no_delay, v)
+        "KeepAlive" => flag(mut u.keep_alive, v)
+        "MaxConnections" => u.max_connections = number(v) ?? u.max_connections
+        "ReceiveBuffer" => amount(mut u.recv_buffer, v, 0)
+        "SendBuffer" => amount(mut u.send_buffer, v, 0)
+        "ExecStartPre" => { let _ = commands(mut u.start_pre, v, n, u.fragment.clone(), f) }
+        "ExecStartPost" => { let _ = commands(mut u.start_post, v, n, u.fragment.clone(), f) }
+        "TimeoutSec" => time(mut u.start_timeout, v)
+        _ => return false
+    }
+    true
+}
+
+priv fn timer_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) {
+    match key {
+        "OnActiveSec" | "OnBootSec" | "OnStartupSec" | "OnUnitActiveSec" | "OnUnitInactiveSec" => {
+            if v.len() == 0 { u.rules.clear(); return }
+            if span(v, SEC) is .Some(t) { u.rules.push(TimerRule { base: key.clone(), span: t, calendar: "" }) } else { u.odd.push("$key=$v") }
+        }
+        "OnCalendar" => {
+            if v.len() == 0 { u.rules.clear(); return }
+            u.rules.push(TimerRule { base: "OnCalendar", span: 0, calendar: expand(v, n, "", f) })
+        }
+        "Unit" => u.timer_unit = expand(v, n, "", f)
+        "Persistent" => flag(mut u.persistent, v)
+        "RandomizedDelaySec" => time(mut u.random_delay, v)
+        "AccuracySec" => time(mut u.accuracy, v)
+        "RemainAfterElapse" | "FixedRandomDelay" => ()
+        _ => u.not_applied.push(key.clone())
+    }
+}
+
+priv fn path_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) {
+    match key {
+        "PathExists" | "PathExistsGlob" | "PathChanged" | "PathModified" | "DirectoryNotEmpty" => {
+            if v.len() == 0 { u.watches.clear(); return }
+            u.watches.push(Listen { kind: key.clone(), address: expand(v, n, u.fragment, f) })
+        }
+        "Unit" => u.timer_unit = expand(v, n, "", f)
+        "MakeDirectory" => flag(mut u.make_dir, v)
+        _ => u.not_applied.push(key.clone())
+    }
+}
+
+priv fn bad(mut u: Unit, why: str) {
+    if u.load == .Loaded { u.load = .Bad; u.error = why.clone() }
+}
+
+/// What follows from all settings together: checks, the usual dependencies, and the unit that a
+/// socket, timer or path starts.
+priv fn finish(mut u: Unit, f: Facts) {
+    let stem = stem_of(u.name)
+    let n = u.name.clone()
+    if u.load != .Loaded { return }
+    let modes: Vec<Folder> = u.folders.filter { d => d.name.len() == 0 }
+    u.folders.retain { d => d.name.len() > 0 }
+    for d in mut u.folders { for m in modes { if m.kind == d.kind { d.mode = m.mode } } }
+    if u.kind == .Service {
+        if !u.how_set && u.bus_name.len() > 0 { u.how = .Dbus }
+        if !u.how_set && u.start.len() == 0 && u.bus_name.len() == 0 { u.how = .Oneshot }
+        // A oneshot has no limit unless its file sets one; until then its work may take as long as it takes.
+        if u.how == .Oneshot && u.start_timeout == 90 * SEC { u.start_timeout = std.u64.MAX }
+        if u.start.len() == 0 && u.stop.len() == 0 && !u.remain { bad(mut u, "it has no ExecStart=, ExecStop= or RemainAfterExit=") }
+        if u.start.len() > 1 && u.how != .Oneshot { bad(mut u, "it has more than one ExecStart=, which only Type=oneshot may have") }
+        if u.start.len() == 0 && u.how != .Oneshot && u.stop.len() > 0 { bad(mut u, "it has no ExecStart=, which only Type=oneshot may leave out") }
+        if u.how == .Dbus && u.bus_name.len() == 0 { bad(mut u, "it is Type=dbus without BusName=") }
+        if u.how == .Oneshot && (u.again == .Always || u.again == .OnSuccess) { bad(mut u, "Type=oneshot can't have Restart=always or on-success") }
+        if u.notify_from.len() == 0 || u.notify_from == "none" { if u.how == .Notify || u.how == .NotifyReload || u.watchdog > 0 { u.notify_from = "main" } }
+        for c in u.start { if !c.path.starts_with("/") && c.path.contains("/") { bad(mut u, "a program's path must begin with /"); break } }
+        if u.default_deps {
+            if f.system { add_new(mut u.required, "sysinit.target"); add_new(mut u.after, "sysinit.target") }
+            add_new(mut u.after, "basic.target")
+            if !f.system { add_new(mut u.required, "basic.target") }
+        }
+        for s in u.sockets { add_new(mut u.wants, s); add_new(mut u.after, s) }
+        if u.how == .Dbus && f.system { add_new(mut u.required, "dbus.socket"); add_new(mut u.after, "dbus.socket") }
+    }
+    if u.kind == .Socket {
+        if u.listen.len() == 0 { bad(mut u, "it has no Listen setting") }
+        if u.socket_service.len() == 0 { u.socket_service = if u.accept { "$stem@.service" } else { "$stem.service" } }
+        if !u.accept { add_new(mut u.before, u.socket_service) }
+        if u.fd_name.len() == 0 { u.fd_name = n.clone() }
+        if u.default_deps {
+            add_new(mut u.before, "sockets.target")
+            if f.system { add_new(mut u.required, "sysinit.target"); add_new(mut u.after, "sysinit.target") }
+        }
+    }
+    if u.kind == .Timer || u.kind == .Path {
+        if u.timer_unit.len() == 0 { u.timer_unit = "$stem.service" }
+        if u.rules.len() == 0 && u.watches.len() == 0 { bad(mut u, "it never triggers: no setting says when") }
+        add_new(mut u.before, u.timer_unit)
+        if u.default_deps {
+            add_new(mut u.before, if u.kind == .Timer { "timers.target" } else { "paths.target" })
+            if f.system { add_new(mut u.required, "sysinit.target"); add_new(mut u.after, "sysinit.target") }
+            for r in u.rules { if r.calendar.len() > 0 { add_new(mut u.after, "time-set.target"); add_new(mut u.after, "time-sync.target"); break } }
+        }
+    }
+    if u.kind == .Target && u.default_deps {
+        // A target is reached after everything it asks for.
+        let all: Vec<str> = []
+        for d in u.wants { all.push(d.clone()) }
+        for d in u.required { all.push(d.clone()) }
+        for d in all { if !has(u.before, d) { add_new(mut u.after, d) } }
+    }
+    if u.default_deps && (u.kind == .Service || u.kind == .Socket || u.kind == .Target || u.kind == .Timer || u.kind == .Path) && u.name != "shutdown.target" {
+        add_new(mut u.conflicts, "shutdown.target")
+        add_new(mut u.before, "shutdown.target")
+    }
+    if u.description.len() == 0 { u.description = n.clone() }
+}
+
+test "a service file becomes a unit" {
+    let f = Facts { system: true, uid: 0, gid: 0, user: "root", group: "root", home: "/root", shell: "/bin/sh", run_dir: "/run", state_dir: "/var/lib", cache_dir: "/var/cache", log_dir: "/var/log", conf_dir: "/etc", host: "box", machine: "m", boot: "b", release: "r" }
+    let sets: Vec<Setting> = []
+    let odd: Vec<str> = []
+    parse_settings("[Unit]\nDescription=x %i\nAfter=network.target\nConditionPathExists=!/etc/no\n[Service]\nType=notify\nExecStart=-/usr/sbin/x -D $$OPT 'a b' %n\nExecStart=\nExecStart=@/bin/y z\nRestart=on-failure\nMemoryMax=1G\nCPUQuota=150%\nLimitNOFILE=1024:4096\nRuntimeDirectory=x\nRuntimeDirectoryMode=0700\nCapabilityBoundingSet=CAP_KILL CAP_CHOWN\nSystemCallFilter=@system-service\n", mut sets, mut odd)
+    let u = Unit { name: "x@1.service", kind: .Service, load: .Loaded }
+    for s in sets { apply(mut u, s, f) }
+    finish(mut u, f)
+    assert u.load == .Loaded && u.description == "x 1" && u.how == .Notify && u.notify_from == "main"
+    assert u.start.len() == 1 && u.start[0].path == "/bin/y" && u.start[0].args.len() == 1 && u.start[0].args[0] == "z"
+    assert u.memory_max == 1 << 30 && u.cpu_quota == 15000 && u.limits[0].soft == 1024 && u.limits[0].hard == 4096
+    assert u.folders.len() == 1 && u.folders[0].mode == 448 && u.caps_bound == .Some(33)
+    assert u.not_applied.len() == 1 && has(u.after, "network.target") && has(u.after, "basic.target") && has(u.conflicts, "shutdown.target")
+    assert u.checks.len() == 1 && u.checks[0].not && !u.checks[0].hard
+}

@@ -1,0 +1,198 @@
+/// `OnCalendar=`: days and times that repeat, such as `Mon..Fri *-*-* 09:00` or `hourly`.
+namespace bsys
+
+/// One allowed range of a field, every `step` from `from` to `to`.
+@derive(Copy)
+pub struct Span { from: u64, to: u64, step: u64 }
+
+pub struct Calendar { days: u64, year: Vec<Span>, month: Vec<Span>, day: Vec<Span>, from_end: bool, hour: Vec<Span>, minute: Vec<Span>, second: Vec<Span>, utc: bool }
+
+priv fn hit(list: Vec<Span>, v: u64) -> bool {
+    if list.len() == 0 { return true }
+    for s in list { if v >= s.from && v <= s.to && (v - s.from) % s.step == 0 { return true } }
+    false
+}
+
+/// The first allowed value at or after `v`, up to `max`.
+priv fn next_in(list: Vec<Span>, v: u64, max: u64) -> Option<u64> {
+    let k = v
+    while k <= max { if hit(list, k) { return .Some(k) }; k += 1 }
+    .None
+}
+
+priv fn field(text: str, lo: u64, hi: u64, mut out: Vec<Span>) -> bool {
+    for part in text.split(",") {
+        let slash = at_byte(part, '/')
+        let step: u64 = if slash < part.len() { number(part[slash + 1..].clone()) ?? return false } else { 0 }
+        let r = part[0..slash].clone()
+        if slash < part.len() && step == 0 { return false }
+        if r == "*" {
+            if step > 0 { out.push(Span { from: lo, to: hi, step }) } else if out.len() == 0 && !text.contains(",") { return true } else { out.push(Span { from: lo, to: hi, step: 1 }) }
+            continue
+        }
+        // Seconds may have a fraction; whole seconds are enough here.
+        let ends = r.split("..")
+        let a = number(ends[0][0..at_byte(ends[0], '.')].clone()) ?? return false
+        let b = if ends.len() == 2 { number(ends[1].clone()) ?? return false } else if step > 0 { hi } else { a }
+        if ends.len() > 2 || a > hi || b > hi || a < lo || b < a { return false }
+        out.push(Span { from: a, to: b, step: std.num.max(step, 1) })
+    }
+    true
+}
+
+priv fn weekday(s: str) -> Option<u64> {
+    let l = lower(s)
+    let all: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    if l.len() < 3 { return .None }
+    for i in 0..7 { if all[i] == l || (l.len() == 3 && all[i].starts_with(l)) { return .Some(i) } }
+    .None
+}
+
+pub fn read_calendar(text: str) -> Option<Calendar> {
+    let long: str = match lower(text.trim()) {
+        "minutely" => "*-*-* *:*:00"
+        "hourly" => "*-*-* *:00:00"
+        "daily" => "*-*-* 00:00:00"
+        "weekly" => "Mon *-*-* 00:00:00"
+        "monthly" => "*-*-01 00:00:00"
+        "quarterly" => "*-01,04,07,10-01 00:00:00"
+        "semiannually" => "*-01,07-01 00:00:00"
+        "yearly" | "annually" => "*-01-01 00:00:00"
+        _ => text.trim()
+    }
+    let c = Calendar { days: 0, year: [], month: [], day: [], from_end: false, hour: [], minute: [], second: [], utc: false }
+    let words = fields(long)
+    if words.len() == 0 { return .None }
+    let last = words.len() - 1
+    if words[last] == "UTC" { c.utc = true; words.truncate(last) }
+    let timed = false
+    for i in 0..words.len() {
+        let w = words[i].clone()
+        let b: [u8] = words[i]
+        if at_byte(w, ':') < w.len() {
+            let p = w.split(":")
+            if timed || p.len() > 3 || !field(p[0], 0, 23, mut c.hour) || !field(p[1], 0, 59, mut c.minute) { return .None }
+            if !field(if p.len() == 3 { p[2].clone() } else { "0" }, 0, 59, mut c.second) { return .None }
+            timed = true
+        } else if std.text.is_ascii_alpha(b[0]) {
+            if i > 0 { return .None }
+            for part in w.split(",") {
+                if part.len() == 0 { continue }
+                let ends = part.split("..")
+                let a = weekday(ends[0]) ?? return .None
+                let z = if ends.len() == 2 { weekday(ends[1]) ?? return .None } else { a }
+                let k = a
+                loop { let one: u64 = 1; c.days = c.days | one << k; if k == z { break }; k = (k + 1) % 7; continue() }
+            }
+        } else {
+            let t = w.clone()
+            if at_byte(t, '~') < t.len() { c.from_end = true; t = t.replace("~", "-") }
+            let p = t.split("-")
+            let k: u64 = 0
+            if p.len() == 3 {
+                if !field(p[0], 1970, 2199, mut c.year) { return .None }
+                k = 1
+            } else if p.len() != 2 { return .None }
+            if !field(p[k], 1, 12, mut c.month) || !field(p[k + 1], 1, 31, mut c.day) { return .None }
+        }
+    }
+    if !timed { for list in [0u64, 1, 2] { let z = Span { from: 0, to: 0, step: 1 }; match list { 0 => c.hour.push(z), 1 => c.minute.push(z), _ => c.second.push(z) } } }
+    .Some(c)
+}
+
+/// Days since 1970 of a date, and back. The usual civil calendar.
+pub fn days_of(y: u64, m: u64, d: u64) -> u64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn date_of(days: u64) -> (u64, u64, u64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d)
+}
+
+/// Seconds east of UTC at a moment, by this machine's time zone.
+pub fn zone_shift(at: u64) -> i64 needs { Sys } {
+    let t: [i64; 1] = [at.to_i64()]
+    let tm: [i32; 16] = [0; 16]
+    if Sys.c_localtime(t, mut tm) == 0 { return 0 }
+    // tm_gmtoff is the long at byte 40.
+    tm[10].to_u32().to_u64().to_i64() | tm[11].to_i64() << 32
+}
+
+/// The first moment after `now` that fits, both in seconds since 1970.
+pub fn Calendar.next(c: Calendar, now: u64) -> Option<u64> needs { Sys } {
+    let shift = if c.utc { 0 } else { zone_shift(now) }
+    let start = now.to_i64() + 1 + shift
+    if start < 0 { return .None }
+    let day = start.to_u64() / 86400
+    let sec = start.to_u64() % 86400
+    for _ in 0..15000 {
+        let ymd = date_of(day)
+        let y = ymd.0
+        let m = ymd.1
+        let d = ymd.2
+        if y > 2199 { return .None }
+        let size = if m == 12 { 31 } else { days_of(y, m + 1, 1) - days_of(y, m, 1) }
+        let wd = (day + 3) % 7
+        let one: u64 = 1
+        if hit(c.year, y) && hit(c.month, m) && hit(c.day, if c.from_end { size - d + 1 } else { d }) && (c.days == 0 || c.days & one << wd != 0) {
+            if time_from(c, sec) is .Some(s) {
+                let local = (day * 86400 + s).to_i64()
+                // The shift may change between now and then, so it is read again at the result.
+                let guess = local - shift
+                let real = if c.utc { guess } else { local - zone_shift(std.num.max(guess, 0).to_u64()) }
+                if real > now.to_i64() { return .Some(real.to_u64()) }
+            }
+        }
+        day += 1
+        sec = 0
+    }
+    .None
+}
+
+priv fn time_from(c: Calendar, sec: u64) -> Option<u64> {
+    let h0 = sec / 3600
+    let m0 = sec / 60 % 60
+    let s0 = sec % 60
+    let h = h0
+    while next_in(c.hour, h, 23) is .Some(hh) {
+        let m = if hh == h0 { m0 } else { 0 }
+        while next_in(c.minute, m, 59) is .Some(mm) {
+            if next_in(c.second, if hh == h0 && mm == m0 { s0 } else { 0 }, 59) is .Some(ss) { return .Some(hh * 3600 + mm * 60 + ss) }
+            m = mm + 1
+        }
+        h = hh + 1
+    }
+    .None
+}
+
+test "the next time a calendar fits" {
+    provide { Sys } {
+        let now: u64 = 1798018340
+        assert after_now("*-*-* *:00:00 UTC", now) == 1798020000
+        assert after_now("Mon *-*-* 00:00:00 UTC", now) == 1798416000
+        assert after_now("Mon..Fri 09:00 UTC", now) == 1798102800
+        assert after_now("*-02-29 UTC", now) == 1835395200
+        assert after_now("*:0/15 UTC", now) == 1798019100
+        assert after_now("*-*~1 12:00 UTC", now) == 1798718400
+        assert after_now("2027-01-01 UTC", now) == 1798761600
+        assert after_now("2020-01-01 UTC", now) == 0 && after_now("nonsense", now) == 0 && after_now("*-*-* 25:00", now) == 0
+    }
+}
+
+priv fn after_now(text: str, now: u64) -> u64 needs { Sys } {
+    let c = read_calendar(text) ?? return 0
+    c.next(now) ?? 0
+}

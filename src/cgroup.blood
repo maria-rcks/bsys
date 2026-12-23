@@ -1,0 +1,122 @@
+/// Control groups: which processes belong to a unit, and how much of the machine they get.
+namespace bsys
+
+const CG_TOP: str = "/sys/fs/cgroup"
+
+pub struct Groups {
+    /// The folder this manager may divide. Empty when it may not divide any.
+    root: str
+    ready: Vec<str>
+}
+
+/// Takes the group this process is in, moves the process one level down, and hands the
+/// controllers to what comes beside it. As process 1 that is the whole machine.
+pub fn Groups.open() -> Groups needs { Sys, std.os.Libc } {
+    let none = Groups { root: "", ready: [] }
+    let .Some(own) = own_group() else { return none }
+    let base = before(own, "/init.scope") ?? own
+    let root = if base == "/" || base == "" { CG_TOP } else { "$CG_TOP$base" }
+    let leaf = "$root/init.scope"
+    if mkdirs(leaf, 493) != 0 { return none }
+    // Every process that is here already, such as process 1, moves along.
+    let all = read_text("$root/cgroup.procs") ?? ""
+    for p in all.split("\n") { if p.len() > 0 { let _ = poke("$leaf/cgroup.procs", p) } }
+    let g = Groups { root: root.clone(), ready: [] }
+    g.divide(root)
+    if !exists("$root/cgroup.subtree_control") { return none }
+    g
+}
+
+pub fn own_group() -> Option<str> needs { Sys, std.os.Libc } {
+    for l in (read_text("/proc/self/cgroup") ?? "").split("\n") { if after(l, "0::") is .Some(p) { return .Some(p.trim()) } }
+    .None
+}
+
+/// Lets the groups below `path` have limits of their own.
+fn Groups.divide(mut g: Groups, path: str) needs { Sys, std.os.Libc } {
+    if has(g.ready, path) { return }
+    g.ready.push(path.clone())
+    for c in ["cpu", "memory", "pids", "io"] { let _ = poke("$path/cgroup.subtree_control", "+$c") }
+}
+
+/// `a-b.slice` lies in `a.slice`.
+pub fn slice_path(slice: str) -> str {
+    let stem = before(slice, ".slice") ?? return ""
+    if stem == "-" || stem == "" { return "" }
+    let out = ""
+    let b: [u8] = stem
+    for i in 0..b.len() + 1 {
+        if i == b.len() || b[i] == '-' {
+            if i == 0 { return "" }
+            let part = stem[0..i].clone()
+            out.push("/$part.slice")
+        }
+    }
+    out
+}
+
+/// Makes the group of a unit and sets its limits. Answers its path, or "" without groups.
+pub fn Groups.make(mut g: Groups, u: Unit) -> str needs { Sys, std.os.Libc } {
+    if g.root.len() == 0 { return "" }
+    let at = g.root.clone()
+    let slice = slice_path(if u.slice.len() > 0 { u.slice } else { "system.slice" })
+    for part in slice.split("/") {
+        if part.len() == 0 { continue }
+        at = "$at/$part"
+        if !has(g.ready, at) {
+            let _ = mkdir(at, 493)
+            g.divide(at)
+        }
+    }
+    let path = "$at/${u.name}"
+    let r = mkdir(path, 493)
+    if r != 0 && r != 0 - EEXIST { return "" }
+    set_limits(path, u)
+    path
+}
+
+pub fn set_limits(path: str, u: Unit) needs { Sys, std.os.Libc } {
+    cap(path, "memory.max", u.memory_max)
+    cap(path, "memory.high", u.memory_high)
+    cap(path, "memory.swap.max", u.swap_max)
+    if u.memory_low > 0 { cap(path, "memory.low", u.memory_low) }
+    if u.memory_min > 0 { cap(path, "memory.min", u.memory_min) }
+    if u.oom_group { let _ = poke("$path/memory.oom.group", "1") }
+    if u.tasks_max > 0 { cap(path, "pids.max", u.tasks_max) }
+    if u.cpu_weight > 0 { let _ = poke("$path/cpu.weight", "${u.cpu_weight}") }
+    if u.io_weight > 0 { let _ = poke("$path/io.weight", "default ${u.io_weight}") }
+    // Hundredths of a percent of one processor, out of a tenth of a second.
+    if u.cpu_quota > 0 { let _ = poke("$path/cpu.max", "${std.num.max(u.cpu_quota * 10, 1000)} 100000") }
+}
+
+priv fn cap(path: str, file: str, v: u64) needs { Sys, std.os.Libc } {
+    if v != std.u64.MAX { let _ = poke("$path/$file", "$v") }
+}
+
+/// Whether any process is left in the group or below it.
+pub fn group_busy(path: str) -> bool needs { Sys, std.os.Libc } {
+    if path.len() == 0 { return false }
+    let .Some(t) = read_text("$path/cgroup.events") else { return false }
+    t.contains("populated 1")
+}
+
+pub fn group_pids(path: str) -> Vec<i32> needs { Sys, std.os.Libc } {
+    let out: Vec<i32> = []
+    if path.len() == 0 { return out }
+    for l in (read_text("$path/cgroup.procs") ?? "").split("\n") { if number(l) is .Some(n) && n > 0 && n < 1 << 30 { out.push(n.to_i32()) } }
+    for d in list(path) { if info("$path/$d") is .Some(i) && i.is_dir() { out.append_move(group_pids("$path/$d")) } }
+    out
+}
+
+/// Removes an empty group with what is below it.
+pub fn group_remove(path: str) needs { Sys, std.os.Libc } {
+    if path.len() == 0 || Sys.c_rmdir(cstr(path).view_of()) == 0 { return }
+    for d in list(path) { if info("$path/$d") is .Some(i) && i.is_dir() { group_remove("$path/$d") } }
+    let _ = Sys.c_rmdir(cstr(path).view_of())
+}
+
+test "slices lie in each other" {
+    assert slice_path("system.slice") == "/system.slice"
+    assert slice_path("a-b-c.slice") == "/a.slice/a-b.slice/a-b-c.slice"
+    assert slice_path("-.slice") == "" && slice_path("x") == ""
+}

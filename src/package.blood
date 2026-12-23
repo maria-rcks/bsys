@@ -1,0 +1,17 @@
+/// bsys: starts, supervises, logs and describes everything on a machine.
+Package {
+    name: "bsys"
+    entry: "bsys.main"
+    ffi: Ffi {
+        symbols: [
+            "read", "write", "pread", "pwrite", "open", "close", "fstat", "stat", "lstat", "fcntl", "access", "readlink", "symlink", "rename", "unlink",
+            "mkdir", "rmdir", "chmod", "chown", "lchown", "fchmod", "ftruncate", "fsync", "mkfifo", "umask", "chdir", "chroot", "dup2", "dup3", "pipe2",
+            "getdents", "getpid", "getppid", "getuid", "geteuid", "getgid", "setsid", "kill", "_exit", "execve", "waitpid", "syscall", "prctl", "nice",
+            "setgroups", "setresuid", "setresgid", "setrlimit", "getrlimit", "sigfillset", "sigemptyset", "sigaddset", "sigprocmask", "signal", "signalfd",
+            "epoll_create1", "epoll_ctl", "epoll_wait", "inotify_init1", "inotify_add_watch",
+            "socket", "bind", "listen", "accept4", "connect", "shutdown", "setsockopt", "getsockopt", "recvmsg", "sendmsg", "getsockname",
+            "clock_gettime", "nanosleep", "poll", "localtime_r", "mktime", "tzset", "gethostname", "uname", "sync", "reboot", "mount", "umount2", "ioctl", "isatty",
+            "mmap", "munmap", "memmove", "strlen", "getenv", "getauxval", "__errno_location",
+        ]
+    }
+}

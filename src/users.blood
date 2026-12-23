@@ -1,0 +1,49 @@
+/// Users and groups, straight from their files.
+namespace bsys
+
+pub struct User { name: str, uid: u32, gid: u32, home: str, shell: str }
+
+priv fn lines_of(path: str) -> Vec<str> needs { Sys, std.os.Libc } { (read_text(path) ?? "").split("\n") }
+
+/// By name or by number.
+pub fn find_user(who: str) -> Option<User> needs { Sys, std.os.Libc } {
+    let id = number(who)
+    for l in lines_of("/etc/passwd") {
+        let p = l.split(":")
+        if p.len() < 7 { continue }
+        let uid = number(p[2]) ?? continue
+        let gid = number(p[3]) ?? continue
+        if p[0] == who || id == .Some(uid) { return .Some(User { name: p[0].clone(), uid: uid.to_u32(), gid: gid.to_u32(), home: p[5].clone(), shell: p[6].clone() }) }
+    }
+    // A number nobody named still works.
+    if id is .Some(n) && n < 0xffff_ffff { return .Some(User { name: who.clone(), uid: n.to_u32(), gid: n.to_u32(), home: "/", shell: "/bin/sh" }) }
+    .None
+}
+
+pub fn find_group(who: str) -> Option<u32> needs { Sys, std.os.Libc } {
+    if number(who) is .Some(n) { return if n < 0xffff_ffff { .Some(n.to_u32()) } else { .None } }
+    for l in lines_of("/etc/group") {
+        let p = l.split(":")
+        if p.len() >= 3 && p[0] == who { return if number(p[2]) is .Some(n) { .Some(n.to_u32()) } else { .None } }
+    }
+    .None
+}
+
+pub fn group_name(gid: u32) -> str needs { Sys, std.os.Libc } {
+    for l in lines_of("/etc/group") {
+        let p = l.split(":")
+        if p.len() >= 3 && number(p[2]) == .Some(gid.to_u64()) { return p[0].clone() }
+    }
+    "$gid"
+}
+
+/// Every group that lists the user, with the user's own first.
+pub fn groups_of(name: str, gid: u32) -> Vec<u32> needs { Sys, std.os.Libc } {
+    let out: Vec<u32> = [gid]
+    for l in lines_of("/etc/group") {
+        let p = l.split(":")
+        if p.len() < 4 || !has(p[3].split(","), name) { continue }
+        if number(p[2]) is .Some(n) && n < 0xffff_ffff && !out.contains(n.to_u32()) { out.push(n.to_u32()) }
+    }
+    out
+}

@@ -1,0 +1,398 @@
+/// `journalctl`: reads the log files without asking anybody.
+namespace bsys
+
+priv struct Want {
+    units: Vec<str>, idents: Vec<str>, text: str, nocase: bool, prio: u8, since: u64, until: u64, boot: str, lines: u64, limited: bool, reverse: bool, out: str, follow: bool, utc: bool, no_host: bool
+}
+
+/// One place where records lie.
+@derive(Copy)
+priv struct Part { file: u64, from: u64, to: u64 }
+
+pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let system = !has(args, "--user") && (Sys.c_getuid() == 0 || env("BSYS_RUN") is .None)
+    let f = facts(system, run_folder(system))
+    let dir = env("BSYS_LOG") ?? "${f.log_dir}/bsys"
+    let w = Want { units: [], idents: [], text: "", nocase: true, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "short", follow: false, utc: false, no_host: false }
+    let quiet = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        let key = a.clone()
+        let val: Option<str> = .None
+        if a.starts_with("--") { let e = at_byte(a, '='); if e < a.len() { key = a[0..e].clone(); val = .Some(a[e + 1..].clone()) } }
+        else if a.starts_with("-") && a.len() > 2 {
+            let head = a[0..2].clone()
+            if has(["-u", "-n", "-p", "-o", "-t", "-g", "-S", "-U", "-D", "-b"], head) { key = head; val = .Some(a[2..].clone()) }
+            else {
+                // `-xeu NAME` is `-x -e -u NAME`.
+                let b: [u8] = a
+                let more: Vec<str> = []
+                for k in 1..b.len() { more.push("-${a[k..k + 1].clone()}") }
+                for k in i..args.len() { more.push(args[k].clone()) }
+                return journalctl(rest_of(args, i - 1, move more))
+            }
+        }
+        if val is .None && has(["-u", "--unit", "--user-unit", "-p", "--priority", "-o", "--output", "-t", "--identifier", "-g", "--grep", "-S", "--since", "-U", "--until", "-D", "--directory", "--vacuum-size", "--vacuum-time", "--case-sensitive"], key) {
+            if i >= args.len() { complain("journalctl: option '$key' requires an argument"); return 1 }
+            val = .Some(args[i].clone())
+            i += 1
+        }
+        if val is .None && (key == "-n" || key == "--lines") { if i < args.len() && (number(args[i]) is .Some(_) || args[i] == "all") { val = .Some(args[i].clone()); i += 1 } else { val = .Some("10") } }
+        if val is .None && (key == "-b" || key == "--boot") && i < args.len() && (number(after(args[i], "-") ?? args[i].clone()) is .Some(_) || args[i] == "all") { val = .Some(args[i].clone()); i += 1 }
+        let v = val ?? ""
+        match key {
+            "-u" | "--unit" | "--user-unit" => w.units.push(full_names([v], "service")[0].clone())
+            "-t" | "--identifier" => w.idents.push(v)
+            "-g" | "--grep" => { w.text = v.clone(); let b: [u8] = v; for c in b { if c >= 'A' && c <= 'Z' { w.nocase = false } } }
+            "--case-sensitive" => w.nocase = !(yes_no(v) ?? true)
+            "-p" | "--priority" => {
+                let names: [str; 8] = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"]
+                let top = if v.contains("..") { v.split("..")[1].clone() } else { v.clone() }
+                let n = number(top) ?? 99
+                for k in 0..8 { if names[k] == top || top == "error" && k == 3 { n = k } }
+                if n > 7 { complain("Unknown log level $v"); return 1 }
+                w.prio = n.to_u8()
+            }
+            "-S" | "--since" => { w.since = moment(v) ?? bad_time(v); if w.since == 1 { return 1 } }
+            "-U" | "--until" => { w.until = moment(v) ?? bad_time(v); if w.until == 1 { return 1 } }
+            "-b" | "--boot" => w.boot = if v.len() == 0 || v == "0" { f.boot.clone() } else if v == "all" { "" } else { let ids = boots(dir); let back = number(after(v, "-") ?? "x") ?? 0; if back > 0 && back < ids.len() { ids[ids.len() - 1 - back].clone() } else { v } }
+            "-n" | "--lines" => { if v != "all" { w.limited = true; w.lines = number(after(v, "+") ?? v) ?? 10 } }
+            "-e" | "--pager-end" => if !w.limited { w.limited = true; w.lines = 1000 }
+            "-r" | "--reverse" => w.reverse = true
+            "-o" | "--output" => w.out = v
+            "-f" | "--follow" => { w.follow = true; if !w.limited { w.limited = true; w.lines = 10 } }
+            "-q" | "--quiet" => quiet = true
+            "--utc" => w.utc = true
+            "--no-hostname" => w.no_host = true
+            "-D" | "--directory" => dir = v
+            "-k" | "--dmesg" => w.units.push("kernel")
+            "--user" | "--system" | "--no-pager" | "-x" | "--catalog" | "-a" | "--all" | "-l" | "--full" | "--no-full" | "-m" | "--merge" | "--no-tail" | "--truncate-newline" | "--rotate" | "--vacuum-size" | "--vacuum-time" => ()
+            "--flush" | "--sync" => return 0
+            "--list-boots" => { let ids = boots(dir); for k in 0..ids.len() { say("${if k + 1 == ids.len() { "  0" } else { " -${ids.len() - 1 - k}" }} ${ids[k]}\n") }; return 0 }
+            "--disk-usage" => { let n: u64 = 0; for x in log_files(dir) { if info("$dir/$x") is .Some(q) { n += q.size } }; say("Archived and active journals take up ${show_size(n)} in the file system.\n"); return 0 }
+            "--version" => { say("systemd 257 (bsys)\n"); return 0 }
+            _ => {
+                if after(key, "_SYSTEMD_UNIT=") is .Some(u) { w.units.push(u) }
+                else if after(key, "SYSLOG_IDENTIFIER=") is .Some(u) { w.idents.push(u) }
+                else { complain("journalctl: bsys does not know `$a` yet"); return 1 }
+            }
+        }
+    }
+    let host = f.host.clone()
+    let files = log_files(dir)
+    let shown = print_all(dir, files, w, host)
+    if shown == 0 && !quiet && !w.follow { say("-- No entries --\n") }
+    if w.follow { follow(dir, w, host) }
+    0
+}
+
+/// The words before a bundle of short options, then the bundle taken apart.
+priv fn rest_of(args: Vec<str>, upto: u64, move more: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = args.slice(0, upto)
+    out.append_move(move more)
+    out
+}
+
+priv fn bad_time(v: str) -> u64 needs { Sys, std.os.Libc } { complain("Failed to parse timestamp: $v"); 1 }
+
+/// `2026-12-23 09:00`, `yesterday`, `-1h`, `2 hours ago`, `@1798018350`.
+pub fn moment(v: str) -> Option<u64> needs { Sys } {
+    let t = v.trim()
+    let now = wall()
+    let shift = zone_shift(now / SEC)
+    let day = ((now / SEC).to_i64() + shift).to_u64() / 86400
+    let at_day: Option<u64> = match t { "today" => .Some(day), "yesterday" => .Some(day - 1), "tomorrow" => .Some(day + 1), _ => .None }
+    if at_day is .Some(d) { return .Some(((d * 86400).to_i64() - shift).to_u64() * SEC) }
+    if t == "now" { return .Some(now) }
+    if after(t, "@") is .Some(s) { return if number(s) is .Some(n) && n < 1 << 40 { .Some(n * SEC) } else { .None } }
+    if after(t, "-") is .Some(s) && span(s, SEC) is .Some(n) { return .Some(now - std.num.min(n, now)) }
+    if before(t, " ago") is .Some(s) && span(s, SEC) is .Some(n) { return .Some(now - std.num.min(n, now)) }
+    let utc = t.ends_with(" UTC") || t.ends_with("Z")
+    let f = fields((before(before(t, " UTC") ?? t, "Z") ?? t).replace("T", " "))
+    if f.len() == 0 || f.len() > 2 { return .None }
+    let d = day
+    let clock = ""
+    if f[0].contains("-") {
+        let p = f[0].split("-")
+        if p.len() != 3 { return .None }
+        let y = number(p[0]) ?? return .None
+        let m = number(p[1]) ?? return .None
+        let dd = number(p[2]) ?? return .None
+        if y < 1970 || y > 9999 || m < 1 || m > 12 || dd < 1 || dd > 31 { return .None }
+        d = days_of(y, m, dd)
+        if f.len() == 2 { clock = f[1].clone() }
+    } else if f.len() == 1 { clock = f[0].clone() } else { return .None }
+    let s: u64 = 0
+    if clock.len() > 0 {
+        let p = clock.split(":")
+        if p.len() < 2 || p.len() > 3 { return .None }
+        let h = number(p[0]) ?? return .None
+        let m = number(p[1]) ?? return .None
+        let q: u64 = if p.len() == 3 { number(p[2][0..at_byte(p[2], '.')].clone()) ?? return .None } else { 0 }
+        if h > 23 || m > 59 || q > 59 { return .None }
+        s = h * 3600 + m * 60 + q
+    }
+    let local = (d * 86400 + s).to_i64()
+    let real = if utc { local } else { local - shift }
+    if real < 0 { .None } else { .Some(real.to_u64() * SEC) }
+}
+
+priv fn boots(dir: str) -> Vec<str> needs { Sys, std.os.Libc } {
+    let out: Vec<str> = []
+    for n in log_files(dir) {
+        let b = map_file("$dir/$n") ?? continue
+        let d: [u8] = b.view_of()
+        let at: u64 = 0
+        loop {
+            let k = std.bytes.find(d, at, d.len(), b" - boot[0]: ")
+            if k >= d.len() { break }
+            let e = std.bytes.find_byte(d, k, d.len(), '\n')
+            let id = std.text.from_utf8_lossy(d[k + 12..e])
+            if out.len() == 0 || out[out.len() - 1] != id { out.push(id) }
+            at = e
+            continue()
+        }
+    }
+    out
+}
+
+/// Where the records of one boot begin and end.
+priv fn boot_range(dir: str, files: Vec<str>, id: str) -> Option<(Part, Part)> needs { Sys, std.os.Libc } {
+    let mark = Want { units: ["-"], idents: ["boot"], text: "", nocase: false, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "", follow: false, utc: false, no_host: false }
+    let start: Option<Part> = .None
+    let end = Part { file: files.len(), from: 0, to: 0 }
+    for q in 0..files.len() {
+        let k = files.len() - 1 - q
+        let b = map_file("$dir/${files[k]}") ?? continue
+        let d: [u8] = b.view_of()
+        let parts = parts_of(dir, files[k], k, d.len(), mark)
+        parts.reverse()
+        for p in parts {
+            let found: Vec<(u64, u64)> = []
+            scan(d, p.from, p.to, mark, mut found)
+            found.reverse()
+            for x in found {
+                let same = d[x.0..x.1].ends_with(id)
+                if same { start = .Some(Part { file: k, from: x.0, to: 0 }) }
+                else if start is .Some(s) { return .Some((s, end)) }
+                else { end = Part { file: k, from: x.0, to: 0 } }
+            }
+        }
+    }
+    if start is .Some(s) { .Some((s, end)) } else { .None }
+}
+
+priv fn map_file(path: str) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let fd = open(path, O_RDONLY, 0)
+    if fd < 0 { return .None }
+    let size_: u64 = if fd_info(fd) is .Some(i) { i.size } else { 0 }
+    let b = std.bytes.Bytes.with_capacity(size_ + 1)
+    let f = std.os.from_raw(fd)
+    loop {
+        let n: u64 = try { b.read_from_fd_upto(f, std.num.max(size_, 65536))? } catch { std.os.Errno { .. } => 0 }
+        if n == 0 { break }
+        continue()
+    }
+    close(std.os.into_raw(move f))
+    .Some(b)
+}
+
+/// The parts of a file that can hold what is looked for.
+priv fn parts_of(dir: str, name: str, k: u64, len: u64, w: Want) -> Vec<Part> needs { Sys, std.os.Libc } {
+    let out: Vec<Part> = []
+    let idx = read_all("$dir/${stem_of(name)}.idx") ?? std.bytes.Bytes.new()
+    let mask: [u64; 4] = [0; 4]
+    let one: u64 = 1
+    for u in w.units { let h = unit_bit(u); mask[h / 64] = mask[h / 64] | one << (h % 64) }
+    let at: u64 = 0
+    for i in 0..idx.len() / 64 {
+        let from = std.bytes.load_u64_le(idx, i * 64)
+        let to = std.bytes.load_u64_le(idx, i * 64 + 8)
+        // An index that doesn't fit its file is not believed.
+        if from != at || to > len || to < from { break }
+        at = to
+        if std.bytes.load_u64_le(idx, i * 64 + 24) < w.since || std.bytes.load_u64_le(idx, i * 64 + 16) > w.until { continue }
+        let any = w.units.len() == 0
+        for q in 0..4 { if std.bytes.load_u64_le(idx, i * 64 + 32 + q * 8) & mask[q] != 0 { any = true } }
+        if any { out.push(Part { file: k, from, to }) }
+    }
+    if at < len { out.push(Part { file: k, from: at, to: len }) }
+    out
+}
+
+/// Whether a record fits, and where its message begins.
+priv fn fits(l: [u8], w: Want) -> Option<u64> {
+    if l.len() < 32 || l[27] != ' ' || l[29] != ' ' { return .None }
+    if l[28] - '0' > w.prio && l[28] >= '0' { return .None }
+    let u = std.bytes.find_byte(l, 30, l.len(), ' ')
+    if u >= l.len() { return .None }
+    let c = std.bytes.find(l, u, l.len(), b": ")
+    if c >= l.len() { return .None }
+    if w.units.len() > 0 {
+        let hit = false
+        for n in w.units { if std.bytes.eq(l[30..u], n) || is_glob(n) && glob(n, std.text.from_utf8_lossy(l[30..u])) { hit = true } }
+        if !hit { return .None }
+    }
+    if w.idents.len() > 0 {
+        let hit = false
+        let e = std.bytes.find_byte(l, u, c, '[')
+        for n in w.idents { if std.bytes.eq(l[u + 1..std.num.max(e, u + 1)], n) { hit = true } }
+        if !hit { return .None }
+    }
+    if w.since > 0 || w.until != std.u64.MAX {
+        let t = unstamp(l)
+        if t < w.since || t > w.until { return .None }
+    }
+    if w.text.len() > 0 && !contains(l[c + 2..], w.text, w.nocase) { return .None }
+    if w.units.len() == 0 && std.bytes.eq(l[30..u], b"-") && l[u + 1..].starts_with(b"boot[0]") { return .None }
+    .Some(c + 2)
+}
+
+priv fn contains(d: [u8], what: str, nocase: bool) -> bool {
+    if !nocase { return std.bytes.find(d, 0, d.len(), what) < d.len() }
+    let n: [u8] = what
+    if n.len() == 0 { return true }
+    let first = low(n[0])
+    let i: u64 = 0
+    while i + n.len() <= d.len() {
+        if low(d[i]) == first {
+            let k: u64 = 1
+            while k < n.len() && low(d[i + k]) == low(n[k]) { k += 1 }
+            if k == n.len() { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn print_all(dir: str, files: Vec<str>, w: Want, host: str) -> u64 needs { Sys, std.os.Libc } {
+    let shown: u64 = 0
+    let out = std.bytes.Bytes.new()
+    // The last lines are wanted: from the newest file back, only as far as needed.
+    let back = w.limited || w.reverse
+    let kept: Vec<std.bytes.Bytes> = []
+    let lo = Part { file: 0, from: 0, to: 0 }
+    let hi = Part { file: files.len(), from: 0, to: 0 }
+    if w.boot.len() > 0 {
+        let r = boot_range(dir, files, w.boot) ?? return 0
+        lo = r.0
+        hi = r.1
+    }
+    for q in 0..files.len() {
+        let k = if back { files.len() - 1 - q } else { q }
+        if k < lo.file || k > hi.file { continue }
+        let b = map_file("$dir/${files[k]}") ?? continue
+        let d: [u8] = b.view_of()
+        let parts = parts_of(dir, files[k], k, d.len(), w)
+        for r in 0..parts.len() {
+            let p = parts[if back { parts.len() - 1 - r } else { r }]
+            if k == lo.file { p.from = std.num.max(p.from, lo.from) }
+            if k == hi.file { p.to = std.num.min(p.to, hi.from) }
+            if p.from >= p.to { continue }
+            let found: Vec<(u64, u64)> = []
+            scan(d, p.from, p.to, w, mut found)
+            if !back {
+                for x in found { show_record(d[x.0..x.1], w, host, mut out); shown += 1; if out.len() > 1 << 16 { if write(1, out) != 0 { return shown }; out.clear() } }
+                continue
+            }
+            let j = found.len()
+            while j > 0 && (!w.limited || shown < w.lines) {
+                j -= 1
+                let one = std.bytes.Bytes.new()
+                show_record(d[found[j].0..found[j].1], w, host, mut one)
+                kept.push(move one)
+                shown += 1
+            }
+            if w.limited && shown >= w.lines { break }
+        }
+        if w.limited && shown >= w.lines { break }
+    }
+    let n = kept.len()
+    for i in 0..n { out.push_bytes(kept[if w.reverse { i } else { n - 1 - i }]) }
+    let _ = write(1, out)
+    shown
+}
+
+/// Finds the records of a part. A search for text looks for the text first and only then at lines.
+priv fn scan(d: [u8], from: u64, to: u64, w: Want, mut found: Vec<(u64, u64)>) {
+    let at = from
+    let quick = w.text.len() > 0 && !w.nocase
+    while at < to {
+        if quick {
+            let hit = std.bytes.find(d, at, to, w.text)
+            if hit >= to { return }
+            // Back to the start of the line it is in.
+            let s = hit
+            while s > at && d[s - 1] != '\n' { s -= 1 }
+            at = s
+        }
+        let e = std.bytes.find_byte(d, at, to, '\n')
+        if fits(d[at..e], w) is .Some(_) { found.push((at, e)) }
+        at = e + 1
+    }
+}
+
+priv fn show_record(l: [u8], w: Want, host: str, mut out: std.bytes.Bytes) {
+    let u = std.bytes.find_byte(l, 30, l.len(), ' ')
+    let c = std.bytes.find(l, u, l.len(), b": ")
+    if c >= l.len() { return }
+    match w.out {
+        "cat" => { out.push_bytes(l[c + 2..]); out.push_byte('\n') }
+        "json" => {
+            let e = std.bytes.find_byte(l, u, c, '[')
+            out.push_str("{\"__REALTIME_TIMESTAMP\":\"${unstamp(l)}\",\"PRIORITY\":\"${(l[28] - '0').to_u64()}\",\"_HOSTNAME\":${json_word(host)},\"_SYSTEMD_UNIT\":${json_word(std.text.from_utf8_lossy(l[30..u]))},\"SYSLOG_IDENTIFIER\":${json_word(std.text.from_utf8_lossy(l[u + 1..e]))},\"_PID\":${json_word(if e + 1 < c { std.text.from_utf8_lossy(l[e + 1..c - 1]) } else { "" })},\"MESSAGE\":${json_word(std.text.from_utf8_lossy(l[c + 2..]))}}\n")
+        }
+        "short-iso" | "short-iso-precise" => { out.push_bytes(l[0..19]); out.push_str("+00:00 $host "); out.push_bytes(l[u + 1..]); out.push_byte('\n') }
+        _ => {
+            let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            let m = (l[5] - '0').to_u64() * 10 + (l[6] - '0').to_u64()
+            if m < 1 || m > 12 { return }
+            out.push_str(months[m - 1])
+            out.push_byte(' ')
+            out.push_bytes(l[8..10])
+            out.push_byte(' ')
+            out.push_bytes(if w.out == "short-precise" { l[11..26] } else { l[11..19] })
+            out.push_byte(' ')
+            if !w.no_host { out.push_str(host); out.push_byte(' ') }
+            out.push_bytes(l[u + 1..])
+            out.push_byte('\n')
+        }
+    }
+}
+
+/// Shows new records as they come.
+priv fn follow(dir: str, w: Want, host: str) needs { Sys, std.os.Libc } {
+    let ino = Sys.c_inotify(O_CLOEXEC)
+    let _ = Sys.c_inotify_add(ino, cstr(dir).view_of(), 0x102)
+    let files = log_files(dir)
+    let name = if files.len() > 0 { files[files.len() - 1].clone() } else { "" }
+    let at: u64 = if info("$dir/$name") is .Some(i) { i.size } else { 0 }
+    let b = std.bytes.Bytes.zeroed(1 << 18)
+    let rest = std.bytes.Bytes.new()
+    loop {
+        let fd = open("$dir/$name", O_RDONLY, 0)
+        loop {
+            let n: i64 = try { Sys.c_pread(fd, mut b.slice_mut(0, 1 << 18), at.to_i64())? } catch { std.os.Errno { .. } => 0 }
+            if n <= 0 { break }
+            at += n.to_u64()
+            rest.push_bytes(b.view_range(0, n.to_u64()))
+            let end = std.bytes.rfind_byte(rest, '\n') ?? continue()
+            let found: Vec<(u64, u64)> = []
+            let out = std.bytes.Bytes.new()
+            scan(rest.view_of(), 0, end + 1, w, mut found)
+            for x in found { show_record(rest.view_range(x.0, x.1), w, host, mut out) }
+            if out.len() > 0 && write(1, out) != 0 { return }
+            rest.consume(end + 1)
+            continue()
+        }
+        close(fd)
+        let now = log_files(dir)
+        if now.len() > 0 && now[now.len() - 1] != name { name = now[now.len() - 1].clone(); at = 0; continue() }
+        if read(ino, mut b.slice_mut(0, 4096)) <= 0 { return }
+        continue()
+    }
+}

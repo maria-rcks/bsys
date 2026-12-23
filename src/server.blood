@@ -1,0 +1,593 @@
+/// The manager's own process: the events it waits for, the requests it answers, and how it comes
+/// back after a crash with everything it knew.
+namespace bsys
+
+const EXITS: u32 = 1
+const SIGNALS: u32 = 2
+const DOOR: u32 = 3
+const KNOCK: u32 = 4
+const REPORT: u32 = 5
+const NOTIFY: u32 = 6
+const CALLER: u32 = 7
+
+/// Somebody who asked for something and waits for the answer.
+pub struct Caller { fd: i32, text: std.bytes.Bytes, open: Vec<u64>, out: str, bad: bool, asked: bool }
+
+pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool }
+
+pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.Env } {
+    let uid = Sys.c_getuid()
+    let me = find_user("$uid") ?? User { name: "$uid", uid, gid: Sys.c_getgid(), home: "/", shell: "/bin/sh" }
+    let home = env("HOME") ?? me.home
+    let up = std.text.from_utf8_lossy(name_of_machine())
+    let uts = std.bytes.Bytes.zeroed(400)
+    let _ = Sys.c_uname(mut uts.slice_mut(0, 400))
+    let release = std.text.from_utf8_lossy(uts.view_range(130, std.bytes.find_byte(uts, 130, 195, 0)))
+    let machine = (read_text("/etc/machine-id") ?? "").trim()
+    let id = (read_text("/proc/sys/kernel/random/boot_id") ?? "").trim().replace("-", "")
+    Facts {
+        system, uid, gid: me.gid, user: me.name.clone(), group: group_name(me.gid), home: home.clone(), shell: me.shell.clone()
+        run_dir: if system { "/run" } else { env("XDG_RUNTIME_DIR") ?? run.clone() }
+        state_dir: if system { "/var/lib" } else { env("XDG_STATE_HOME") ?? "$home/.local/state" }
+        cache_dir: if system { "/var/cache" } else { env("XDG_CACHE_HOME") ?? "$home/.cache" }
+        log_dir: if system { "/var/log" } else { "${env("XDG_STATE_HOME") ?? "$home/.local/state"}/log" }
+        conf_dir: if system { "/etc" } else { env("XDG_CONFIG_HOME") ?? "$home/.config" }
+        host: up, machine: machine, boot: id, release: release
+    }
+}
+
+priv fn name_of_machine() -> std.bytes.Bytes needs { Sys } {
+    let b = std.bytes.Bytes.zeroed(256)
+    let _ = Sys.c_gethostname(mut b.slice_mut(0, 255))
+    let n = std.bytes.find_byte(b, 0, 256, 0)
+    b.truncate(n)
+    b
+}
+
+/// Where the sockets, the state and the log pipes are.
+pub fn run_folder(system: bool) -> str needs { Sys, std.sys.Env } {
+    if env("BSYS_RUN") is .Some(p) { return p }
+    if system { "/run/bsys" } else { "${env("XDG_RUNTIME_DIR") ?? "/tmp/bsys-${Sys.c_getuid()}"}/bsys" }
+}
+
+/// `bsys manager [--user] [UNIT]`
+pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let system = Sys.c_getuid() == 0 && !has(args, "--user")
+    let first = "default.target"
+    for a in args { if !a.starts_with("--") { first = a.clone() } }
+    let run = run_folder(system)
+    if mkdirs("$run/log", 493) != 0 { complain("bsys: can't use $run"); return 1 }
+    // Nothing this process opens may leak into services, and a closed connection is no reason to end.
+    let _ = Sys.c_signal(13, 1)
+    let _ = Sys.c_umask(0)
+    let ep = Sys.c_epoll_create(O_CLOEXEC)
+    let f = facts(system, run)
+    let x = read_index(unit_paths(system, f))
+    let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
+    let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
+    let state = open("$run/state", O_RDWR | O_CREAT, 384)
+    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false }
+    let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
+    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot: false }
+
+    let _ = Sys.c_fcntl(3, 2, 1)
+    let _ = Sys.c_fcntl(3, 4, O_NONBLOCK.to_i64())
+    watch(ep, 3, EXITS, 0)
+    let set: [u64; 16] = [0; 16]
+    for sig in [1i32, 2, 10, 12, 15, 30] { let _ = Sys.c_sigaddset(mut set, sig) }
+    for sig in 34i32..64 { let _ = Sys.c_sigaddset(mut set, sig) }
+    let _ = Sys.c_sigprocmask(0, set, 0)
+    watch(ep, Sys.c_signalfd(-1, set, O_CLOEXEC | O_NONBLOCK), SIGNALS, 0)
+
+    let back = s.restore()
+    if s.door < 0 { s.door = door("$run/control", 1, 438) }
+    if s.notify < 0 { s.notify = door("$run/notify", 2, 438) }
+    if s.door < 0 || s.notify < 0 { complain("bsys: can't listen in $run"); return 1 }
+    watch(ep, s.door, DOOR, 0)
+    watch(ep, s.notify, NOTIFY, 0)
+    s.start_logger()
+    s.e.sockets_changed = true
+    if back { s.e.log_line(5, "The manager is back, with ${s.e.u.len()} units") } else {
+        let i = s.e.id(first)
+        let why = s.e.want_start(i)
+        if why.len() > 0 { s.e.log_line(3, why) }
+    }
+    s.loop_()
+}
+
+pub fn Engine.log_line(mut e: Engine, prio: u64, text: str) needs { Sys, std.os.Libc } {
+    if e.log < 0 { return }
+    let line = "\u{1}${prio}bsys 1\u{1f}-\u{1f}$text\n"
+    let _ = write(e.log, line)
+}
+
+priv fn door(path: str, kind: i32, mode: u32) -> i32 needs { Sys, std.os.Libc } {
+    let _ = unlink(path)
+    let a = unix_address(path)
+    if a.len() > 110 { return -1 }
+    let fd: i32 = try { Sys.c_socket(1, kind | O_CLOEXEC | O_NONBLOCK, 0)? } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { return -1 }
+    let on: [i32; 1] = [1]
+    if kind == 2 { let _ = Sys.c_setsockopt(fd, 1, 16, on, 4) }
+    let ok = try { Sys.c_bind(fd, a.view_of(), a.len().to_u32())?; if kind == 1 { let _ = Sys.c_listen(fd, 128)? }; true } catch { std.os.Errno { .. } => false }
+    if !ok { close(fd); return -1 }
+    let _ = Sys.c_chmod(cstr(path).view_of(), mode)
+    fd
+}
+
+/// Starts another part of this program as a neighbour, not as a child: it outlives the manager.
+fn Server.neighbour(s: Server, args: Vec<str>, keep: Vec<i32>) -> i32 needs { Sys, std.os.Libc } {
+    let a: [u64; 11] = [CLONE_PARENT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let at = Sys.c_addr64(mut a, b"\0", 0)
+    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+    if pid != 0 { return if a[0].black_box() == CLONE_PARENT { pid.to_i32() } else { -1 } }
+    let none: [u64; 16] = [0; 16]
+    let _ = Sys.c_sigprocmask(2, none, 0)
+    let _ = Sys.c_signal(13, 0)
+    let _ = Sys.c_setsid()
+    for fd in keep { let _ = Sys.c_fcntl(fd, 2, 0) }
+    let w = CWords.new(args)
+    let e = CWords.new(["PATH=/usr/bin:/bin"])
+    let _ = try Sys.c_execve(b"/proc/self/exe\0", w.at.view_of(), e.at.view_of())
+    if w.alive() && e.alive() { Sys.c_exit(127) }
+    127
+}
+
+fn Server.start_logger(mut s: Server) needs { Sys, std.os.Libc } {
+    let old = number((read_text("${s.e.run}/logger") ?? "").trim()) ?? 0
+    if s.logger < 0 && old > 1 && old < 1 << 30 && (read_text("/proc/$old/cmdline") ?? "").starts_with("bsys-log") { s.logger = old.to_i32(); return }
+    s.logger = s.neighbour(["bsys-log", "log", "${s.e.run}/log", s.log_dir.clone(), s.e.f.boot.clone()], [])
+    let _ = replace_file("${s.e.run}/logger", "${s.logger}", 420, false)
+}
+
+/// Copies of all listening sockets stay open in a process that only sleeps. If the manager
+/// crashes, no connection is refused, and the next manager takes the sockets back from there.
+fn Server.keep_sockets(mut s: Server) needs { Sys, std.os.Libc } {
+    s.e.sockets_changed = false
+    s.keep_at = 0
+    let fds: Vec<i32> = [s.door, s.notify]
+    for r in s.e.r { for fd in r.fds { fds.push(fd) } }
+    let next = s.neighbour(["bsys-keep", "keep"], fds)
+    if next <= 0 { return }
+    let _ = replace_file("${s.e.run}/keeper", "$next ${s.door} ${s.notify}", 384, false)
+    let old = s.keeper
+    s.keeper = next
+    if old > 0 { let _ = send(old, 9) }
+}
+
+/// Reads what the manager before this one wrote down. Answers whether there was one.
+fn Server.restore(mut s: Server) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    let b = read_all("${s.e.run}/state") ?? std.bytes.Bytes.new()
+    if b.len() < 1024 { return false }
+    let keep = fields(read_text("${s.e.run}/keeper") ?? "")
+    let from: i64 = -1
+    if keep.len() == 3 && number(keep[0]) is .Some(p) {
+        from = try { Sys.c_syscall(434, p, 0, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+        s.keeper = p.to_i32()
+        s.door = take_fd(from, number(keep[1]) ?? 0)
+        s.notify = take_fd(from, number(keep[2]) ?? 0)
+    }
+    let busy: Vec<u64> = []
+    for k in 0..b.len() / 1024 {
+        let part: [u8] = b.view_range(k * 1024, k * 1024 + 1024)
+        let l = std.text.from_utf8_lossy(part[0..std.bytes.find_byte(part, 0, 1024, 0)]).split("\n")
+        if l.len() < 8 || !good_name(l[0]) { continue }
+        let sub = Sub.read(l[1]) ?? continue
+        let i = s.e.id(l[0])
+        s.e.ensure(i)
+        let n = numbers(l[3])
+        let t = numbers(l[4])
+        if n.len() < 7 || t.len() < 8 { continue }
+        let r: view Vec<i64> = n
+        s.e.r[i].slot = k
+        s.e.r[i].sub = sub
+        for q in [Result.Success, .ExitCode, .Signal, .CoreDump, .Timeout, .Watchdog, .OomKill, .StartLimit, .Resources, .Protocol, .Condition, .Assert] { if q.word() == l[2] { s.e.r[i].result = q } }
+        s.e.r[i].main = r[0].to_i32()
+        s.e.r[i].control = r[1].to_i32()
+        s.e.r[i].at = r[2].to_u64()
+        s.e.r[i].restarts = r[3].to_u64()
+        s.e.r[i].end_kind = r[4].to_i32()
+        s.e.r[i].end_code = r[5].to_i32()
+        s.e.r[i].last_main = r[6].to_i32()
+        s.e.r[i].changed = t[0].to_u64()
+        s.e.r[i].active_at = t[1].to_u64()
+        s.e.r[i].active_end = t[2].to_u64()
+        s.e.r[i].inactive_at = t[3].to_u64()
+        s.e.r[i].inactive_end = t[4].to_u64()
+        s.e.r[i].deadline = t[5].to_u64()
+        s.e.r[i].due = t[6].to_u64()
+        s.e.r[i].fired = t[7].to_u64()
+        s.e.r[i].asked_stop = l[5].ends_with(" true")
+        s.e.r[i].group = l[7].clone()
+        if l.len() > 10 {
+            s.e.r[i].watch_at = number(l[8]) ?? 0
+            for w in numbers(l[9]) { s.e.r[i].starts.push(w.to_u64()) }
+            s.e.r[i].text = l[10].clone()
+        }
+        s.e.slots = k + 1
+        if s.e.r[i].main > 0 { s.e.pids.insert(s.e.r[i].main.to_u64(), i * 2) }
+        if s.e.r[i].control > 0 { s.e.pids.insert(s.e.r[i].control.to_u64(), i * 2 + 1) }
+        for w in numbers(l[6]) {
+            let fd = take_fd(from, w.to_u64())
+            if fd >= 0 { s.e.r[i].fds.push(fd); if sub == .Listening { watch(s.e.ep, fd, KNOCK, i) } }
+        }
+        if s.e.u[i].kind == .Socket && s.e.r[i].fds.len() == 0 && (sub == .Listening || sub == .Triggered) { let _ = s.e.listen(i) }
+        match sub { .StopSigterm | .StopSigkill | .FinalSigterm | .FinalSigkill => s.e.killing.push(i), _ => () }
+        // An interrupted job goes on.
+        match l[5][0..at_byte(l[5], ' ')].clone() {
+            "start" => { s.e.r[i].job = .Start; s.e.r[i].began = sub.active() == .Activating && sub != .AutoRestart }
+            "stop" => { s.e.r[i].job = .Stop; s.e.r[i].began = sub.active() == .Deactivating }
+            "restart" => { s.e.r[i].job = .Restart; s.e.r[i].began = sub.active() == .Deactivating }
+            _ => ()
+        }
+        busy.push(i)
+    }
+    if from >= 0 { close(from.to_i32()) }
+    s.read_exits()
+    for i in busy {
+        // Ended while nobody looked, and the news got lost with the old manager.
+        for p in [s.e.r[i].main, s.e.r[i].control] { if p > 0 && !alive(p) { s.e.ended(p, 9) } }
+        let sub = s.e.r[i].sub
+        let idle = s.e.r[i].main < 0 && s.e.r[i].control < 0
+        if idle && sub.active() == .Activating && sub != .AutoRestart && s.e.u[i].kind == .Service {
+            // It crashed between two steps of a start: that start begins again.
+            if s.e.r[i].due == 0 { for p in group_pids(s.e.r[i].group) { let _ = send(p, 9) }; s.e.set(i, .Dead); s.e.r[i].job = .Start; s.e.r[i].began = false }
+        }
+        if idle && (sub == .Stop || sub == .StopPost) { s.e.kill_phase(i, if sub == .Stop { .StopSigterm } else { .FinalSigterm }) }
+        if s.e.r[i].job != .Idle { s.e.queue.push(i) }
+    }
+    true
+}
+
+priv fn alive(pid: i32) -> bool needs { Sys, std.os.Libc } {
+    try { Sys.c_kill(pid, 0)? == 0 } catch { std.os.Errno { code } => code == 1 }
+}
+
+priv fn numbers(s: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for w in fields(s) { out.push(if w == "-1" { -1 } else { (number(w) ?? 0).to_i64() }) }
+    out
+}
+
+priv fn take_fd(from: i64, n: u64) -> i32 needs { Sys, std.os.Libc } {
+    if from < 0 { return -1 }
+    let fd: i64 = try { Sys.c_syscall(438, from.to_u64(), n, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    fd.to_i32()
+}
+
+fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let ev: [u32; 192] = [0; 192]
+    loop {
+        s.e.step()
+        s.answer()
+        if s.ending.len() > 0 && s.finished() { return 0 }
+        let now = mono()
+        if s.e.sockets_changed && s.keep_at == 0 { s.keep_at = now + 50_000 }
+        if s.keep_at > 0 && s.keep_at <= now { s.keep_sockets() }
+        let next = s.e.next_deadline()
+        for t in [s.keep_at, s.end_by] { if t > 0 && (next == 0 || t < next) { next = t } }
+        // A stop is over when a group is empty. Its last process may belong to somebody else.
+        if s.e.killing.len() > 0 && (next == 0 || next > now + 50_000) { next = now + 50_000 }
+        let ms: i32 = if next == 0 { -1 } else if next <= now { 0 } else { (std.num.min(next - now, 3600 * SEC) / 1000 + 1).to_i32() }
+        let n = Sys.c_epoll_wait(s.e.ep, mut ev, 64, ms)
+        for k in 0..std.num.max(n, 0).to_u64() {
+            if k >= 64 { break }
+            s.event(ev[k * 3 + 2], ev[k * 3 + 1].to_u64())
+        }
+        s.e.deadlines()
+        if s.e.killing.len() > 0 { s.e.look_at_killing() }
+        continue()
+    }
+}
+
+fn Server.event(mut s: Server, kind: u32, id: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    match kind {
+        EXITS => s.read_exits()
+        SIGNALS => s.read_signals()
+        DOOR => s.greet()
+        KNOCK => if id < s.e.u.len() { s.e.knock(id, -1) }
+        REPORT => if id < s.e.u.len() { s.e.reported(id) }
+        NOTIFY => s.read_notes()
+        CALLER => s.hear(id.to_i32())
+        _ => ()
+    }
+}
+
+fn Server.read_exits(mut s: Server) needs { Sys, std.os.Libc, std.sys.Env } {
+    let b = std.bytes.Bytes.zeroed(8192)
+    loop {
+        let n = read(3, mut b.slice_mut(0, 8192))
+        if n < 8 { return }
+        // What a service said last counts before the news that it is gone.
+        s.read_notes()
+        for k in 0..n.to_u64() / 8 {
+            let pid = std.bytes.load_u32_le(b, k * 8).to_i32()
+            let status = std.bytes.load_u32_le(b, k * 8 + 4).to_i32()
+            if pid == s.logger { s.logger = -1; if !s.killed { s.start_logger() }; continue }
+            if pid == s.keeper { s.keeper = -1; s.e.sockets_changed = true; continue }
+            if pid > 0 { s.e.ended(pid, status) }
+        }
+        continue()
+    }
+}
+
+fn Server.read_signals(mut s: Server) needs { Sys, std.os.Libc, std.sys.Env } {
+    // The set was opened as the first file after the epoll one and is read by its own number.
+    let b = std.bytes.Bytes.zeroed(128)
+    let fd = s.signal_fd()
+    while fd >= 0 && read(fd, mut b.slice_mut(0, 128)) == 128 {
+        let sig = std.bytes.load_u32_le(b, 0)
+        match sig {
+            1 => s.e.reload()
+            2 => s.end_all("reboot")
+            15 | 37 => s.end_all(if s.e.f.system && s.boot { "poweroff" } else { "exit" })
+            38 => s.end_all("poweroff")
+            39 => s.end_all("reboot")
+            _ => ()
+        }
+    }
+}
+
+fn Server.signal_fd(s: Server) -> i32 needs { Sys, std.os.Libc } {
+    for fd in 4..64 { if (readlink("/proc/self/fd/$fd") ?? "") == "anon_inode:[signalfd]" { return fd.to_i32() } }
+    -1
+}
+
+/// Messages of `sd_notify`, with the kernel's word on who sent them.
+fn Server.read_notes(mut s: Server) needs { Sys, std.os.Libc, std.sys.Env } {
+    let text = std.bytes.Bytes.zeroed(4096)
+    let extra = std.bytes.Bytes.zeroed(1024)
+    loop {
+        let part: [u64; 2] = [Sys.c_addr(mut text.slice_mut(0, 4096), b"\0", 0), 4096]
+        let m: [u64; 7] = [0, 0, Sys.c_addr64(mut part, b"\0", 0), 1, Sys.c_addr(mut extra.slice_mut(0, 1024), b"\0", 0), 1024, 0]
+        let n: i64 = try { Sys.c_recvmsg(s.notify, mut m, 0x40000040)? } catch { std.os.Errno { .. } => -1 }
+        if n < 0 || part[1].black_box() == 0 { return }
+        let pid: u64 = 0
+        let at: u64 = 0
+        while at + 16 <= m[5] && at + 16 <= 1024 {
+            let len = std.bytes.load_u64_le(extra, at)
+            let kind = std.bytes.load_u32_le(extra, at + 12)
+            if len < 16 || at + len > 1024 { break }
+            if kind == 2 && len >= 28 { pid = std.bytes.load_u32_le(extra, at + 16).to_u64() }
+            // Files that came along. `sd_notify_barrier` waits until they are closed.
+            if kind == 1 { let k = at + 16; while k + 4 <= at + len { close(std.bytes.load_u32_le(extra, k).to_i32()); k += 4 } }
+            at += (len + 7) / 8 * 8
+        }
+        let t = std.text.from_utf8_lossy(text.view_range(0, std.num.min(n.to_u64(), 4096)))
+        if s.owner(pid) is .Some(i) { s.e.told_by(i, pid.to_i32(), t) }
+        continue()
+    }
+}
+
+/// The unit a process belongs to: known by number, or by its control group.
+fn Server.owner(s: Server, pid: u64) -> Option<u64> needs { Sys, std.os.Libc } {
+    if s.e.pids.lookup(pid) is .Some(v) { return .Some(v / 2) }
+    for l in (read_text("/proc/$pid/cgroup") ?? "").split("\n") {
+        let .Some(p) = after(l, "0::") else { continue }
+        for part in p.split("/") { if s.e.ids.lookup(part) is .Some(i) && kind_of(part) == .Service { return .Some(i) } }
+    }
+    .None
+}
+
+// Requests
+
+fn Server.greet(mut s: Server) needs { Sys, std.os.Libc } {
+    loop {
+        let fd: i32 = try { Sys.c_accept(s.door, 0, 0, O_CLOEXEC | O_NONBLOCK)? } catch { std.os.Errno { .. } => -1 }
+        if fd < 0 { return }
+        if s.callers.len() >= 256 { close(fd); continue() }
+        s.callers.push(Caller { fd, text: std.bytes.Bytes.new(), open: [], out: "", bad: false, asked: false })
+        watch(s.e.ep, fd, CALLER, fd.to_u64())
+        continue()
+    }
+}
+
+fn Server.hear(mut s: Server, fd: i32) needs { Sys, std.os.Libc, std.sys.Env } {
+    let .Some(k) = s.callers.find_index({ c => c.fd == fd }) else { unwatch(s.e.ep, fd); close(fd); return }
+    let b = std.bytes.Bytes.zeroed(16384)
+    loop {
+        let n = read(fd, mut b.slice_mut(0, 16384))
+        if n == 0 - EAGAIN.to_i64() { return }
+        if n < 0 || s.callers[k].text.len() > 1 << 20 {
+            unwatch(s.e.ep, fd)
+            close(fd)
+            let _ = s.callers.swap_remove(k) ?? return
+            return
+        }
+        if n == 0 { break }
+        s.callers[k].text.push_bytes(b.view_range(0, n.to_u64()))
+        continue()
+    }
+    unwatch(s.e.ep, fd)
+    s.callers[k].asked = true
+    let words = std.text.from_utf8_lossy(s.callers[k].text).split("\0")
+    if words.len() > 0 && words[words.len() - 1].len() == 0 { words.truncate(words.len() - 1) }
+    let who: [i32; 3] = [0, -1, -1]
+    let size_: [u32; 1] = [12]
+    let _ = Sys.c_getsockopt(fd, 1, 17, mut who, mut size_)
+    let may = who[1] == 0 || who[1].to_u32() == s.e.f.uid
+    if words.len() == 0 { s.callers[k].out = "1\n"; return }
+    let verb = words[0].clone()
+    let rest: Vec<str> = words.slice(1, words.len())
+    if verb == "show" { s.callers[k].out = "0\n${s.show(rest)}"; return }
+    if verb == "jobs" { s.callers[k].out = "0\n${s.jobs()}"; return }
+    if verb == "ping" { s.callers[k].out = "0\n"; return }
+    if !may { s.callers[k].out = "4\nAccess denied\n"; return }
+    s.change(k, verb, rest)
+}
+
+/// Requests that change something. The answer comes when the jobs are done.
+fn Server.change(mut s: Server, k: u64, verb: str, args: Vec<str>) needs { Sys, std.os.Libc, std.sys.Env } {
+    let wait = !has(args, "--no-block")
+    if s.e.x.stale() { s.e.x = read_index(s.e.x.paths) }
+    match verb {
+        "daemon-reload" => { s.e.reload(); s.callers[k].out = "0\n"; return }
+        "exit" | "poweroff" | "reboot" | "halt" | "kexec" => { s.callers[k].out = "0\n"; s.end_all(verb); return }
+        "reset-failed" => {
+            for i in 0..s.e.u.len() {
+                if args.len() > 0 && !has(args, s.e.u[i].name) { continue }
+                s.e.r[i].starts.clear()
+                s.e.r[i].restarts = 0
+                if s.e.r[i].sub == .Failed { s.e.r[i].result = .Success; s.e.set(i, .Dead) }
+            }
+            s.callers[k].out = "0\n"
+            return
+        }
+        "kill" => {
+            // kill SIGNAL WHO UNIT...
+            let sig = if args.len() > 0 { signal_of(args[0]) ?? 15 } else { 15 }
+            let whom = if args.len() > 1 { args[1].clone() } else { "all" }
+            for a in 2..args.len() {
+                let i = s.e.id(args[a])
+                for p in s.e.members(i) { if whom == "all" || (whom == "main" && p == s.e.r[i].main) || (whom == "control" && p == s.e.r[i].control) { let _ = send(p, sig) } }
+            }
+            s.callers[k].out = "0\n"
+            return
+        }
+        _ => ()
+    }
+    for a in args {
+        if a.starts_with("--") { continue }
+        if !good_name(a) { s.callers[k].bad = true; s.callers[k].out.push("E Unit name $a is not valid.\n"); continue }
+        let i = s.e.id(a)
+        // A unit that wasn't there when it was first named may be there now.
+        if s.e.r[i].loaded && s.e.u[i].load == .NotFound && s.e.active(i) == .Inactive { s.e.r[i].loaded = false }
+        s.e.ensure(i)
+        let a_ = s.e.active(i)
+        let off = a_ == .Inactive || a_ == .Failed
+        let why = ""
+        if s.e.stopping && verb != "stop" { why = "The machine is stopping." } else {
+            match verb {
+                "start" => if s.e.u[i].no_manual_start { why = "Operation refused, unit ${s.e.u[i].name} may be requested by dependency only (it is configured to refuse manual start/stop)." } else if a_ == .Active && s.e.r[i].job == .Idle { let _ = s.e.want_start(i); continue } else { why = s.e.want_start(i) }
+                "stop" => if s.e.u[i].no_manual_stop { why = "Operation refused, unit ${s.e.u[i].name} may be requested by dependency only (it is configured to refuse manual start/stop)." } else if s.e.u[i].load == .NotFound && off { why = "Unit ${s.e.u[i].name} not loaded." } else { s.e.want_stop(i, .Stop) }
+                "restart" => if off { why = s.e.want_start(i) } else { s.e.want_stop(i, .Restart) }
+                "try-restart" | "condrestart" => if off { continue } else { s.e.want_stop(i, .Restart) }
+                "reload" => if off { why = "${s.e.u[i].name} is not active, cannot reload." } else if !s.e.want_reload(i) { why = "Job type reload is not applicable for unit ${s.e.u[i].name}." }
+                "reload-or-restart" => if off { why = s.e.want_start(i) } else if !s.e.want_reload(i) { s.e.want_stop(i, .Restart) }
+                "try-reload-or-restart" => if off { continue } else if !s.e.want_reload(i) { s.e.want_stop(i, .Restart) }
+                _ => why = "Unknown request $verb."
+            }
+        }
+        if why.len() > 0 {
+            s.callers[k].bad = true
+            s.callers[k].out.push("E $why\n")
+        } else if wait && !s.callers[k].open.contains(i) { s.callers[k].open.push(i) }
+    }
+}
+
+/// Tells callers what became of their jobs and lets those go whose jobs are all done.
+fn Server.answer(mut s: Server) needs { Sys, std.os.Libc } {
+    let done = std.mem.replace(mut s.e.done, [])
+    for d in done {
+        for c in mut s.callers {
+            if !c.open.contains(d.id) { continue }
+            drop_value(mut c.open, d.id)
+            c.out.push("R ${d.how.word()} ${s.e.u[d.id].name}\n")
+            if !d.ok { c.bad = true }
+        }
+    }
+    let k: u64 = 0
+    while k < s.callers.len() {
+        if s.callers[k].open.len() > 0 || !s.callers[k].asked { k += 1; continue }
+        let fd = s.callers[k].fd
+        let first: [u8] = s.callers[k].out
+        let head = first.len() > 1 && first[0] >= '0' && first[0] <= '9' && first[1] == '\n'
+        let text = if head { s.callers[k].out.clone() } else { "${if s.callers[k].bad { "1" } else { "0" }}\n${s.callers[k].out}" }
+        // The caller may read slowly, but never for longer than two seconds.
+        let limit: [i32; 4] = [2, 0, 0, 0]
+        let _ = Sys.c_fcntl(fd, 4, 0)
+        let _ = Sys.c_setsockopt(fd, 1, 21, limit, 16)
+        let _ = write(fd, text)
+        close(fd)
+        s.callers[k] = s.callers[s.callers.len() - 1].clone()
+        s.callers.truncate(s.callers.len() - 1)
+    }
+}
+
+fn Server.jobs(s: Server) -> str {
+    let out = ""
+    for i in 0..s.e.u.len() { if s.e.r[i].job != .Idle { out.push("${i + 1} ${s.e.u[i].name} ${s.e.r[i].job.word()} ${if s.e.r[i].began { "running" } else { "waiting" }}\n") } }
+    out
+}
+
+/// Properties of units, as `Name=value` lines with an empty line between units. Without names:
+/// every unit that is loaded.
+fn Server.show(mut s: Server, args: Vec<str>) -> str needs { Sys, std.os.Libc } {
+    let list: Vec<u64> = []
+    if args.len() == 0 { for i in 0..s.e.u.len() { if s.e.r[i].loaded { list.push(i) } } }
+    for a in args { if good_name(a) { let i = s.e.id(a); s.e.ensure(i); list.push(i) } }
+    let b = std.bytes.Bytes.with_capacity(list.len() * 1500 + 16)
+    for i in list {
+        let u: view Unit = s.e.u[i]
+        let r: view Run = s.e.r[i]
+        let names: Vec<str> = [u.name.clone()]
+        for a in u.aliases { names.push(a.clone()) }
+        b.push_str("Id=${u.name}\nNames=${join(names, " ")}\nDescription=${u.description}\n")
+        b.push_str("LoadState=${match u.load { .Loaded => "loaded", .NotFound => "not-found", .Masked => "masked", .Bad => "bad-setting" }}\nLoadError=${u.error}\n")
+        b.push_str("ActiveState=${r.sub.active().word()}\nSubState=${r.sub.word()}\nResult=${r.result.word()}\nFragmentPath=${u.fragment}\nDropInPaths=${join(u.dropins, " ")}\n")
+        b.push_str("Documentation=${join(u.docs, " ")}\nJob=${if r.job == .Idle { "" } else { "${i + 1}" }}\nJobType=${r.job.word()}\n")
+        b.push_str("StateChangeTimestampMonotonic=${r.changed}\nActiveEnterTimestampMonotonic=${r.active_at}\nActiveExitTimestampMonotonic=${r.active_end}\nInactiveEnterTimestampMonotonic=${r.inactive_at}\nInactiveExitTimestampMonotonic=${r.inactive_end}\n")
+        b.push_str("ConditionResult=${if r.skipped.len() == 0 { "yes" } else { "no" }}\nSkipped=${r.skipped}\n")
+        for d in [("Requires", u.required.clone()), ("Requisite", u.requisite.clone()), ("Wants", u.wants.clone()), ("BindsTo", u.binds_to.clone()), ("PartOf", u.part_of.clone()), ("Conflicts", u.conflicts.clone()), ("Before", u.before.clone()), ("After", u.after.clone()), ("OnFailure", u.on_failure.clone())] { b.push_str("${d.0}=${join(d.1, " ")}\n") }
+        if u.kind == .Service {
+            b.push_str("Type=${how_word(u.how)}\nRestart=${again_word(u.again)}\nMainPID=${std.num.max(r.main, 0)}\nControlPID=${std.num.max(r.control, 0)}\nExecMainPID=${r.last_main}\nExecMainCode=${r.end_kind}\nExecMainStatus=${r.end_code}\nNRestarts=${r.restarts}\nStatusText=${r.text}\n")
+            b.push_str("RestartUSec=${show_span(u.again_after)}\nTimeoutStartUSec=${show_span(u.start_timeout)}\nTimeoutStopUSec=${show_span(u.stop_timeout)}\nRemainAfterExit=${if u.remain { "yes" } else { "no" }}\nUser=${u.user}\nGroup=${u.group}\n")
+            for c in u.start { b.push_str("ExecStart={ path=${c.path} ; argv[]=${join(c.args, " ")} ; ignore_errors=${if c.may_fail { "yes" } else { "no" }} }\n") }
+            b.push_str("ControlGroup=${after(r.group, CG_TOP) ?? r.group}\n")
+        }
+        if u.kind == .Timer { b.push_str("NextElapseUSecMonotonic=${r.due}\nLastTriggerUSecMonotonic=${r.fired}\nUnit=${u.timer_unit}\n") }
+        if u.kind == .Socket { for l in u.listen { b.push_str("Listen=${l.address} (${l.kind})\n") }; b.push_str("Accept=${if u.accept { "yes" } else { "no" }}\nTriggers=${u.socket_service}\n") }
+        if u.not_applied.len() > 0 { b.push_str("NotApplied=${join(u.not_applied, " ")}\n") }
+        b.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn how_word(h: How) -> str { match h { .Simple => "simple", .Exec => "exec", .Forking => "forking", .Oneshot => "oneshot", .Notify => "notify", .NotifyReload => "notify-reload", .Dbus => "dbus", .Idle => "idle" } }
+pub fn again_word(a: Again) -> str { match a { .No => "no", .Always => "always", .OnSuccess => "on-success", .OnFailure => "on-failure", .OnAbnormal => "on-abnormal", .OnAbort => "on-abort", .OnWatchdog => "on-watchdog" } }
+
+// The end
+
+/// Stops everything in the opposite order of its start.
+fn Server.end_all(mut s: Server, how: str) needs { Sys, std.os.Libc } {
+    if s.ending.len() > 0 { return }
+    s.ending = how.clone()
+    s.e.stopping = true
+    s.e.log_line(5, "Stopping everything: $how")
+    for i in 0..s.e.u.len() {
+        let a = s.e.active(i)
+        if a == .Inactive || a == .Failed { if s.e.r[i].job != .Idle { s.e.finish(i, .Canceled) }; continue }
+        if s.e.r[i].job != .Idle && s.e.r[i].job != .Stop { s.e.finish(i, .Canceled) }
+        if s.e.r[i].job == .Stop { continue }
+        s.e.r[i].asked_stop = true
+        s.e.r[i].job = .Stop
+        s.e.r[i].began = a == .Deactivating
+        s.e.queue.push(i)
+    }
+    // Whatever hangs, the machine goes down.
+    s.end_by = mono() + 120 * SEC
+}
+
+fn Server.finished(mut s: Server) -> bool needs { Sys, std.os.Libc } {
+    if mono() < s.end_by {
+        for i in 0..s.e.u.len() { if s.e.r[i].job != .Idle { return false } }
+    }
+    for i in 0..s.e.u.len() { if s.e.u[i].kind == .Service && s.e.r[i].main > 0 { let _ = poke("${s.e.r[i].group}/cgroup.kill", "1") } }
+    s.killed = true
+    sleep_ms(20)
+    if s.logger > 0 { let _ = send(s.logger, 15) }
+    if s.keeper > 0 { let _ = send(s.keeper, 9) }
+    for n in ["state", "keeper", "logger", "control", "notify"] { let _ = unlink("${s.e.run}/$n") }
+    true
+}
+
+/// `bsys keep`: holds files open for a manager that crashed.
+pub fn keep() -> u8 needs { Sys } {
+    // Lets the next manager take them, even where only parents may look into a process.
+    let _ = Sys.c_prctl(0x59616d61, std.u64.MAX, 0, 0, 0)
+    loop {
+        if Sys.c_getpid() == 0 { return 0 }
+        sleep_ms(3_600_000)
+        continue()
+    }
+}

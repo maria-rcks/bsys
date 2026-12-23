@@ -1,0 +1,35 @@
+namespace bsys
+
+pub fn main() -> u8 {
+    provide { Sys, std.os.Libc, std.sys.SystemEnv } { start() }
+}
+
+/// One program with many names: `systemctl` and `journalctl` are links to it.
+priv fn start() -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let args: Vec<str> = []
+    while std.os.arg_bytes(args.len()) is .Some(w) { args.push(std.text.from_utf8_lossy(w)) }
+    let me = if std.os.argv0_bytes() is .Some(w) { base_of(std.text.from_utf8_lossy(w)) } else { "bsys" }
+    let verb = me.clone()
+    if me != "systemctl" && me != "journalctl" {
+        if args.len() == 0 { say(HELP); return 0 }
+        verb = args[0].clone()
+        args = args.slice(1, args.len())
+    }
+    match verb {
+        "manager" => manager(args)
+        "systemctl" => systemctl(args)
+        "journalctl" => journalctl(args)
+        "log" => logger(args)
+        "keep" => keep()
+        _ => { complain("bsys: there is no `$verb`. See `bsys --help`."); 2 }
+    }
+}
+
+const HELP: str = """
+    bsys starts, supervises, logs and describes everything on this machine.
+
+      bsys systemctl ...    what systemctl does
+      bsys journalctl ...   what journalctl does
+      bsys manager          the manager itself, started by process 1
+
+    """

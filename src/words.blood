@@ -1,0 +1,233 @@
+/// Lines, words and `%` codes of unit files, read the way systemd reads them.
+namespace bsys
+
+pub struct Setting { section: str, key: str, value: str }
+
+/// Adds the settings of one file to `out`. Lines that make no sense are named in `odd`.
+pub fn parse_settings(text: str, mut out: Vec<Setting>, mut odd: Vec<str>) {
+    let d: [u8] = text
+    let at: u64 = 0
+    let section = ""
+    let whole = std.bytes.Bytes.new()
+    let open = false
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let from = at
+        while from < end && is_blank(d[from]) { from += 1 }
+        let to = end
+        while to > from && is_blank(d[to - 1]) { to -= 1 }
+        at = end + 1
+        // A comment inside a continued line is left out, and the line goes on.
+        if from < to && (d[from] == '#' || d[from] == ';') { continue }
+        let more = to > from && d[to - 1] == '\\'
+        whole.push_bytes(d[from..if more { to - 1 } else { to }])
+        if more {
+            whole.push_byte(' ')
+            open = true
+            continue
+        }
+        open = false
+        take_line(whole, mut section, mut out, mut odd)
+        whole.clear()
+    }
+    if open || whole.len() > 0 { take_line(whole, mut section, mut out, mut odd) }
+}
+
+priv fn take_line(line: [u8], mut section: str, mut out: Vec<Setting>, mut odd: Vec<str>) {
+    let s = std.text.from_utf8_lossy(line).trim()
+    if s.len() == 0 { return }
+    if s.starts_with("[") && s.ends_with("]") && s.len() >= 2 {
+        section = s[1..s.len() - 1].clone()
+        return
+    }
+    let eq = at_byte(s, '=')
+    if eq == s.len() || eq == 0 || section.len() == 0 {
+        odd.push(move s)
+        return
+    }
+    if section.starts_with("X-") || s.starts_with("X-") { return }
+    out.push(Setting { section: section.clone(), key: s[0..eq].trim(), value: s[eq + 1..].trim() })
+}
+
+/// Splits at blanks, takes quotes away and reads `\` codes. `None` when a quote stays open.
+/// With `marks`, a word that was `;` alone stays `;`, and `\;` becomes `\;` for the caller to see.
+pub fn split_words(s: str, codes: bool, marks: bool) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let d: [u8] = s
+    let i: u64 = 0
+    let w = std.bytes.Bytes.new()
+    loop {
+        while i < d.len() && is_blank(d[i]) { i += 1 }
+        if i >= d.len() { break .Some(out) }
+        if marks && d[i] == '\\' && i + 1 < d.len() && d[i + 1] == ';' && (i + 2 == d.len() || is_blank(d[i + 2])) {
+            out.push("\\;")
+            i += 2
+            continue()
+        }
+        w.clear()
+        let quote: u8 = 0
+        while i < d.len() && (quote != 0 || !is_blank(d[i])) {
+            let c = d[i]
+            if quote != 0 && c == quote { quote = 0; i += 1; continue }
+            if quote == 0 && (c == '"' || c == '\'') { quote = c; i += 1; continue }
+            if c == '\\' && i + 1 < d.len() {
+                i = if codes { escape_at(d, i + 1, mut w) } else {
+                    w.push_byte(d[i + 1])
+                    i + 2
+                }
+                continue
+            }
+            w.push_byte(c)
+            i += 1
+        }
+        if quote != 0 { return .None }
+        out.push(std.text.from_utf8_lossy(w))
+        continue()
+    }
+}
+
+/// Reads one code after a backslash and answers where the text goes on.
+priv fn escape_at(d: [u8], i: u64, mut w: std.bytes.Bytes) -> u64 {
+    let c = d[i]
+    let plain: u8 = match c { 'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, '\\' => '\\', '"' => '"', '\'' => '\'', 's' => ' ', _ => 0 }
+    if plain != 0 { w.push_byte(plain); return i + 1 }
+    let digits: u64 = match c { 'x' => 2, 'u' => 4, 'U' => 8, _ => 0 }
+    if digits > 0 {
+        let v: u32 = 0
+        let k = i + 1
+        while k < d.len() && k < i + 1 + digits {
+            let .Some(h) = hex(d[k]) else { break }
+            v = (v & 0x0fff_ffff) << 4 | h
+            k += 1
+        }
+        if k == i + 1 + digits && v != 0 {
+            if digits == 2 { w.push_byte(v.to_u8()) } else { let _ = w.push_scalar(v) }
+            return k
+        }
+    } else if c >= '0' && c <= '7' && i + 2 < d.len() && d[i + 1] >= '0' && d[i + 1] <= '7' && d[i + 2] >= '0' && d[i + 2] <= '7' {
+        let v = (c - '0').to_u32() * 64 + (d[i + 1] - '0').to_u32() * 8 + (d[i + 2] - '0').to_u32()
+        if v > 0 && v < 256 { w.push_byte(v.to_u8()); return i + 3 }
+    }
+    // Not a code: both characters stay, as in systemd's relaxed reading.
+    w.push_byte('\\')
+    w.push_byte(c)
+    i + 1
+}
+
+/// What the `%` codes stand for, apart from the unit's own name.
+pub struct Facts {
+    system: bool, uid: u32, gid: u32, user: str, group: str, home: str, shell: str
+    run_dir: str, state_dir: str, cache_dir: str, log_dir: str, conf_dir: str
+    host: str, machine: str, boot: str, release: str
+}
+
+pub fn prefix_of(name: str) -> str {
+    let stem = stem_of(name)
+    stem[0..at_byte(stem, '@')].clone()
+}
+
+/// The name without its type.
+pub fn stem_of(name: str) -> str {
+    if last_byte(name, '.') is .Some(k) { name[0..k].clone() } else { name.clone() }
+}
+
+/// What stands between `@` and the type. `None` without an `@`, "" for the template itself.
+pub fn instance_of(name: str) -> Option<str> {
+    let stem = stem_of(name)
+    let k = at_byte(stem, '@')
+    if k < stem.len() { .Some(stem[k + 1..].clone()) } else { .None }
+}
+
+/// `foo@.service` for `foo@bar.service`.
+pub fn template_of(name: str) -> Option<str> {
+    let .Some(i) = instance_of(name) else { return .None }
+    if i.len() == 0 { return .None }
+    let p = prefix_of(name)
+    let t = type_of(name)
+    .Some("$p@.$t")
+}
+
+pub fn type_of(name: str) -> str {
+    if last_byte(name, '.') is .Some(k) { name[k + 1..].clone() } else { "" }
+}
+
+/// Replaces the `%` codes. A code nobody knows stays as it is.
+pub fn expand(s: str, name: str, fragment: str, f: Facts) -> str {
+    let d: [u8] = s
+    if at_byte(s, '%') == d.len() { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '%' || i + 1 >= d.len() { out.push_byte(d[i]); i += 1; continue }
+        let c = d[i + 1]
+        i += 2
+        let inst = instance_of(name) ?? ""
+        let prefix = prefix_of(name)
+        let last = if last_byte(prefix, '-') is .Some(k) { prefix[k + 1..].clone() } else { prefix.clone() }
+        let v: str = match c {
+            '%' => "%"
+            'n' => name.clone()
+            'N' => stem_of(name)
+            'p' => prefix.clone()
+            'P' => unescape_name(prefix)
+            'i' => inst.clone()
+            'I' => unescape_name(inst)
+            'j' => last.clone()
+            'J' => unescape_name(last)
+            'f' => {
+                let u = unescape_name(if inst.len() > 0 { inst } else { prefix })
+                if u.starts_with("/") { u } else { "/$u" }
+            }
+            'y' => fragment.clone()
+            'Y' => dir_of(fragment)
+            't' => f.run_dir.clone()
+            'S' => f.state_dir.clone()
+            'C' => f.cache_dir.clone()
+            'L' => f.log_dir.clone()
+            'E' => f.conf_dir.clone()
+            'T' => "/tmp"
+            'V' => "/var/tmp"
+            'u' => f.user.clone()
+            'U' => "${f.uid}"
+            'g' => f.group.clone()
+            'G' => "${f.gid}"
+            'h' => f.home.clone()
+            's' => f.shell.clone()
+            'H' => f.host.clone()
+            'l' | 'q' => f.host[0..at_byte(f.host, '.')].clone()
+            'm' => f.machine.clone()
+            'b' => f.boot.clone()
+            'v' => f.release.clone()
+            'a' => "x86-64"
+            _ => {
+                out.push_byte('%')
+                out.push_byte(c)
+                ""
+            }
+        }
+        out.push_str(v)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "words split as systemd splits them" {
+    assert join(split_words("a 'b c' \"d\\\"e\" f\\x20g  h", true, true) ?? [], "|") == "a|b c|d\"e|f g|h"
+    assert split_words("a 'b", true, true) is .None
+    assert join(split_words("a ; b \\; c", true, true) ?? [], "|") == "a|;|b|\\;|c"
+    assert join(split_words("x\\qy \"\"", true, true) ?? [], "|") == "x\\qy|"
+}
+
+test "lines become settings" {
+    let out: Vec<Setting> = []
+    let odd: Vec<str> = []
+    parse_settings("# c\n[Unit]\nA = b \\\n# in between\n  c\nbad\n[X-Mine]\nD=1\n[Service]\nE=\nF=x\\", mut out, mut odd)
+    assert out.len() == 3 && out[0].value == "b  c" && out[1].key == "E" && out[1].value == "" && out[2].value == "x"
+    assert odd.len() == 1
+}
+
+test "parts of unit names" {
+    assert template_of("a@b.c@d.service") == .Some("a@.service")
+    assert template_of("a@.service") is .None
+    assert prefix_of("getty@tty1.service") == "getty" && instance_of("getty@tty1.service") == .Some("tty1")
+    assert type_of("nothing") == "" && stem_of("nothing") == "nothing"
+}

@@ -1,4 +1,4 @@
-# bloodsys
+# bsys
 
 One program that starts, supervises, installs, syncs and undoes everything on a machine.
 

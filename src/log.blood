@@ -1,0 +1,314 @@
+/// The log: every service writes into its own pipe, and this process turns the pipes into files.
+/// It knows nothing about the manager, and the manager doesn't wait for it.
+///
+/// A record is one line of text, so that any tool can read the log when nothing else works:
+///
+///   2026-12-23T09:32:30.865123Z 6 nginx.service nginx[1234]: the message
+///
+/// Beside each file lies an index, 64 bytes for each 256 KB: where the block begins, the first and
+/// last time in it, and which units may be in it. A search skips the blocks that can't match.
+namespace bsys
+
+const FILE_SIZE: u64 = 134_217_728
+const BLOCK: u64 = 262_144
+const LINE_MAX: u64 = 65_536
+
+priv struct Pipe { fd: i32, unit: str, ident: str, part: std.bytes.Bytes }
+
+priv struct Log {
+    dir: str, seq: u64, fd: i32, idx: i32, size: u64, total: u64, keep: u64
+    block_at: u64, first: u64, last: u64, mask: [u64; 4], dirty: bool, full: bool, lost: u64
+}
+
+/// `bsys log PIPES FOLDER BOOT`
+pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    if args.len() < 3 { return 2 }
+    let pipes_dir = args[0].clone()
+    let ep = Sys.c_epoll_create(O_CLOEXEC)
+    let ino = Sys.c_inotify(O_CLOEXEC | O_NONBLOCK)
+    let _ = Sys.c_inotify_add(ino, cstr(pipes_dir).view_of(), 0x100)
+    watch(ep, ino, 2, 0)
+    let set: [u64; 16] = [0; 16]
+    let _ = Sys.c_sigaddset(mut set, 15)
+    let _ = Sys.c_sigaddset(mut set, 10)
+    let _ = Sys.c_sigprocmask(0, set, 0)
+    let sig = Sys.c_signalfd(-1, set, O_CLOEXEC | O_NONBLOCK)
+    watch(ep, sig, 3, 0)
+    let keep = size(env("BSYS_LOG_MAX") ?? "2G", 0) ?? 1 << 31
+    let g = Log { dir: args[1].clone(), seq: 0, fd: -1, idx: -1, size: 0, total: 0, keep, block_at: 0, first: 0, last: 0, mask: [0; 4], dirty: false, full: false, lost: 0 }
+    let _ = mkdirs(g.dir, 493)
+    g.open_last()
+    let pipes: Vec<Pipe> = []
+    find_pipes(pipes_dir, ep, mut pipes)
+    let out = std.bytes.Bytes.with_capacity(1 << 20)
+    let units: [u64; 4] = [0; 4]
+    let now = wall()
+    record(mut out, mut units, stamp(now), 6, "-", "boot[0]", args[2])
+    g.put(mut out, mut units, now)
+    let b = std.bytes.Bytes.zeroed(65536)
+    let ev: [u32; 192] = [0; 192]
+    let ending = false
+    let sync_at: u64 = 0
+    loop {
+        let ms: i32 = if ending { 0 } else if g.dirty { 1000 } else { -1 }
+        let n = Sys.c_epoll_wait(ep, mut ev, 64, ms)
+        let time_ = wall()
+        let when = stamp(time_)
+        for k in 0..std.num.max(n, 0).to_u64() {
+            if k >= 64 { break }
+            match ev[k * 3 + 2] {
+                1 => {
+                    let i = ev[k * 3 + 1].to_u64()
+                    if i >= pipes.len() { continue }
+                    let got = read(pipes[i].fd, mut b.slice_mut(0, 65536))
+                    if got > 0 { take(b.view_range(0, got.to_u64()), mut pipes[i], when, mut out, mut units) }
+                    if out.len() > 1 << 19 { g.put(mut out, mut units, time_) }
+                }
+                2 => { while read(ino, mut b.slice_mut(0, 65536)) > 0 {}; find_pipes(pipes_dir, ep, mut pipes) }
+                3 => {
+                    let got = read(sig, mut b.slice_mut(0, 128))
+                    if got == 128 && std.bytes.load_u32_le(b, 0) == 15 { ending = true }
+                    if got == 128 && std.bytes.load_u32_le(b, 0) == 10 && g.fd >= 0 { let _ = Sys.c_fsync(g.fd); g.dirty = false }
+                }
+                _ => ()
+            }
+        }
+        g.put(mut out, mut units, time_)
+        // On the disk within five seconds, or a second after it went quiet.
+        if g.dirty && (n <= 0 || mono() > sync_at) { let _ = Sys.c_fsync(g.fd); g.dirty = false; sync_at = mono() + 5 * SEC }
+        if ending && n <= 1 {
+            for p in mut pipes { if p.part.len() > 0 { let rest = p.part.clone(); p.part.clear(); record(mut out, mut units, when, 6, p.unit, p.ident, rest) } }
+            g.put(mut out, mut units, time_)
+            if g.fd >= 0 { let _ = Sys.c_fsync(g.fd) }
+            return 0
+        }
+        continue()
+    }
+}
+
+priv fn find_pipes(dir: str, ep: i32, mut pipes: Vec<Pipe>) needs { Sys, std.os.Libc } {
+    for n in list(dir) {
+        let known = false
+        for p in pipes { if p.unit == n { known = true; break } }
+        if known { continue }
+        let fd = open("$dir/$n", O_RDWR | O_NONBLOCK, 0)
+        if fd < 0 { continue }
+        let _ = Sys.c_fcntl(fd, 1031, 262144)
+        watch(ep, fd, 1, pipes.len())
+        pipes.push(Pipe { fd, ident: "${stem_of(n)}[0]", unit: n.clone(), part: std.bytes.Bytes.new() })
+    }
+}
+
+/// Cuts what came through a pipe into lines.
+priv fn take(d: [u8], mut p: Pipe, when: str, mut out: std.bytes.Bytes, mut units: [u64]) {
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() {
+            p.part.push_bytes(d[at..])
+            if p.part.len() >= LINE_MAX { let rest = p.part.clone(); p.part.clear(); line(rest, mut p, when, mut out, mut units) }
+            return
+        }
+        if p.part.len() > 0 {
+            p.part.push_bytes(d[at..end])
+            let whole = std.mem.replace(mut p.part, std.bytes.Bytes.new())
+            line(whole, mut p, when, mut out, mut units)
+        } else { line(d[at..end], mut p, when, mut out, mut units) }
+        at = end + 1
+    }
+}
+
+priv fn line(l: [u8], mut p: Pipe, when: str, mut out: std.bytes.Bytes, mut units: [u64]) {
+    if l.len() > 1 && l[0] == 0 {
+        // Who writes from here on: a name and a process number.
+        let who = std.text.from_utf8_lossy(l[1..])
+        if last_byte(who, ' ') is .Some(k) { p.ident = "${who[0..k].clone()}[${who[k + 1..].clone()}]" }
+        return
+    }
+    if l.len() > 3 && l[0] == 1 && l[1] >= '0' && l[1] <= '7' {
+        // The manager's own line about a unit.
+        let a = std.bytes.find_byte(l, 0, l.len(), 0x1f)
+        let c = if a < l.len() { std.bytes.find_byte(l, a + 1, l.len(), 0x1f) } else { a }
+        if c < l.len() { record(mut out, mut units, when, l[1] - '0', std.text.from_utf8_lossy(l[a + 1..c]), "bsys[1]", l[c + 1..]); return }
+    }
+    // `<3>text` sets the priority, as systemd reads it.
+    if l.len() > 3 && l[0] == '<' && l[1] >= '0' && l[1] <= '7' && l[2] == '>' { record(mut out, mut units, when, l[1] - '0', p.unit, p.ident, l[3..]); return }
+    record(mut out, mut units, when, 6, p.unit, p.ident, l)
+}
+
+priv fn record(mut out: std.bytes.Bytes, mut units: [u64], when: str, prio: u8, unit: str, ident: str, text: [u8]) {
+    out.push_str(when)
+    out.push_byte(' ')
+    out.push_byte('0' + prio)
+    out.push_byte(' ')
+    out.push_str(unit)
+    out.push_byte(' ')
+    out.push_str(ident)
+    out.push_str(": ")
+    let from = out.len()
+    out.push_bytes(if text.len() > 0 && text[text.len() - 1] == '\r' { text[0..text.len() - 1] } else { text })
+    // A record is one line. Escape codes and tabs stay, other control characters become blanks.
+    let to = out.len()
+    for k in from..to { let c = out.byte(k); if c < 32 && c != 9 && c != 27 { out.set(k, ' ') } }
+    out.push_byte('\n')
+    let h = unit_bit(unit)
+    let one: u64 = 1
+    units[h / 64] = units[h / 64] | one << (h % 64)
+}
+
+/// Which of the 256 marks of a block stands for a unit.
+pub fn unit_bit(unit: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let b: [u8] = unit
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    (h ^ h >> 32) & 255
+}
+
+/// `2026-12-23T09:32:30.865123Z`
+pub fn stamp(us: u64) -> str {
+    let d = date_of(us / SEC / 86400)
+    let s = us / SEC % 86400
+    let b = std.bytes.Bytes.with_capacity(27)
+    pad(mut b, d.0, 4)
+    b.push_byte('-')
+    pad(mut b, d.1, 2)
+    b.push_byte('-')
+    pad(mut b, d.2, 2)
+    b.push_byte('T')
+    pad(mut b, s / 3600, 2)
+    b.push_byte(':')
+    pad(mut b, s / 60 % 60, 2)
+    b.push_byte(':')
+    pad(mut b, s % 60, 2)
+    b.push_byte('.')
+    pad(mut b, us % SEC, 6)
+    b.push_byte('Z')
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn pad(mut b: std.bytes.Bytes, n: u64, width: u64) {
+    let div: u64 = 1
+    for _ in 1..width { div = div * 10 }
+    while div > 0 { b.push_byte((n / div % 10).to_u8() + '0'); div = div / 10 }
+}
+
+/// Reads such a time again, in microseconds. 0 when it is none.
+pub fn unstamp(d: [u8]) -> u64 {
+    if d.len() < 27 || d[4] != '-' || d[10] != 'T' || d[19] != '.' { return 0 }
+    let n: [u64; 7] = [0; 7]
+    let ends: [u64; 7] = [4, 7, 10, 13, 16, 19, 26]
+    let k: u64 = 0
+    for i in 0..26 {
+        if i == ends[k] { k += 1; continue }
+        if d[i] < '0' || d[i] > '9' { return 0 }
+        n[k] = n[k] * 10 + (d[i] - '0').to_u64()
+    }
+    if n[0] < 1970 || n[1] < 1 || n[1] > 12 || n[2] < 1 || n[2] > 31 { return 0 }
+    ((days_of(n[0], n[1], n[2]) * 86400 + n[3] * 3600 + n[4] * 60 + n[5]) * SEC) + n[6]
+}
+
+pub fn log_files(dir: str) -> Vec<str> needs { Sys, std.os.Libc } { list(dir).filter { n => n.ends_with(".log") } }
+
+priv fn Log.open_last(mut g: Log) needs { Sys, std.os.Libc } {
+    let all = log_files(g.dir)
+    for n in all {
+        if info("${g.dir}/$n") is .Some(i) { g.total += i.size }
+        g.seq = std.num.max(g.seq, number(stem_of(n)) ?? 0)
+    }
+    if g.seq == 0 { g.seq = 1 }
+    g.open_file()
+    // A power cut can leave half a line.
+    if g.size > 0 {
+        let b: [u8; 1] = [0]
+        let r = open(g.path("log"), O_RDONLY, 0)
+        let n: i64 = try { Sys.c_pread(r, mut b, (g.size - 1).to_i64())? } catch { std.os.Errno { .. } => 0 }
+        close(r)
+        if n == 1 && b[0] != '\n' { if write(g.fd, b"\n") == 0 { g.size += 1 } }
+    }
+    g.block_at = g.size
+}
+
+priv fn Log.path(g: Log, end: str) -> str {
+    let b = std.bytes.Bytes.new()
+    pad(mut b, g.seq, 10)
+    "${g.dir}/${std.text.from_utf8_lossy(b)}.$end"
+}
+
+priv fn Log.open_file(mut g: Log) needs { Sys, std.os.Libc } {
+    close(g.fd)
+    close(g.idx)
+    g.fd = open(g.path("log"), O_WRONLY | O_CREAT | O_APPEND, 416)
+    g.idx = open(g.path("idx"), O_WRONLY | O_CREAT | O_APPEND, 416)
+    g.size = if fd_info(g.fd) is .Some(i) { i.size } else { 0 }
+    g.block_at = g.size
+    g.first = 0
+    g.mask = [0; 4]
+}
+
+/// Writes what was gathered, closes a block when it is full, and keeps the whole log small enough.
+priv fn Log.put(mut g: Log, mut out: std.bytes.Bytes, mut units: [u64], now: u64) needs { Sys, std.os.Libc } {
+    if out.len() == 0 { return }
+    if g.fd < 0 { g.open_file() }
+    let r = write(g.fd, out)
+    if r != 0 {
+        // No room: the oldest file goes. If that isn't enough, lines are lost, but no service waits.
+        let real = if fd_info(g.fd) is .Some(i) { i.size } else { g.size }
+        let _ = Sys.c_ftruncate(g.fd, g.size.to_i64())
+        if real > 0 && g.drop_oldest() { r = write(g.fd, out) }
+        if r != 0 { let _ = Sys.c_ftruncate(g.fd, g.size.to_i64()); g.lost += 1; out.clear(); return }
+    }
+    if g.first == 0 { g.first = now }
+    g.last = std.num.max(now, g.last)
+    for k in 0..4 { g.mask[k] = g.mask[k] | units[k]; units[k] = 0 }
+    g.size += out.len()
+    g.total += out.len()
+    g.dirty = true
+    out.clear()
+    if g.size - g.block_at >= BLOCK { g.close_block() }
+    if g.size >= FILE_SIZE {
+        if g.size > g.block_at { g.close_block() }
+        let _ = Sys.c_fsync(g.fd)
+        g.seq += 1
+        g.open_file()
+    }
+    while g.total > g.keep { if !g.drop_oldest() { break } }
+}
+
+priv fn Log.close_block(mut g: Log) needs { Sys, std.os.Libc } {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_u64_le(g.block_at)
+    b.push_u64_le(g.size)
+    b.push_u64_le(g.first)
+    b.push_u64_le(g.last)
+    for k in 0..4 { b.push_u64_le(g.mask[k]) }
+    let _ = write(g.idx, b)
+    g.block_at = g.size
+    g.first = 0
+    g.mask = [0; 4]
+}
+
+priv fn Log.drop_oldest(mut g: Log) -> bool needs { Sys, std.os.Libc } {
+    let all = log_files(g.dir)
+    if all.len() < 2 { return false }
+    let p = "${g.dir}/${all[0]}"
+    let size_: u64 = if info(p) is .Some(i) { i.size } else { 0 }
+    let _ = unlink("${g.dir}/${stem_of(all[0])}.idx")
+    if unlink(p) != 0 { return false }
+    g.total = if g.total > size_ { g.total - size_ } else { 0 }
+    true
+}
+
+test "times go out and come back" {
+    assert stamp(1798018350865123) == "2026-12-23T09:32:30.865123Z"
+    assert unstamp(b"2026-12-23T09:32:30.865123Z 6") == 1798018350865123
+    assert unstamp(b"2026-12-23 no") == 0 && unstamp(b"2026-99-23T09:32:30.865123Z") == 0
+}
+
+test "pipes become records" {
+    let p = Pipe { fd: -1, unit: "a.service", ident: "a[0]", part: std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.new()
+    let units: [u64; 4] = [0; 4]
+    take(b"\0prog 12\nhel", mut p, "T", mut out, mut units)
+    take(b"lo\n<3>bad\n\x016bsys 1\x1fb.service\x1fStarted b.\n", mut p, "T", mut out, mut units)
+    assert out.to_str()? == "T 6 a.service prog[12]: hello\nT 3 a.service prog[12]: bad\nT 6 b.service bsys[1]: Started b.\n"
+}

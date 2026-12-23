@@ -1,0 +1,158 @@
+/// Process 1. If it ends, the machine ends, so it does as little as possible: it collects ended
+/// processes, tells the manager which ones, and starts the manager again when that one ends.
+/// No memory is allocated after the start, nothing is indexed by a value from outside, and no
+/// arithmetic here can overflow.
+///
+/// Beside another process 1 it does the same job as a "child subreaper".
+///
+///   init MANAGER [ARGUMENTS...]
+///
+/// The manager gets the list of ended processes on file 3: 8 bytes each, the process number and
+/// the status of `waitpid`. The pipe belongs to this process, so nothing is lost while the manager
+/// is away.
+namespace init
+
+@target(os: "linux")
+pub extern service Sys {
+    fn getpid() -> i32 = "getpid";
+    fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
+    fn write2(fd: i32, @ptr data: [i32], n: u64) -> i64 = "write";
+    fn say(fd: i32, text: [u8]) -> i64 = "write";
+    fn pipe2(@ptr mut ends: [i32], flags: i32) -> i32 = "pipe2";
+    fn fcntl(fd: i32, op: i32, ...arg: i64) -> i32 = "fcntl";
+    fn fork() -> i32 = "fork";
+    fn execve(@ptr path: [u8], @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "execve";
+    /// Copies nothing with a count of 0, and answers the address C sees.
+    fn address(@ptr mut to: [u8], @ptr from: [u8], n: u64) -> u64 = "memmove";
+    fn exit(code: i32) = "_exit";
+    fn sigfillset(@ptr mut set: [u64]) -> i32 = "sigfillset";
+    fn sigprocmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "sigprocmask";
+    fn sigtimedwait(@ptr set: [u64], info: u64, @ptr limit: [i64]) -> i32 = "sigtimedwait";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn prctl(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
+    fn clock(id: i32, @ptr mut t: [i64]) -> i32 = "clock_gettime";
+    fn dup2(from: i32, to: i32) -> i32 = "dup2";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+priv const SIGCHLD: i32 = 17
+priv const SIG_BLOCK: i32 = 0
+priv const SIG_SETMASK: i32 = 2
+priv const O_CLOEXEC: i32 = 0x80000
+priv const O_NONBLOCK: i32 = 0x800
+priv const F_SETFL: i32 = 4
+priv const F_SETPIPE_SZ: i32 = 1031
+priv const PR_SET_CHILD_SUBREAPER: i32 = 36
+priv const PR_SET_NAME: i32 = 15
+
+/// Milliseconds since the machine started.
+priv fn now() -> i64 needs { Sys } {
+    let t: [i64; 2] = [0, 0]
+    let _ = Sys.clock(1, mut t)
+    t[0].wrapping_mul(1000).wrapping_add(t[1] / 1_000_000)
+}
+
+/// Words for C: the text of all of them, and where each begins.
+priv struct Words { text: std.bytes.Bytes, at: Vec<u64> }
+
+priv fn words(list: Vec<std.bytes.Bytes>) -> Words needs { Sys } {
+    let text = std.bytes.Bytes.new()
+    let starts: Vec<u64> = []
+    for w in list {
+        starts.push(text.len())
+        text.push_bytes(w)
+        text.push_byte(0)
+    }
+    text.push_byte(0)
+    let len = text.len()
+    let base = Sys.address(mut text.slice_mut(0, len), b"\0", 0)
+    let at: Vec<u64> = [base + s for s in starts]
+    at.push(0)
+    Words { text: move text, at: move at }
+}
+
+/// Starts the manager. In the child this never returns.
+priv fn start(path: [u8], argv: Words, envp: Words, ends: [i32; 2], none: [u64; 16]) -> i32 needs { Sys } {
+    let pid = Sys.fork()
+    if pid != 0 { return pid }
+    let _ = Sys.dup2(ends[0], 3)
+    // When the pipe is on 3 already, `dup2` leaves its close-on-exec mark in place.
+    let _ = Sys.fcntl(3, 2, 0)
+    let _ = Sys.sigprocmask(SIG_SETMASK, none, 0)
+    let _ = Sys.execve(path, argv.at.view_of(), envp.at.view_of())
+    let _ = Sys.say(2, "init: the manager does not start\n")
+    Sys.exit(127)
+    0
+}
+
+pub fn main() -> u8 {
+    provide { Sys, std.sys.SystemEnv } { run() }
+}
+
+priv fn run() -> u8 needs { Sys, std.sys.Env } {
+    let args: Vec<std.bytes.Bytes> = []
+    while std.os.arg_bytes(args.len()) is .Some(w) { args.push(w.clone()) }
+    if args.len() == 0 {
+        let _ = Sys.say(2, "usage: init MANAGER [ARGUMENTS...]\n")
+        return 2
+    }
+    let path = args[0].clone()
+    path.push_byte(0)
+    let argv = words(args)
+    let vars: Vec<std.bytes.Bytes> = []
+    for v in std.sys.Env.vars_bytes() {
+        let e = v.key.clone()
+        e.push_byte('=')
+        e.push_bytes(v.value)
+        vars.push(move e)
+    }
+    let envp = words(vars)
+    let first = Sys.getpid() == 1
+    let all: [u64; 16] = [0; 16]
+    let none: [u64; 16] = [0; 16]
+    let _ = Sys.sigfillset(mut all)
+    let _ = Sys.sigprocmask(SIG_BLOCK, all, 0)
+    if !first && Sys.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 { return 1 }
+    // Both ends stay open here, so a new manager continues where the last one stopped reading.
+    let ends: [i32; 2] = [-1, -1]
+    if Sys.pipe2(mut ends, O_CLOEXEC) != 0 && !first { return 1 }
+    let _ = Sys.fcntl(ends[1], F_SETFL, O_NONBLOCK.to_i64())
+    let _ = Sys.fcntl(ends[0], F_SETFL, O_NONBLOCK.to_i64())
+    let _ = Sys.fcntl(ends[1], F_SETPIPE_SZ, 1048576)
+
+    let manager: i32 = start(path, argv, envp, ends, none)
+    let born = now()
+    let quick: i64 = 0
+    let again: i64 = 0
+    loop {
+        // Collect everything that ended.
+        loop {
+            let status: i32 = 0
+            let pid = Sys.waitpid(-1, mut status, 1)
+            if pid <= 0 { break }
+            if pid == manager {
+                manager = -1
+                // Beside another process 1, a manager that ends on purpose ends this too.
+                if !first && (status == 0 || quick >= 20) { return if status == 0 { 0 } else { 1 } }
+                // At once the first times, then every second, so one that can't even start doesn't
+                // eat a processor.
+                quick = if now() < born.wrapping_add(200) { if quick < 1000 { quick.wrapping_add(1) } else { quick } } else { 0 }
+                again = if quick <= 3 { 0 } else { now().wrapping_add(1000) }
+            } else {
+                let record: [i32; 2] = [pid, status]
+                let _ = Sys.write2(ends[1], record, 8)
+            }
+            continue()
+        }
+        if manager <= 0 && now() >= again {
+            manager = start(path, argv, envp, ends, none)
+            born = now()
+            if manager <= 0 { again = now().wrapping_add(1000) }
+        }
+        let limit: [i64; 2] = if manager > 0 { [3600, 0] } else { [0, 200_000_000] }
+        let sig = Sys.sigtimedwait(all, 0, limit)
+        // Everything that isn't about a child is a request to the manager.
+        if sig > 0 && sig != SIGCHLD && manager > 0 { let _ = Sys.kill(manager, sig) }
+        continue()
+    }
+}

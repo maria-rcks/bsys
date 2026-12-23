@@ -1,0 +1,126 @@
+/// `Condition...=` and `Assert...=`.
+namespace bsys
+
+pub fn check_met(c: Check, f: Facts) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    let v = c.value.clone()
+    match c.what {
+        "PathExists" => exists(v)
+        "PathExistsGlob" => glob_exists(v)
+        "PathIsDirectory" => info(v) is .Some(i) && i.is_dir()
+        "PathIsSymbolicLink" => link_info(v) is .Some(i) && i.is_link()
+        "PathIsMountPoint" => is_mount(v)
+        "PathIsReadWrite" => Sys.c_access(cstr(v).view_of(), 2) == 0
+        "DirectoryNotEmpty" => list(v).len() > 0
+        "FileNotEmpty" => info(v) is .Some(i) && i.is_file() && i.size > 0
+        "FileIsExecutable" => info(v) is .Some(i) && i.is_file() && i.mode & 73 != 0
+        "User" => v == f.user || v == "${f.uid}" || v == "@system" && f.uid < 1000
+        "Group" => v == f.group || v == "${f.gid}"
+        "Host" => glob(v, f.host) || v == f.machine
+        "KernelCommandLine" => on_command_line(v)
+        "Virtualization" => virtual_as(v)
+        "Capability" => has_right(v)
+        "KernelVersion" => version_fits(v, f.release)
+        "Architecture" => v == "x86-64" || v == "native"
+        "ControlGroupController" => { let have = fields(read_text("/sys/fs/cgroup/cgroup.controllers") ?? ""); let ok = true; for w in fields(v) { if w != "v2" && !has(have, w) { ok = false } }; ok }
+        "FirstBoot" => (yes_no(v) ?? false) == !exists("/etc/machine-id")
+        "NeedsUpdate" => needs_update(v)
+        "Security" => match v { "selinux" => exists("/sys/fs/selinux/enforce"), "apparmor" => (read_text("/sys/module/apparmor/parameters/enabled") ?? "").starts_with("Y"), "audit" => false, "uefi-secureboot" => false, "tpm2" => exists("/dev/tpmrm0"), _ => false }
+        "ACPower" => true
+        "Memory" | "CPUs" => true
+        "Environment" => env(v[0..at_byte(v, '=')].clone()) is .Some(_)
+        _ => true
+    }
+}
+
+priv fn glob_exists(p: str) -> bool needs { Sys, std.os.Libc } {
+    if !is_glob(p) { return exists(p) }
+    let d = dir_of(p)
+    let b = base_of(p)
+    if is_glob(d) { return false }
+    for n in list(d) { if glob(b, n) { return true } }
+    false
+}
+
+pub fn is_mount(path: str) -> bool needs { Sys, std.os.Libc } {
+    let p = if path.len() > 1 { before(path, "/") ?? path } else { path.clone() }
+    for l in (read_text("/proc/self/mountinfo") ?? "").split("\n") { let f = fields(l); if f.len() > 4 && f[4].replace("\\040", " ") == p { return true } }
+    false
+}
+
+pub fn on_command_line(v: str) -> bool needs { Sys, std.os.Libc } {
+    for w in fields(read_text("/proc/cmdline") ?? "") { if w == v || (!v.contains("=") && w.starts_with("$v=")) { return true } }
+    false
+}
+
+priv fn needs_update(dir: str) -> bool needs { Sys } {
+    let .Some(usr) = info("/usr") else { return false }
+    let .Some(mark) = info("${after(dir, "!") ?? dir}/.updated") else { return true }
+    usr.mtime_ns > mark.mtime_ns
+}
+
+/// What kind of machine this is: "vm", "container" or "none", and which.
+pub fn virtual_kind() -> (str, str) needs { Sys, std.os.Libc } {
+    if exists("/run/.containerenv") { return ("container", "podman") }
+    if exists("/.dockerenv") { return ("container", "docker") }
+    let vendor = (read_text("/sys/class/dmi/id/sys_vendor") ?? "").trim()
+    let product = (read_text("/sys/class/dmi/id/product_name") ?? "").trim()
+    if vendor == "QEMU" || product.contains("KVM") { return ("vm", if exists("/sys/module/kvm_intel") || exists("/dev/kvm") || (read_text("/proc/cpuinfo") ?? "").contains("hypervisor") { "kvm" } else { "qemu" }) }
+    if vendor.contains("VMware") { return ("vm", "vmware") }
+    if vendor.contains("innotek") { return ("vm", "oracle") }
+    if vendor.contains("Microsoft") && product.contains("Virtual") { return ("vm", "microsoft") }
+    if vendor.contains("Amazon") { return ("vm", "amazon") }
+    if (read_text("/proc/cpuinfo") ?? "").contains(" hypervisor") { return ("vm", "vm-other") }
+    ("none", "none")
+}
+
+priv fn virtual_as(v: str) -> bool needs { Sys, std.os.Libc } {
+    let k = virtual_kind()
+    if yes_no(v) is .Some(b) { return b == (k.0 != "none") }
+    v == k.0 || v == k.1 || v == "private-users" && false
+}
+
+priv fn has_right(name: str) -> bool needs { Sys, std.os.Libc } {
+    for l in (read_text("/proc/self/status") ?? "").split("\n") {
+        let .Some(h) = after(l, "CapBnd:") else { continue }
+        let bits: u64 = 0
+        let d: [u8] = h
+        for c in d { if hex(c) is .Some(x) { bits = (bits & 0x0fff_ffff_ffff_ffff) << 4 | x.to_u64() } }
+        return bits & cap_bit(name) != 0
+    }
+    true
+}
+
+/// `>= 5.10`, `< 6`, or a pattern.
+priv fn version_fits(want: str, have: str) -> bool {
+    for w in split_words(want.replace(">= ", ">=").replace("<= ", "<=").replace("> ", ">").replace("< ", "<").replace("= ", "="), false, false) ?? [] {
+        let op = if w.starts_with(">=") || w.starts_with("<=") { 2 } else if w.starts_with("<") || w.starts_with(">") || w.starts_with("=") { 1 } else { 0u64 }
+        if op == 0 { if !glob(w, have) { return false }; continue }
+        let v = w[op..].clone()
+        let c = compare_numbers(have, v)
+        let ok = if w.starts_with(">=") { c >= 0 } else if w.starts_with("<=") { c <= 0 } else if w.starts_with(">") { c > 0 } else if w.starts_with("<") { c < 0 } else { c == 0 }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn compare_numbers(a: str, b: str) -> i32 {
+    let x = a.split(".")
+    let y = b.split(".")
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let p = if i < x.len() { leading(x[i]) } else { 0 }
+        let q = if i < y.len() { leading(y[i]) } else { 0 }
+        if p != q { return if p > q { 1 } else { -1 } }
+    }
+    0
+}
+
+priv fn leading(s: str) -> u64 {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && i < 9 && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    number(s[0..i].clone()) ?? 0
+}
+
+test "kernel versions compare by number" {
+    assert version_fits(">=5.10", "6.12.3-amd64") && !version_fits("< 6.2", "6.12.3") && version_fits("6.*", "6.1")
+}

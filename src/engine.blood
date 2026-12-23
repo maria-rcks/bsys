@@ -1,0 +1,1077 @@
+/// What runs, what should run, and the steps between. Everything here is driven by events: a
+/// request, an ended process, a deadline. Nothing waits.
+namespace bsys
+
+@derive(Copy, Eq)
+pub enum Active { Inactive, Activating, Active, Deactivating, Failed, Reloading }
+
+@derive(Copy, Eq)
+pub enum Sub {
+    Dead, Condition, StartPre, Start, StartPost, Running, Exited, Reload, Stop, StopSigterm, StopSigkill, StopPost, FinalSigterm, FinalSigkill
+    Failed, AutoRestart, Listening, Triggered, Waiting, Elapsed, Live, Mounted
+}
+
+@derive(Copy, Eq)
+pub enum Result { Success, ExitCode, Signal, CoreDump, Timeout, Watchdog, OomKill, StartLimit, Resources, Protocol, Condition, Assert }
+
+@derive(Copy, Eq)
+pub enum Job { Idle, Start, Stop, Restart, Reload }
+
+pub struct Run {
+    loaded: bool = false
+    sub: Sub = .Dead, result: Result = .Success
+    main: i32 = -1, control: i32 = -1, at: u64 = 0
+    job: Job = .Idle, began: bool = false, asked_stop: bool = false, skipped: str = ""
+    /// How the main process ended: 0 not yet, 1 by itself, 2 by a signal, 3 with a core dump.
+    end_kind: i32 = 0, end_code: i32 = 0, last_main: i32 = 0
+    deadline: u64 = 0, watch_at: u64 = 0, ready: bool = false
+    changed: u64 = 0, active_at: u64 = 0, active_end: u64 = 0, inactive_at: u64 = 0, inactive_end: u64 = 0
+    restarts: u64 = 0, starts: Vec<u64> = [], text: str = "", group: str = "", report: i32 = -1, slot: u64 = 18446744073709551615
+    // Sockets, timers and paths
+    fds: Vec<i32> = [], links: u64 = 0, due: u64 = 0, fired: u64 = 0, watched: Vec<u64> = []
+    // The graph: who comes before and after, who needs whom, who can't run beside whom.
+    prev: Vec<u64> = [], next: Vec<u64> = [], req: Vec<u64> = [], want: Vec<u64> = [], needed: Vec<u64> = [], bound: Vec<u64> = [], parts: Vec<u64> = [], foes: Vec<u64> = []
+}
+
+@derive(Copy)
+pub struct Done { id: u64, ok: bool, how: JobEnd }
+
+/// How a job ended, in systemd's words.
+@derive(Copy, Eq)
+pub enum JobEnd { Done, Failed, Dependency, Canceled, Timeout, Skipped, Assert }
+
+pub fn JobEnd.word(s: JobEnd) -> str {
+    match s { .Done => "done", .Failed => "failed", .Dependency => "dependency", .Canceled => "canceled", .Timeout => "timeout", .Skipped => "skipped", .Assert => "assert" }
+}
+
+pub struct Engine {
+    f: Facts, x: Index, g: Groups, run: str
+    ids: Map<str, u64>, u: Vec<Unit>, r: Vec<Run>
+    /// Process number to unit * 2, plus 1 for a control process.
+    pids: Map<u64, u64>
+    queue: Vec<u64>, done: Vec<Done>, killing: Vec<u64>, ep: i32, log: i32, state: i32, slots: u64, sockets_changed: bool, stopping: bool
+}
+
+pub fn Active.word(a: Active) -> str {
+    match a { .Inactive => "inactive", .Activating => "activating", .Active => "active", .Deactivating => "deactivating", .Failed => "failed", .Reloading => "reloading" }
+}
+
+pub fn Sub.active(s: Sub) -> Active {
+    match s {
+        .Dead => .Inactive
+        .Failed => .Failed
+        .Condition | .StartPre | .Start | .StartPost | .AutoRestart => .Activating
+        .Reload => .Reloading
+        .Stop | .StopSigterm | .StopSigkill | .StopPost | .FinalSigterm | .FinalSigkill => .Deactivating
+        _ => .Active
+    }
+}
+
+pub fn Sub.word(s: Sub) -> str {
+    match s {
+        .Dead => "dead", .Condition => "condition", .StartPre => "start-pre", .Start => "start", .StartPost => "start-post", .Running => "running", .Exited => "exited"
+        .Reload => "reload", .Stop => "stop", .StopSigterm => "stop-sigterm", .StopSigkill => "stop-sigkill", .StopPost => "stop-post", .FinalSigterm => "final-sigterm"
+        .FinalSigkill => "final-sigkill", .Failed => "failed", .AutoRestart => "auto-restart", .Listening => "listening", .Triggered => "running", .Waiting => "waiting"
+        .Elapsed => "elapsed", .Live => "active", .Mounted => "mounted"
+    }
+}
+
+pub fn Sub.read(w: str) -> Option<Sub> {
+    for s in ALL_SUBS { if s.word() == w && s != .Triggered { return .Some(s) } }
+    if w == "triggered" { .Some(.Triggered) } else { .None }
+}
+
+const ALL_SUBS: [Sub; 22] = [.Dead, .Condition, .StartPre, .Start, .StartPost, .Running, .Exited, .Reload, .Stop, .StopSigterm, .StopSigkill, .StopPost, .FinalSigterm, .FinalSigkill, .Failed, .AutoRestart, .Listening, .Triggered, .Waiting, .Elapsed, .Live, .Mounted]
+
+pub fn Result.word(r: Result) -> str {
+    match r {
+        .Success => "success", .ExitCode => "exit-code", .Signal => "signal", .CoreDump => "core-dump", .Timeout => "timeout", .Watchdog => "watchdog", .OomKill => "oom-kill"
+        .StartLimit => "start-limit-hit", .Resources => "resources", .Protocol => "protocol", .Condition => "exec-condition", .Assert => "assert"
+    }
+}
+
+pub fn Job.word(j: Job) -> str { match j { .Idle => "", .Start => "start", .Stop => "stop", .Restart => "restart", .Reload => "reload" } }
+
+pub fn Engine.active(e: Engine, i: u64) -> Active { e.r[i].sub.active() }
+
+/// The number of a unit by any of its names. New names get a number at once and are read from the
+/// disk only when they matter.
+pub fn Engine.id(mut e: Engine, name: str) -> u64 needs { Sys, std.os.Libc } {
+    if e.ids.lookup(name) is .Some(i) { return i }
+    let real = real_name(e.x, name)
+    if real != name {
+        let i = e.id(real)
+        e.ids.insert(name.clone(), i)
+        add_new(mut e.u[i].aliases, name)
+        return i
+    }
+    let i = e.u.len()
+    e.u.push(Unit { name: name.clone(), kind: kind_of(name) })
+    e.r.push(Run {})
+    e.ids.insert(name.clone(), i)
+    i
+}
+
+/// Reads the unit's files if that hasn't happened, and ties it into the graph.
+pub fn Engine.ensure(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    if e.r[i].loaded { return }
+    e.r[i].loaded = true
+    let aliases = e.u[i].aliases.clone()
+    let u = load_unit(e.x, e.f, e.u[i].name)
+    u.aliases = move aliases
+    e.u[i] = move u
+    e.tie(i)
+}
+
+fn Engine.tie(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    let u = e.u[i].clone()
+    for n in u.after { let j = e.id(n); e.r[i].prev.push(j); e.r[j].next.push(i) }
+    for n in u.before { let j = e.id(n); e.r[i].next.push(j); e.r[j].prev.push(i) }
+    for n in u.required { let j = e.id(n); e.r[i].req.push(j); e.r[j].needed.push(i) }
+    for n in u.requisite { let j = e.id(n); e.r[i].req.push(j); e.r[j].needed.push(i) }
+    for n in u.binds_to { let j = e.id(n); e.r[i].req.push(j); e.r[j].needed.push(i); e.r[j].bound.push(i) }
+    for n in u.part_of { let j = e.id(n); e.r[j].parts.push(i) }
+    for n in u.wants { let j = e.id(n); e.r[i].want.push(j) }
+    for n in u.upholds { let j = e.id(n); e.r[i].want.push(j) }
+    for n in u.conflicts { let j = e.id(n); e.r[i].foes.push(j); e.r[j].foes.push(i) }
+}
+
+/// Reads all files again. What runs keeps running, with its new settings from the next step on.
+pub fn Engine.reload(mut e: Engine) needs { Sys, std.os.Libc } {
+    e.x = read_index(e.x.paths)
+    for i in 0..e.r.len() {
+        e.r[i].prev.clear(); e.r[i].next.clear(); e.r[i].req.clear(); e.r[i].want.clear(); e.r[i].needed.clear(); e.r[i].bound.clear(); e.r[i].parts.clear(); e.r[i].foes.clear()
+    }
+    let n = e.u.len()
+    for i in 0..n {
+        if !e.r[i].loaded { continue }
+        e.r[i].loaded = false
+        e.ensure(i)
+    }
+}
+
+/// A line in the log about a unit, from the manager itself.
+pub fn Engine.note(mut e: Engine, i: u64, prio: u64, text: str) needs { Sys, std.os.Libc } {
+    if e.log < 0 { return }
+    let line = "\u{1}${prio}bsys 1\u{1f}${e.u[i].name}\u{1f}$text\n"
+    let _ = write(e.log, line)
+}
+
+fn Engine.set(mut e: Engine, i: u64, sub: Sub) needs { Sys, std.os.Libc } {
+    let was = e.r[i].sub.active()
+    e.r[i].sub = sub
+    let is_ = sub.active()
+    if was != is_ {
+        let now = mono()
+        e.r[i].changed = now
+        if is_ == .Active && was != .Reloading { e.r[i].active_at = now }
+        if was == .Active && is_ != .Reloading || was == .Reloading && is_ != .Active { e.r[i].active_end = now }
+        if is_ == .Inactive || is_ == .Failed { e.r[i].inactive_at = now }
+        if was == .Inactive || was == .Failed { e.r[i].inactive_end = now }
+    }
+    e.save(i)
+}
+
+/// Writes a unit's state where the next manager finds it, should this one crash. One small write
+/// into memory, at the unit's own place.
+pub fn Engine.save(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    if e.state < 0 { return }
+    if e.r[i].slot == std.u64.MAX {
+        e.r[i].slot = e.slots
+        e.slots += 1
+    }
+    let r: view Run = e.r[i]
+    let sub = if r.sub == .Triggered { "triggered" } else { r.sub.word() }
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("${e.u[i].name}\n$sub\n${r.result.word()}\n${r.main} ${r.control} ${r.at} ${r.restarts} ${r.end_kind} ${r.end_code} ${r.last_main}\n")
+    b.push_str("${r.changed} ${r.active_at} ${r.active_end} ${r.inactive_at} ${r.inactive_end} ${r.deadline} ${r.due} ${r.fired}\n${r.job.word()} ${r.began} ${r.asked_stop}\n")
+    for fd in r.fds { b.push_str("$fd ") }
+    b.push_byte('\n')
+    b.push_str(r.group)
+    b.push_str("\n${r.watch_at}\n")
+    // The latest starts are enough to go on counting them against the limit.
+    for k in 0..r.starts.len() { if k + 16 >= r.starts.len() { b.push_str("${r.starts[k]} ") } }
+    b.push_str("\n${r.text}\n")
+    b.resize(1024, 0)
+    let _ = try Sys.c_pwrite(e.state, b.view_of(), (r.slot * 1024).to_i64())
+}
+
+// Requests: from a name to a set of jobs.
+
+/// Plans the start of a unit with all it needs. Answers why not, or "".
+pub fn Engine.want_start(mut e: Engine, root: u64) -> str needs { Sys, std.os.Libc } {
+    let set: Vec<u64> = []
+    // 1: only wanted, 2: the root can't do without it.
+    let mark: Map<u64, u64> = Map.new()
+    let todo: Vec<(u64, u64)> = [(root, 2)]
+    while (try todo.pop()).ok() is .Some(next) {
+        let i = next.0
+        let old = mark.lookup(i) ?? 0
+        if old >= next.1 { continue }
+        e.ensure(i)
+        if e.u[i].load != .Loaded {
+            if e.u[i].kind == .Mount || e.u[i].kind == .Slice || e.u[i].kind == .Scope { continue }
+            if next.1 == 2 { return e.why_not(i) }
+            continue
+        }
+        if old == 0 { set.push(i) }
+        mark.insert(i, next.1)
+        for j in e.r[i].req { todo.push((j, next.1)) }
+        for j in e.r[i].want { todo.push((j, 1)) }
+    }
+    e.cut_circles(mut set, mark)
+    // What can't run beside the new ones stops.
+    for i in set.clone() {
+        for j in e.r[i].foes.clone() {
+            if set.contains(j) {
+                // Two that exclude each other were asked for at once: the one that matters less stays off.
+                if (mark.lookup(j) ?? 0) < (mark.lookup(i) ?? 0) { set.retain { k => k != j } }
+                continue
+            }
+            let a = e.active(j)
+            if a == .Active || a == .Activating || a == .Reloading || e.r[j].job == .Start || e.r[j].job == .Restart { e.want_stop(j, .Stop) }
+        }
+    }
+    for i in set {
+        let a = e.active(i)
+        if e.r[i].job == .Start || (a == .Active && e.r[i].job == .Idle) || (a == .Reloading) { continue }
+        if e.r[i].job != .Idle { e.finish(i, .Canceled) }
+        // A start that is already under way, after a crash of the manager or by a restart.
+        let under = a == .Activating && e.r[i].sub != .AutoRestart
+        e.r[i].job = .Start
+        e.r[i].began = under
+        e.queue.push(i)
+    }
+    ""
+}
+
+pub fn Engine.why_not(e: Engine, i: u64) -> str {
+    let n = e.u[i].name.clone()
+    match e.u[i].load {
+        .NotFound => "Unit $n not found."
+        .Masked => "Unit $n is masked."
+        _ => "Unit $n has a bad unit file setting: ${e.u[i].error}."
+    }
+}
+
+priv fn drop_value(mut v: Vec<u64>, x: u64) { v.retain { p => p != x } }
+priv fn keep_recent(mut v: Vec<u64>, now: u64, span_: u64) { v.retain { t => now - t < span_ } }
+
+/// Finds orders that bite their own tail (a after b after a) and leaves out a unit that is only
+/// wanted. When all of them are needed, the last order found is ignored for this start.
+fn Engine.cut_circles(mut e: Engine, mut set: Vec<u64>, mark: Map<u64, u64>) needs { Sys, std.os.Libc } {
+    for _ in 0..64 {
+        // 1 while it is on the path, 2 when it is known to be fine.
+        let color: Map<u64, u64> = Map.new()
+        let in_set: Set<u64> = Set.new()
+        for i in set { let _ = in_set.insert(i) }
+        let circle: Vec<u64> = []
+        for s in set {
+            if color.contains(s) { continue }
+            let path: Vec<(u64, u64)> = [(s, 0)]
+            color.insert(s, 1)
+            while path.len() > 0 && circle.len() == 0 {
+                let top = path.len() - 1
+                let i = path[top].0
+                let k = path[top].1
+                if k >= e.r[i].prev.len() {
+                    color.insert(i, 2)
+                    path.truncate(top)
+                    continue
+                }
+                path[top].1 = k + 1
+                let j = e.r[i].prev[k]
+                if !in_set.contains(j) { continue }
+                let c = color.lookup(j) ?? 0
+                if c == 0 { color.insert(j, 1); path.push((j, 0)) }
+                if c == 1 {
+                    let on = false
+                    for p in path { if p.0 == j { on = true }; if on { circle.push(p.0) } }
+                }
+            }
+            if circle.len() > 0 { break }
+        }
+        if circle.len() == 0 { return }
+        let names = join([e.u[i].name.clone() for i in circle], " -> ")
+        let drop: Option<u64> = .None
+        for i in circle { if (mark.lookup(i) ?? 0) < 2 && e.u[i].kind != .Target { drop = .Some(i) } }
+        if drop is .Some(d) {
+            e.note(d, 3, "Left out of this start, because its order runs in a circle: $names")
+            set.retain { i => i != d }
+        } else {
+            let a = circle[circle.len() - 1]
+            let b = circle[0]
+            e.note(a, 3, "The order runs in a circle: $names. ${e.u[a].name} no longer waits for ${e.u[b].name}, or the other way round.")
+            drop_value(mut e.r[a].prev, b)
+            drop_value(mut e.r[b].next, a)
+            drop_value(mut e.r[b].prev, a)
+            drop_value(mut e.r[a].next, b)
+        }
+    }
+}
+
+/// Plans a stop, or a restart, of a unit and of all that can't be without it.
+pub fn Engine.want_stop(mut e: Engine, root: u64, job: Job) needs { Sys, std.os.Libc } {
+    let seen: Set<u64> = Set.new()
+    let todo: Vec<u64> = [root]
+    while (try todo.pop()).ok() is .Some(i) {
+        if !seen.insert(i) { continue }
+        for j in e.r[i].needed { todo.push(j) }
+        for j in e.r[i].parts { todo.push(j) }
+        let a = e.active(i)
+        if a == .Inactive || a == .Failed {
+            if e.r[i].job == .Start { e.finish(i, .Canceled) }
+            if i != root { continue }
+            if job == .Stop { e.done.push(Done { id: i, ok: true, how: .Done }); continue }
+        }
+        if e.r[i].job != .Idle && e.r[i].job != job { e.finish(i, .Canceled) }
+        e.r[i].asked_stop = true
+        e.r[i].job = job
+        e.r[i].began = a == .Deactivating
+        e.queue.push(i)
+    }
+}
+
+pub fn Engine.want_reload(mut e: Engine, i: u64) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    if e.r[i].sub != .Running || e.u[i].reload.len() == 0 && e.u[i].how != .NotifyReload { return false }
+    e.r[i].job = .Reload
+    e.r[i].began = true
+    e.r[i].deadline = later(e.u[i].start_timeout)
+    if e.u[i].reload.len() == 0 {
+        e.set(i, .Reload)
+        e.r[i].ready = false
+        let _ = send(e.r[i].main, e.u[i].reload_signal)
+    } else { e.go(i, .Reload) }
+    true
+}
+
+pub fn send(pid: i32, sig: i32) -> bool needs { Sys, std.os.Libc } {
+    if pid <= 1 { return false }
+    try { Sys.c_kill(pid, sig)? == 0 } catch { std.os.Errno { .. } => false }
+}
+
+pub fn later(span_: u64) -> u64 needs { Sys } {
+    if span_ >= std.u64.MAX / 2 { 0 } else { mono() + std.num.max(span_, 1) }
+}
+
+/// Works through all jobs that can go on now.
+pub fn Engine.step(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
+    let at: u64 = 0
+    while at < e.queue.len() {
+        let i = e.queue[at]
+        at += 1
+        e.try_job(i)
+        if at > 4096 && at * 2 > e.queue.len() { let rest: Vec<u64> = e.queue.slice(at, e.queue.len()); e.queue = move rest; at = 0 }
+    }
+    e.queue.clear()
+}
+
+fn Engine.try_job(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    let job = e.r[i].job
+    if job == .Idle || e.r[i].began { return }
+    let a = e.active(i)
+    if job == .Start {
+        for p in e.r[i].prev { if e.r[p].job != .Idle && p != i { return } }
+        for n in e.r[i].next { if (e.r[n].job == .Stop || e.r[n].job == .Restart) && n != i { return } }
+        if a == .Active { e.finish(i, .Done); return }
+        if a == .Deactivating { return }
+        for p in e.r[i].req {
+            // What it needs must be there, unless it only has to come up later.
+            if e.r[i].prev.contains(p) && e.active(p) != .Active && e.u[p].load == .Loaded && e.r[p].skipped.len() == 0 && !(e.u[p].how == .Oneshot && e.r[p].result == .Success) {
+                e.finish(i, .Dependency)
+                return
+            }
+        }
+        e.r[i].began = true
+        e.begin(i)
+        return
+    }
+    if job == .Stop || job == .Restart {
+        for n in e.r[i].next { if (e.r[n].job == .Stop || e.r[n].job == .Restart && !e.r[n].began) && n != i && e.active(n) != .Inactive && e.active(n) != .Failed { return } }
+        if a == .Inactive || a == .Failed {
+            if job == .Stop { e.finish(i, .Done) } else { e.again(i) }
+            return
+        }
+        e.r[i].began = true
+        e.end(i)
+    }
+}
+
+/// The second half of a restart.
+fn Engine.again(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    e.r[i].job = .Idle
+    let why = e.want_start(i)
+    if why.len() > 0 { e.finish(i, .Failed) }
+}
+
+/// Ends the job of a unit, tells who waits for it, and lets the neighbours go on.
+pub fn Engine.finish(mut e: Engine, i: u64, how: JobEnd) needs { Sys, std.os.Libc } {
+    let job = e.r[i].job
+    e.r[i].job = .Idle
+    e.r[i].began = false
+    if job == .Idle { return }
+    e.save(i)
+    let ok = how == .Done || how == .Skipped
+    e.done.push(Done { id: i, ok, how })
+    for n in e.r[i].next { if e.r[n].job != .Idle { e.queue.push(n) } }
+    for n in e.r[i].prev { if e.r[n].job != .Idle { e.queue.push(n) } }
+    if job != .Start { return }
+    if how == .Dependency { e.note(i, 4, "Dependency failed for ${e.u[i].description}.") }
+    if !ok {
+        for n in e.r[i].needed.clone() { if e.r[n].job == .Start && !e.r[n].began { e.finish(n, .Dependency) } }
+    }
+}
+
+// Starting
+
+fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    e.r[i].asked_stop = false
+    e.r[i].skipped = ""
+    if e.failed_check(i) is .Some(c) {
+        let text = "${if c.hard { "Assert" } else { "Condition" }}${c.what}=${if c.not { "!" } else { "" }}${c.value}"
+        e.r[i].skipped = text.clone()
+        if c.hard {
+            e.note(i, 4, "Starting of ${e.u[i].description} failed: $text was not met.")
+            if e.r[i].sub == .AutoRestart { e.set(i, .Dead) }
+            e.finish(i, .Assert)
+        } else {
+            e.note(i, 6, "Skipped ${e.u[i].description}, because $text was not met.")
+            if e.r[i].sub == .AutoRestart { e.set(i, .Dead) }
+            e.finish(i, .Skipped)
+        }
+        return
+    }
+    // A unit that starts again and again stops being started.
+    let now = mono()
+    let span_ = e.u[i].limit_span
+    if span_ > 0 && e.u[i].limit_count > 0 && e.u[i].kind != .Target {
+        keep_recent(mut e.r[i].starts, now, span_)
+        if e.r[i].starts.len() >= e.u[i].limit_count {
+            // What it failed with before says more than that it failed often.
+            if e.r[i].result == .Success { e.r[i].result = .StartLimit }
+            e.note(i, 3, "Start request repeated too quickly.")
+            e.fail(i)
+            return
+        }
+        e.r[i].starts.push(now)
+        e.save(i)
+    }
+    e.r[i].result = .Success
+    match e.u[i].kind {
+        .Service => {
+            e.r[i].main = -1
+            e.r[i].control = -1
+            e.r[i].end_kind = 0
+            e.r[i].end_code = 0
+            e.r[i].text = ""
+            e.r[i].ready = false
+            e.r[i].group = e.g.make(e.u[i])
+            e.r[i].deadline = later(e.u[i].start_timeout)
+            let _ = try Sys.c_mkfifo(cstr("${e.run}/log/${e.u[i].name}").view_of(), 384)
+            if e.u[i].start_pre.len() > 0 || e.u[i].how != .Simple { e.note(i, 6, "Starting ${e.u[i].description}...") }
+            e.go(i, .Condition)
+        }
+        .Socket => {
+            let why = e.listen(i)
+            if why.len() > 0 {
+                e.r[i].result = .Resources
+                e.note(i, 3, "Failed to listen on ${e.u[i].description}: $why")
+                e.fail(i)
+                return
+            }
+            e.set(i, .Listening)
+            e.note(i, 6, "Listening on ${e.u[i].description}.")
+            e.finish(i, .Done)
+        }
+        .Timer => {
+            e.set(i, .Waiting)
+            e.arm(i)
+            e.note(i, 6, "Started ${e.u[i].description}.")
+            e.finish(i, .Done)
+        }
+        .Path => {
+            e.set(i, .Waiting)
+            e.finish(i, .Done)
+            e.look(i)
+        }
+        _ => {
+            e.set(i, .Live)
+            if e.u[i].kind == .Target { e.note(i, 6, "Reached target ${e.u[i].description}.") }
+            e.finish(i, .Done)
+        }
+    }
+}
+
+/// The first test before the start that isn't met.
+fn Engine.failed_check(e: Engine, i: u64) -> Option<Check> needs { Sys, std.os.Libc, std.sys.Env } {
+    let any = false
+    let one = false
+    let last: Option<Check> = .None
+    for c in e.u[i].checks {
+        let met = check_met(c, e.f) != c.not
+        if c.any {
+            any = true
+            if met { one = true } else { last = .Some(c.clone()) }
+        } else if !met { return .Some(c.clone()) }
+    }
+    if any && !one { last } else { .None }
+}
+
+/// The commands of a phase.
+fn Engine.command(e: Engine, i: u64, at: u64) -> Option<Command> {
+    let u: view Unit = e.u[i]
+    match e.r[i].sub {
+        .Condition => u.condition.get_cloned(at)
+        .StartPre => u.start_pre.get_cloned(at)
+        .Start => u.start.get_cloned(at)
+        .StartPost => u.start_post.get_cloned(at)
+        .Reload => u.reload.get_cloned(at)
+        .Stop => u.stop.get_cloned(at)
+        .StopPost => u.stop_post.get_cloned(at)
+        _ => .None
+    }
+}
+
+/// Enters a phase and runs its first command, or passes on when it has none.
+fn Engine.go(mut e: Engine, i: u64, sub: Sub) needs { Sys, std.os.Libc, std.sys.Env } {
+    e.r[i].at = 0
+    e.set(i, sub)
+    e.run_next(i)
+}
+
+fn Engine.run_next(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    let sub = e.r[i].sub
+    let .Some(c) = e.command(i, e.r[i].at) else { e.phase_done(i); return }
+    let how = e.u[i].how
+    let first = sub == .Start && how != .Oneshot
+    let ends: [i32; 2] = [-1, -1]
+    if first && how == .Exec { let _ = Sys.c_pipe2(mut ends, O_CLOEXEC | O_NONBLOCK) }
+    let s = e.start_facts(i, sub)
+    s.report = ends[1]
+    let pid = spawn(e.u[i], c, s)
+    close(ends[1])
+    if pid < 0 {
+        close(ends[0])
+        e.note(i, 3, "Can't make a process for ${c.path} (error ${0 - pid})")
+        if e.r[i].result == .Success { e.r[i].result = .Resources }
+        if sub == .Stop || sub == .StopPost { e.phase_done(i) } else { e.kill_phase(i, .StopSigterm) }
+        return
+    }
+    let is_main = sub == .Start && how != .Forking
+    e.pids.insert(pid.to_u64(), i * 2 + (if is_main { 0 } else { 1 }))
+    if is_main { e.r[i].main = pid; e.r[i].last_main = pid } else { e.r[i].control = pid }
+    e.save(i)
+    if !first { return }
+    if how == .Exec {
+        e.r[i].report = ends[0]
+        watch(e.ep, ends[0], 5, i)
+    } else if how == .Simple || how == .Idle || how == .Dbus { e.go(i, .StartPost) }
+}
+
+fn Engine.start_facts(e: Engine, i: u64, sub: Sub) -> Start {
+    let vars: Vec<str> = []
+    if e.r[i].main > 0 { vars.push("MAINPID=${e.r[i].main}") }
+    if sub == .Stop || sub == .StopPost {
+        vars.push("SERVICE_RESULT=${e.r[i].result.word()}")
+        if e.r[i].end_kind == 1 { vars.push("EXIT_CODE=exited"); vars.push("EXIT_STATUS=${e.r[i].end_code}") }
+        if e.r[i].end_kind == 2 { vars.push("EXIT_CODE=killed"); vars.push("EXIT_STATUS=${signal_name(e.r[i].end_code)}") }
+        if e.r[i].end_kind == 3 { vars.push("EXIT_CODE=dumped"); vars.push("EXIT_STATUS=${signal_name(e.r[i].end_code)}") }
+    }
+    let fds: Vec<i32> = []
+    let names: Vec<str> = []
+    if sub == .Start {
+        for j in 0..e.u.len() {
+            if e.u[j].kind != .Socket || e.r[j].fds.len() == 0 || e.u[j].accept { continue }
+            if e.u[j].socket_service != e.u[i].name && !has(e.u[i].sockets, e.u[j].name) { continue }
+            for fd in e.r[j].fds { fds.push(fd); names.push(e.u[j].fd_name.clone()) }
+        }
+    }
+    Start {
+        group: e.r[i].group.clone(), fifo: "${e.run}/log/${e.u[i].name}", run: e.run.clone(), notify: "${e.run}/notify", sockets: move fds, socket_names: move names, vars: move vars
+        facts_run: e.f.run_dir.clone(), facts_state: e.f.state_dir.clone(), facts_cache: e.f.cache_dir.clone(), facts_log: e.f.log_dir.clone(), facts_conf: e.f.conf_dir.clone()
+        report: -1, link: -1, boot: e.f.boot.clone()
+    }
+}
+
+fn Engine.phase_done(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    match e.r[i].sub {
+        .Condition => e.go(i, .StartPre)
+        .StartPre => e.go(i, .Start)
+        .Start => e.go(i, .StartPost)
+        .StartPost => e.running(i)
+        .Reload => {
+            e.set(i, .Running)
+            e.r[i].deadline = 0
+            e.finish(i, .Done)
+        }
+        .Stop => e.kill_phase(i, .StopSigterm)
+        .StopPost => e.kill_phase(i, .FinalSigterm)
+        _ => ()
+    }
+}
+
+fn Engine.running(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    let u: view Unit = e.u[i]
+    let alive = e.r[i].main > 0 || (u.how == .Forking && e.r[i].end_kind == 0 && group_busy(e.r[i].group))
+    let remain = u.remain
+    let oneshot = u.how == .Oneshot
+    let what = u.description.clone()
+    let run_max = u.run_max
+    let dog = u.watchdog
+    if e.r[i].result == .Success { e.note(i, 6, if oneshot { "Finished $what." } else { "Started $what." }) }
+    if alive {
+        e.r[i].deadline = later(run_max)
+        if dog > 0 { e.r[i].watch_at = later(dog) }
+        e.set(i, .Running)
+        e.finish(i, .Done)
+    } else if remain && e.r[i].result == .Success {
+        e.r[i].deadline = 0
+        e.set(i, .Exited)
+        e.finish(i, .Done)
+    } else {
+        e.finish(i, if e.r[i].result == .Success { .Done } else { .Failed })
+        e.r[i].deadline = later(e.u[i].stop_timeout)
+        e.go(i, .Stop)
+    }
+}
+
+// Stopping
+
+fn Engine.end(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    e.r[i].asked_stop = true
+    match e.u[i].kind {
+        .Service => {
+            let sub = e.r[i].sub
+            if sub == .AutoRestart { e.dead(i); return }
+            e.note(i, 6, "Stopping ${e.u[i].description}...")
+            e.r[i].deadline = later(e.u[i].stop_timeout)
+            if sub == .Running || sub == .Exited || sub == .Reload { e.go(i, .Stop) } else { e.kill_phase(i, .StopSigterm) }
+        }
+        .Socket => { e.unlisten(i); e.set(i, .Dead); e.note(i, 6, "Closed ${e.u[i].description}."); e.settled(i) }
+        _ => {
+            e.r[i].due = 0
+            e.set(i, .Dead)
+            if e.u[i].kind == .Target { e.note(i, 6, "Stopped target ${e.u[i].description}.") }
+            e.settled(i)
+        }
+    }
+}
+
+/// Sends the signals of a phase and waits for the group to be empty.
+fn Engine.kill_phase(mut e: Engine, i: u64, sub: Sub) needs { Sys, std.os.Libc, std.sys.Env } {
+    let mode = e.u[i].kill_mode
+    let hard = sub == .StopSigkill || sub == .FinalSigkill
+    let sig = if hard { e.u[i].final_signal } else { e.u[i].kill_signal }
+    e.set(i, sub)
+    let left = e.members(i)
+    let main = e.r[i].main
+    let control = e.r[i].control
+    let sent = false
+    for p in left {
+        let own = p == main || p == control
+        let hit = match mode { .Group => true, .Mixed => own || hard, .Process => own, .None => false }
+        // What is left in a mixed group once the main process is gone gets the last signal.
+        let use_ = if mode == .Mixed && !own { e.u[i].final_signal } else { sig }
+        if hit || (mode == .Mixed && main < 0) {
+            if send(p, use_) { sent = true }
+            if !hard { let _ = send(p, 18); if e.u[i].send_hup { let _ = send(p, 1) } }
+        }
+    }
+    if hard && mode == .Group && e.r[i].group.len() > 0 && sig == 9 { let _ = poke("${e.r[i].group}/cgroup.kill", "1") }
+    if !sent || !e.still(i) { e.killed(i); return }
+    e.r[i].deadline = later(e.u[i].stop_timeout)
+    if !e.killing.contains(i) { e.killing.push(i) }
+}
+
+/// The processes of a unit that this phase may touch.
+fn Engine.members(e: Engine, i: u64) -> Vec<i32> needs { Sys, std.os.Libc } {
+    let all = group_pids(e.r[i].group)
+    if e.r[i].main > 0 && !all.contains(e.r[i].main) { all.push(e.r[i].main) }
+    if e.r[i].control > 0 && !all.contains(e.r[i].control) { all.push(e.r[i].control) }
+    all
+}
+
+/// Whether the phase still waits for a process.
+fn Engine.still(e: Engine, i: u64) -> bool needs { Sys, std.os.Libc } {
+    if e.r[i].main > 0 || e.r[i].control > 0 { return true }
+    match e.u[i].kill_mode { .Group | .Mixed => group_busy(e.r[i].group), _ => false }
+}
+
+fn Engine.killed(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    e.killing.retain { k => k != i }
+    match e.r[i].sub {
+        .StopSigterm | .StopSigkill => { e.r[i].deadline = later(e.u[i].stop_timeout); e.go(i, .StopPost) }
+        .FinalSigterm | .FinalSigkill => e.dead(i)
+        _ => ()
+    }
+}
+
+/// Looks again at the units that wait for processes to go.
+pub fn Engine.look_at_killing(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
+    for i in e.killing.clone() {
+        if e.still(i) {
+            // Only the main process got the first signal; the others follow once it is gone.
+            if e.u[i].kill_mode == .Mixed && e.r[i].main < 0 && e.r[i].control < 0 {
+                for p in group_pids(e.r[i].group) { let _ = send(p, e.u[i].final_signal) }
+            }
+            continue
+        }
+        e.killed(i)
+    }
+}
+
+/// Everything of the service is gone. What now?
+fn Engine.dead(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    e.killing.retain { k => k != i }
+    e.r[i].deadline = 0
+    e.r[i].watch_at = 0
+    e.r[i].main = -1
+    e.r[i].control = -1
+    if e.r[i].report >= 0 { close(e.r[i].report); e.r[i].report = -1 }
+    group_remove(e.r[i].group)
+    if !e.u[i].keep_run_dir { for d in e.u[i].folders { if d.kind == "Runtime" { remove_tree("${e.f.run_dir}/${d.name}") } } }
+    if e.u[i].private_tmp && e.f.system { for t in ["/tmp", "/var/tmp"] { remove_tree(private_folder(t, e.u[i].name, "${e.f.boot}${e.run}")) } }
+    let good = e.r[i].result == .Success || e.r[i].result == .Condition
+    let what = e.u[i].description.clone()
+    if e.r[i].asked_stop && good { e.note(i, 6, "Stopped $what.") }
+    else if !good { e.note(i, 4, "Failed with result '${e.r[i].result.word()}'.") }
+    else if e.u[i].how != .Oneshot { e.note(i, 6, "Deactivated successfully.") }
+    if !e.r[i].asked_stop && !e.stopping && e.wants_again(i) {
+        if e.r[i].job == .Start { e.finish(i, .Failed) }
+        e.set(i, .AutoRestart)
+        e.r[i].deadline = later(e.u[i].again_after)
+        e.save(i)
+        return
+    }
+    if good { e.set(i, .Dead); e.settled(i) } else { e.fail(i) }
+}
+
+fn Engine.wants_again(e: Engine, i: u64) -> bool {
+    let r: view Run = e.r[i]
+    let u: view Unit = e.u[i]
+    if r.result == .StartLimit || r.result == .Condition || r.result == .Assert { return false }
+    if r.end_kind > 0 && listed(u.never_again, r.end_kind, r.end_code) { return false }
+    if r.end_kind > 0 && listed(u.force_again, r.end_kind, r.end_code) { return true }
+    match u.again {
+        .No => false
+        .Always => true
+        .OnSuccess => r.result == .Success
+        .OnFailure => r.result != .Success
+        .OnAbnormal => r.result != .Success && r.result != .ExitCode
+        .OnAbort => r.result == .Signal || r.result == .CoreDump
+        .OnWatchdog => r.result == .Watchdog
+    }
+}
+
+/// Whether an exit status is in a list such as `1 6 SIGKILL`.
+priv fn listed(list: Vec<str>, kind: i32, code: i32) -> bool {
+    for w in list {
+        if kind == 1 && number(w) == .Some(code.to_u64()) { return true }
+        if kind >= 2 && signal_of(w) == .Some(code) && number(w) is .None { return true }
+    }
+    false
+}
+
+fn Engine.fail(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    e.set(i, .Failed)
+    for n in e.u[i].on_failure.clone() { let j = e.id(n); let _ = e.want_start(j) }
+    e.settled(i)
+}
+
+/// A unit came to rest: its job ends, and those bound to it follow.
+fn Engine.settled(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    let job = e.r[i].job
+    let bad = e.r[i].sub == .Failed
+    match job {
+        .Restart => e.again(i)
+        .Start => if e.r[i].began { e.finish(i, if bad { .Failed } else { .Done }) } else { e.queue.push(i) }
+        .Idle => ()
+        _ => e.finish(i, .Done)
+    }
+    if !bad && job == .Idle { for n in e.u[i].on_success.clone() { let j = e.id(n); let _ = e.want_start(j) } }
+    for n in e.r[i].bound.clone() { let a = e.active(n); if a == .Active || a == .Activating { e.want_stop(n, .Stop) } }
+    for n in e.r[i].next { if e.r[n].job != .Idle { e.queue.push(n) } }
+    for n in e.r[i].prev { if e.r[n].job != .Idle { e.queue.push(n) } }
+    // A socket listens for itself again once its service is gone.
+    if e.u[i].kind != .Service { return }
+    for j in 0..e.u.len() {
+        if e.r[j].sub != .Triggered || e.u[j].socket_service != e.u[i].name { continue }
+        if e.r[i].sub == .Failed && e.r[i].starts.len() >= e.u[i].limit_count && e.u[i].limit_count > 0 {
+            e.unlisten(j)
+            e.note(j, 3, "Its service starts too often, so it no longer listens.")
+            e.r[j].result = .StartLimit
+            e.set(j, .Failed)
+        } else {
+            e.set(j, .Listening)
+            for fd in e.r[j].fds { watch(e.ep, fd, 4, j) }
+        }
+    }
+}
+
+// Events
+
+/// A process ended. `status` is what `waitpid` said.
+pub fn Engine.ended(mut e: Engine, pid: i32, status: i32) needs { Sys, std.os.Libc, std.sys.Env } {
+    let key = pid.to_u64()
+    let .Some(v) = e.pids.remove(key) else {
+        // A stray process of some unit. Services without a known main process end with their last one.
+        for i in 0..e.r.len() { if e.r[i].sub == .Running && e.r[i].main < 0 && !group_busy(e.r[i].group) { e.r[i].end_kind = 1; e.after_main(i) } }
+        return
+    }
+    let i = v / 2
+    let sig = status & 0x7f
+    let kind = if sig == 0 { 1 } else if status & 0x80 != 0 { 3 } else { 2 }
+    let code = if sig == 0 { status >> 8 & 0xff } else { sig }
+    if v % 2 == 1 {
+        e.r[i].control = -1
+        e.control_ended(i, kind, code)
+        return
+    }
+    if e.r[i].main != pid { return }
+    e.r[i].main = -1
+    e.r[i].end_kind = kind
+    e.r[i].end_code = code
+    e.main_ended(i, kind, code)
+}
+
+priv fn verdict(kind: i32, code: i32, ok: Vec<str>, clean: bool) -> Result {
+    if kind == 1 && code == 0 || listed(ok, kind, code) { return .Success }
+    // Asked to go and gone: that is not a failure.
+    if clean && kind == 2 && (code == 1 || code == 2 || code == 13 || code == 15) { return .Success }
+    if kind == 1 { .ExitCode } else if kind == 3 { .CoreDump } else { .Signal }
+}
+
+priv fn told(kind: i32, code: i32) -> str {
+    if kind == 1 { "code=exited, status=$code" } else { "code=${if kind == 3 { "dumped" } else { "killed" }}, signal=${signal_name(code)}" }
+}
+
+fn Engine.main_ended(mut e: Engine, i: u64, kind: i32, code: i32) needs { Sys, std.os.Libc, std.sys.Env } {
+    let how = e.u[i].how
+    let at = e.r[i].at
+    let may_fail = if e.r[i].sub == .Start && e.command(i, at) is .Some(c) { c.may_fail } else if e.u[i].start.get_cloned(0) is .Some(c) { c.may_fail } else { false }
+    let res = if may_fail { Result.Success } else { verdict(kind, code, e.u[i].ok_status, how != .Oneshot) }
+    if res != .Success { e.note(i, 5, "Main process exited, ${told(kind, code)}") }
+    if res != .Success && kind == 2 && code == 9 && oom_killed(e.r[i].group) { res = .OomKill; e.note(i, 4, "It was killed because it used up its memory.") }
+    if e.r[i].result == .Success { e.r[i].result = res }
+    match e.r[i].sub {
+        .Start => {
+            if how == .Oneshot {
+                if res != .Success { e.kill_phase(i, .StopSigterm); return }
+                e.r[i].at = at + 1
+                e.run_next(i)
+                return
+            }
+            // It ended before it said it was ready.
+            if e.r[i].result == .Success { e.r[i].result = .Protocol }
+            e.kill_phase(i, .StopSigterm)
+        }
+        .Running | .Reload => e.after_main(i)
+        .StopSigterm | .StopSigkill | .FinalSigterm | .FinalSigkill => e.look_at_killing()
+        _ => ()
+    }
+}
+
+fn Engine.after_main(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    if e.r[i].control > 0 { let _ = send(e.r[i].control, 15) }
+    if e.r[i].job == .Reload { e.finish(i, .Failed) }
+    if e.u[i].remain && e.r[i].result == .Success { e.r[i].deadline = 0; e.set(i, .Exited); return }
+    e.r[i].deadline = later(e.u[i].stop_timeout)
+    e.go(i, .Stop)
+}
+
+fn Engine.control_ended(mut e: Engine, i: u64, kind: i32, code: i32) needs { Sys, std.os.Libc, std.sys.Env } {
+    let at = e.r[i].at
+    let sub = e.r[i].sub
+    let may_fail = if e.command(i, at) is .Some(c) { c.may_fail } else { true }
+    let res = if may_fail { Result.Success } else { verdict(kind, code, [], false) }
+    if res != .Success && sub != .Condition { e.note(i, 5, "Control process exited, ${told(kind, code)}") }
+    match sub {
+        .Condition => {
+            if kind == 1 && code == 0 { e.r[i].at = at + 1; e.run_next(i); return }
+            if kind == 1 && code < 255 {
+                e.r[i].skipped = "ExecCondition"
+                e.r[i].result = .Condition
+            } else { e.r[i].result = res }
+            e.kill_phase(i, .StopSigterm)
+        }
+        .StartPre | .StartPost | .Start => {
+            if res != .Success { if e.r[i].result == .Success { e.r[i].result = res }; e.kill_phase(i, .StopSigterm); return }
+            if sub == .Start && e.u[i].how == .Forking { e.find_main(i); return }
+            e.r[i].at = at + 1
+            e.run_next(i)
+        }
+        .Reload => {
+            if res != .Success { e.set(i, .Running); e.r[i].deadline = 0; e.finish(i, .Failed); return }
+            e.r[i].at = at + 1
+            e.run_next(i)
+        }
+        .Stop | .StopPost => {
+            if res != .Success && e.r[i].result == .Success { e.r[i].result = res }
+            e.r[i].at = if res == .Success { at + 1 } else { std.u64.MAX }
+            e.run_next(i)
+        }
+        _ => e.look_at_killing()
+    }
+}
+
+/// A forking service: its first process ended, so another one is the main one now.
+pub fn Engine.find_main(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    let pid: i32 = -1
+    if e.u[i].pid_file.len() > 0 {
+        let t = read_text(e.u[i].pid_file) ?? ""
+        let n = number(t.trim()) ?? 0
+        if n > 1 && n < 1 << 30 { pid = n.to_i32() }
+        let inside = group_pids(e.r[i].group)
+        if pid > 0 && e.r[i].group.len() > 0 && !inside.contains(pid) { pid = -1 }
+        if pid < 0 {
+            // The file often comes a moment later. The start's own deadline limits the wait.
+            if e.r[i].group.len() == 0 || inside.len() > 0 { e.r[i].due = mono() + 5000; return }
+            e.r[i].result = .Protocol
+            e.kill_phase(i, .StopSigterm)
+            return
+        }
+    } else {
+        // Without a file: the one process that is left, when there is one.
+        let inside = group_pids(e.r[i].group)
+        if inside.len() == 1 { pid = inside[0] }
+    }
+    e.r[i].due = 0
+    if pid > 0 {
+        e.r[i].main = pid
+        e.r[i].last_main = pid
+        e.pids.insert(pid.to_u64(), i * 2)
+    }
+    e.go(i, .StartPost)
+}
+
+/// A line of `sd_notify` from a process of the unit.
+pub fn Engine.told_by(mut e: Engine, i: u64, pid: i32, text: str) needs { Sys, std.os.Libc, std.sys.Env } {
+    let from = e.u[i].notify_from.clone()
+    if from == "none" || from == "" || (from == "main" && pid != e.r[i].main && e.r[i].main > 0) { return }
+    for l in text.split("\n") {
+        if after(l, "STATUS=") is .Some(s) { e.r[i].text = move s; e.save(i) }
+        if after(l, "MAINPID=") is .Some(s) && number(s) is .Some(n) && n > 1 && n < 1 << 30 && group_pids(e.r[i].group).contains(n.to_i32()) {
+            if e.r[i].main > 0 { let _ = e.pids.remove(e.r[i].main.to_u64()) }
+            e.r[i].main = n.to_i32()
+            e.r[i].last_main = n.to_i32()
+            e.pids.insert(n, i * 2)
+        }
+        if after(l, "EXTEND_TIMEOUT_USEC=") is .Some(s) && number(s) is .Some(n) && e.r[i].deadline > 0 { e.r[i].deadline = std.num.max(e.r[i].deadline, later(n)) }
+        if l == "WATCHDOG=1" && e.u[i].watchdog > 0 { e.r[i].watch_at = later(e.u[i].watchdog); e.save(i) }
+        if l == "WATCHDOG=trigger" { e.r[i].watch_at = 1 }
+        if l == "READY=1" {
+            e.r[i].ready = true
+            if e.r[i].sub == .Start && (e.u[i].how == .Notify || e.u[i].how == .NotifyReload) { e.go(i, .StartPost) }
+            else if e.r[i].sub == .Reload && e.u[i].reload.len() == 0 { e.phase_done(i) }
+        }
+    }
+}
+
+/// The pipe of a `Type=exec` start: closed means the program runs.
+pub fn Engine.reported(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
+    let fd = e.r[i].report
+    if fd < 0 { return }
+    let b: [u8; 8] = [0; 8]
+    let n = read(fd, mut b)
+    close(fd)
+    e.r[i].report = -1
+    if n == 0 && e.r[i].sub == .Start && e.r[i].main > 0 { e.go(i, .StartPost) }
+}
+
+/// When the next deadline of any unit is, or 0.
+pub fn Engine.next_deadline(e: Engine) -> u64 {
+    let best: u64 = 0
+    for r in e.r {
+        for t in [r.deadline, r.due, r.watch_at] { if t > 0 && (best == 0 || t < best) { best = t } }
+    }
+    best
+}
+
+pub fn Engine.deadlines(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
+    let now = mono()
+    for i in 0..e.r.len() {
+        if e.r[i].watch_at > 0 && e.r[i].watch_at <= now && e.r[i].sub == .Running {
+            e.r[i].watch_at = 0
+            e.r[i].result = .Watchdog
+            e.note(i, 3, "It didn't say in time that it is alive.")
+            let _ = send(e.r[i].main, 6)
+            e.r[i].deadline = later(e.u[i].stop_timeout)
+            e.kill_phase(i, .StopSigterm)
+        }
+        if e.r[i].due > 0 && e.r[i].due <= now {
+            e.r[i].due = 0
+            match e.u[i].kind {
+                .Service => if e.r[i].sub == .Start && e.r[i].control < 0 { e.find_main(i) }
+                .Timer => e.elapsed(i)
+                .Path => e.look(i)
+                _ => ()
+            }
+        }
+        if e.r[i].deadline == 0 || e.r[i].deadline > now { continue }
+        e.r[i].deadline = 0
+        match e.r[i].sub {
+            .AutoRestart => {
+                e.r[i].restarts = e.r[i].restarts + 1
+                e.note(i, 6, "Scheduled restart, counter is at ${e.r[i].restarts}.")
+                let why = e.want_start(i)
+                if why.len() > 0 { e.r[i].result = .Resources; e.fail(i) }
+            }
+            .Condition | .StartPre | .Start | .StartPost => {
+                e.note(i, 4, "The start took too long. Stopping it.")
+                e.r[i].result = .Timeout
+                e.kill_phase(i, .StopSigterm)
+            }
+            .Running => {
+                e.r[i].result = .Timeout
+                e.note(i, 4, "It ran as long as RuntimeMaxSec= allows.")
+                e.r[i].deadline = later(e.u[i].stop_timeout)
+                e.go(i, .Stop)
+            }
+            .Reload => { if e.r[i].control > 0 { let _ = send(e.r[i].control, 9) }; e.set(i, .Running); e.finish(i, .Timeout) }
+            .Stop | .StopPost => {
+                if e.r[i].result == .Success { e.r[i].result = .Timeout }
+                e.note(i, 4, "The stop command took too long.")
+                e.kill_phase(i, if e.r[i].sub == .Stop { .StopSigterm } else { .FinalSigterm })
+            }
+            .StopSigterm | .FinalSigterm => {
+                if e.r[i].result == .Success { e.r[i].result = .Timeout }
+                if e.u[i].send_kill {
+                    e.note(i, 4, "It didn't stop in time. Killing it.")
+                    e.kill_phase(i, if e.r[i].sub == .StopSigterm { .StopSigkill } else { .FinalSigkill })
+                } else { e.killed(i) }
+            }
+            .StopSigkill | .FinalSigkill => {
+                e.note(i, 3, "Some of its processes can't be killed. Going on without them.")
+                if e.r[i].main > 0 { let _ = e.pids.remove(e.r[i].main.to_u64()); e.r[i].main = -1 }
+                if e.r[i].control > 0 { let _ = e.pids.remove(e.r[i].control.to_u64()); e.r[i].control = -1 }
+                e.killed(i)
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn oom_killed(group: str) -> bool needs { Sys, std.os.Libc } {
+    if group.len() == 0 { return false }
+    for l in (read_text("$group/memory.events") ?? "").split("\n") { if after(l, "oom_kill ") is .Some(n) { return n != "0" } }
+    false
+}
+
+pub fn remove_tree(path: str) needs { Sys, std.os.Libc } {
+    let .Some(i) = link_info(path) else { return }
+    if i.is_dir() {
+        for n in list(path) { remove_tree("$path/$n") }
+        let _ = Sys.c_rmdir(cstr(path).view_of())
+    } else { let _ = unlink(path) }
+}
+
+/// Tells the kernel to wake the manager when `fd` can be read. `kind` and `id` come back with it.
+pub fn watch(ep: i32, fd: i32, kind: u32, id: u64) needs { Sys } {
+    let ev: [u32; 3] = [1, (id & 0xffff_ffff).to_u32(), kind]
+    if Sys.c_epoll_ctl(ep, 1, fd, ev) != 0 { let _ = Sys.c_epoll_ctl(ep, 3, fd, ev) }
+}
+
+pub fn unwatch(ep: i32, fd: i32) needs { Sys } {
+    let ev: [u32; 3] = [0, 0, 0]
+    let _ = Sys.c_epoll_ctl(ep, 2, fd, ev)
+}

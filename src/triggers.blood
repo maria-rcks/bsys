@@ -1,0 +1,324 @@
+/// Sockets, timers and paths: units that start others.
+namespace bsys
+
+/// Opens all sockets of a unit. Answers why not, or "".
+fn Engine.listen(mut e: Engine, i: u64) -> str needs { Sys, std.os.Libc, std.sys.Env } {
+    let u = e.u[i].clone()
+    let fds: Vec<i32> = []
+    let why = ""
+    for l in u.listen {
+        let fd = open_listener(u, l)
+        if fd < 0 {
+            why = "${l.address} (error ${0 - fd})"
+            break
+        }
+        fds.push(fd)
+    }
+    if why.len() > 0 { for fd in fds { close(fd) }; return why }
+    for fd in fds { watch(e.ep, fd, 4, i) }
+    e.r[i].fds = move fds
+    e.sockets_changed = true
+    ""
+}
+
+fn Engine.unlisten(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    for fd in e.r[i].fds { unwatch(e.ep, fd); close(fd) }
+    e.r[i].fds.clear()
+    e.sockets_changed = true
+    if !e.u[i].remove_on_stop { return }
+    for l in e.u[i].listen { if l.address.starts_with("/") { let _ = unlink(l.address) } }
+}
+
+/// `80`, `1.2.3.4:80`, `[::1]:80`, `/run/x`, `@abstract`.
+priv fn open_listener(u: Unit, l: Listen) -> i32 needs { Sys, std.os.Libc } {
+    if l.kind == "FIFO" {
+        let _ = mkdirs(dir_of(l.address), u.dir_mode)
+        let _ = try Sys.c_mkfifo(cstr(l.address).view_of(), u.socket_mode)
+        own_socket(u, l.address)
+        return open(l.address, O_RDWR | O_NONBLOCK, 0)
+    }
+    let kind: i32 = match l.kind { "Datagram" => 2, "SequentialPacket" => 5, _ => 1 }
+    if l.kind == "Netlink" { return open_netlink(l.address) }
+    let unix = l.address.starts_with("/") || l.address.starts_with("@")
+    let a = if unix { unix_address(l.address) } else { inet_address(l.address) ?? return -22 }
+    if unix && a.len() > 110 { return -36 }
+    let family: i32 = if unix { 1 } else { std.bytes.load_u16_le(a.view_of(), 0).to_i32() }
+    let fd: i32 = try { Sys.c_socket(family, kind | O_CLOEXEC | O_NONBLOCK, 0)? } catch { std.os.Errno { code } => 0 - code }
+    if fd < 0 { return fd }
+    let on: [i32; 1] = [1]
+    let off: [i32; 1] = [0]
+    let _ = Sys.c_setsockopt(fd, 1, 2, on, 4)
+    if u.reuse_port { let _ = Sys.c_setsockopt(fd, 1, 15, on, 4) }
+    if u.free_bind { let _ = Sys.c_setsockopt(fd, 0, 15, on, 4) }
+    if u.keep_alive { let _ = Sys.c_setsockopt(fd, 1, 9, on, 4) }
+    if u.no_delay { let _ = Sys.c_setsockopt(fd, 6, 1, on, 4) }
+    if u.pass_cred { let _ = Sys.c_setsockopt(fd, 1, 16, on, 4) }
+    if u.recv_buffer > 0 { let v: [i32; 1] = [std.num.min(u.recv_buffer, 1 << 30).to_i32()]; if Sys.c_setsockopt(fd, 1, 33, v, 4) != 0 { let _ = Sys.c_setsockopt(fd, 1, 8, v, 4) } }
+    if u.send_buffer > 0 { let v: [i32; 1] = [std.num.min(u.send_buffer, 1 << 30).to_i32()]; if Sys.c_setsockopt(fd, 1, 32, v, 4) != 0 { let _ = Sys.c_setsockopt(fd, 1, 7, v, 4) } }
+    if family == 10 { let _ = Sys.c_setsockopt(fd, 41, 26, if u.v6_only == "ipv6-only" { on } else { off }, 4) }
+    let mask: u32 = 0
+    if l.address.starts_with("/") {
+        let _ = mkdirs(dir_of(l.address), u.dir_mode)
+        // A socket that an earlier start left behind. Anything else in its place stays.
+        if link_info(l.address) is .Some(f) && f.mode & 0xf000 == 0xc000 { let _ = unlink(l.address) }
+        mask = Sys.c_umask(0x1ff & ~u.socket_mode)
+    }
+    let r: i32 = try { Sys.c_bind(fd, a.view_of(), a.len().to_u32())? } catch { std.os.Errno { code } => 0 - code }
+    if l.address.starts_with("/") { let _ = Sys.c_umask(mask); own_socket(u, l.address) }
+    if r == 0 && kind != 2 { r = try { Sys.c_listen(fd, u.backlog)? } catch { std.os.Errno { code } => 0 - code } }
+    if r != 0 { close(fd); return r }
+    for s in u.socket_links { let _ = mkdirs(dir_of(s), 493); if link_info(s) is .Some(f) && f.is_link() { let _ = unlink(s) }; let _ = symlink(l.address, s) }
+    fd
+}
+
+priv fn own_socket(u: Unit, path: str) needs { Sys, std.os.Libc } {
+    if u.socket_user.len() == 0 && u.socket_group.len() == 0 { return }
+    let user = find_user(if u.socket_user.len() > 0 { u.socket_user } else { "0" })
+    let uid: u32 = if user is .Some(w) { w.uid } else { 0 }
+    let gid: u32 = if user is .Some(w) { w.gid } else { 0 }
+    if u.socket_group.len() > 0 { gid = find_group(u.socket_group) ?? gid }
+    let _ = Sys.c_chown(cstr(path).view_of(), uid, gid)
+}
+
+/// `kobject-uevent 1`, `route 1361`, `audit 1`: a kernel message channel and its groups.
+priv fn open_netlink(address: str) -> i32 needs { Sys, std.os.Libc } {
+    let f = fields(address)
+    if f.len() == 0 { return -22 }
+    let proto: i32 = match f[0] { "route" => 0, "audit" => 9, "kobject-uevent" => 15, _ => return -22 }
+    let groups = if f.len() > 1 { number(f[1]) ?? 0 } else { 0 }
+    let fd: i32 = try { Sys.c_socket(16, 3 | O_CLOEXEC | O_NONBLOCK, proto)? } catch { std.os.Errno { code } => 0 - code }
+    if fd < 0 { return fd }
+    let a = std.bytes.Bytes.new()
+    a.push_u16_le(16)
+    a.push_u16_le(0)
+    a.push_u32_le(0)
+    a.push_u32_le(groups.to_u32())
+    let r: i32 = try { Sys.c_bind(fd, a.view_of(), 12)? } catch { std.os.Errno { code } => 0 - code }
+    if r != 0 { close(fd); return r }
+    fd
+}
+
+pub fn inet_address(text: str) -> Option<std.bytes.Bytes> {
+    let a = std.bytes.Bytes.new()
+    if number(text) is .Some(p) {
+        // Only a port: every address, of both kinds.
+        if p > 65535 { return .None }
+        a.push_u16_le(10)
+        a.push_u16_be(p.to_u16())
+        for _ in 0..6 { a.push_u32_le(0) }
+        return .Some(a)
+    }
+    let colon = last_byte(text, ':') ?? return .None
+    let port = number(text[colon + 1..].clone()) ?? return .None
+    if port > 65535 { return .None }
+    let host = text[0..colon].clone()
+    if after(host, "[") is .Some(h) && before(h, "]") is .Some(six) {
+        let parts = read_v6(six) ?? return .None
+        a.push_u16_le(10)
+        a.push_u16_be(port.to_u16())
+        a.push_u32_le(0)
+        for p in parts { a.push_u16_be(p) }
+        a.push_u32_le(0)
+        return .Some(a)
+    }
+    let v4 = read_v4(host) ?? return .None
+    a.push_u16_le(2)
+    a.push_u16_be(port.to_u16())
+    a.push_u32_be(v4)
+    a.push_u64_le(0)
+    .Some(a)
+}
+
+pub fn read_v4(s: str) -> Option<u32> {
+    let p = s.split(".")
+    if p.len() != 4 { return .None }
+    let n: u32 = 0
+    for x in p {
+        let v = number(x) ?? return .None
+        if v > 255 { return .None }
+        n = (n & 0xff_ffff) << 8 | v.to_u32()
+    }
+    .Some(n)
+}
+
+pub fn read_v6(s: str) -> Option<Vec<u16>> {
+    let halves = s.split("::")
+    if halves.len() > 2 { return .None }
+    let head = words16(halves[0]) ?? return .None
+    if halves.len() == 1 { return if head.len() == 8 { .Some(head) } else { .None } }
+    let tail = words16(halves[1]) ?? return .None
+    if head.len() + tail.len() > 7 { return .None }
+    let gap = 8 - head.len() - tail.len()
+    for _ in 0..gap { head.push(0) }
+    head.append_move(move tail)
+    .Some(head)
+}
+
+priv fn words16(s: str) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    if s.len() == 0 { return .Some(out) }
+    for w in s.split(":") {
+        if w.contains(".") {
+            let v = read_v4(w) ?? return .None
+            out.push((v >> 16).to_u16())
+            out.push((v & 0xffff).to_u16())
+            continue
+        }
+        if w.len() == 0 || w.len() > 4 { return .None }
+        let v: u32 = 0
+        let b: [u8] = w
+        for c in b { v = v * 16 + (hex(c) ?? return .None) }
+        out.push(v.to_u16())
+    }
+    .Some(out)
+}
+
+/// Somebody knocks: the service starts, or with `Accept=yes` one instance for this connection.
+pub fn Engine.knock(mut e: Engine, i: u64, fd: i32) needs { Sys, std.os.Libc, std.sys.Env } {
+    if e.r[i].sub != .Listening || !e.r[i].fds.contains(fd) && e.r[i].fds.len() == 0 { return }
+    if !e.u[i].accept {
+        for f in e.r[i].fds { unwatch(e.ep, f) }
+        e.set(i, .Triggered)
+        let j = e.id(e.u[i].socket_service.clone())
+        e.r[i].fired = mono()
+        let why = if e.stopping { "the machine is stopping" } else { e.want_start(j) }
+        if why.len() > 0 {
+            e.note(i, 3, "Can't start its service: $why")
+            e.unlisten(i)
+            e.r[i].result = .Resources
+            e.set(i, .Failed)
+        }
+        return
+    }
+    for l in e.r[i].fds.clone() {
+        let link: i32 = try { Sys.c_accept(l, 0, 0, O_CLOEXEC)? } catch { std.os.Errno { code } => 0 - code }
+        if link < 0 { continue }
+        let busy: u64 = 0
+        let stem = prefix_of(e.u[i].socket_service)
+        for k in 0..e.u.len() { if e.u[k].kind == .Service && e.u[k].name.starts_with("$stem@") && e.active(k) == .Active { busy += 1 } }
+        if busy >= e.u[i].max_connections { e.note(i, 4, "Too many connections, so one was refused."); close(link); continue }
+        e.r[i].links = e.r[i].links + 1
+        e.connect(i, "$stem@${e.r[i].links}-${Sys.c_getpid()}.service", link)
+        close(link)
+    }
+}
+
+fn Engine.connect(mut e: Engine, i: u64, name: str, link: i32) needs { Sys, std.os.Libc, std.sys.Env } {
+    let j = e.id(name)
+    e.ensure(j)
+    if e.u[j].load != .Loaded || e.u[j].start.len() == 0 { e.note(i, 3, e.why_not(j)); return }
+    let _ = try Sys.c_mkfifo(cstr("${e.run}/log/$name").view_of(), 384)
+    e.r[j].group = e.g.make(e.u[j])
+    e.set(j, .Start)
+    let s = e.start_facts(j, .Start)
+    s.link = link
+    let pid = spawn(e.u[j], e.u[j].start[0].clone(), s)
+    if pid < 0 { e.r[j].result = .Resources; e.set(j, .Failed); return }
+    e.r[j].main = pid
+    e.r[j].last_main = pid
+    e.pids.insert(pid.to_u64(), j * 2)
+    e.set(j, .Running)
+}
+
+// Timers. The next moment is kept in `due`, on the clock that nobody can set.
+
+/// Works out when a timer goes off next.
+pub fn Engine.arm(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    let j = e.id(e.u[i].timer_unit.clone())
+    let now = mono()
+    let real = wall()
+    let best: u64 = 0
+    let started = e.r[i].active_at
+    for r in e.u[i].rules {
+        let at: u64 = match r.base {
+            "OnBootSec" | "OnStartupSec" => if e.r[i].fired > 0 { 0 } else { std.num.max(r.span, 1) }
+            "OnActiveSec" => if e.r[i].fired > 0 { 0 } else { started + r.span }
+            "OnUnitActiveSec" => { let a = std.num.max(e.r[j].inactive_end, e.r[j].active_at); if a > 0 { a + r.span } else if e.r[i].fired > 0 { e.r[i].fired + r.span } else { 0 } }
+            "OnUnitInactiveSec" => if e.r[j].inactive_at > 0 && e.active(j) != .Active && e.active(j) != .Activating { e.r[j].inactive_at + r.span } else { 0 }
+            _ => {
+                let .Some(c) = read_calendar(r.calendar) else {
+                    e.note(i, 4, "OnCalendar=${r.calendar} is not understood.")
+                    continue
+                }
+                let from = real / SEC
+                // A persistent timer makes up for what it missed while the machine was off.
+                if e.u[i].persistent && e.r[i].fired == 0 {
+                    let last = if info(stamp_of(e.f, e.u[i].name)) is .Some(s) { s.mtime_ns / NSEC } else { 0 }
+                    if last > 0 && last < from { from = last }
+                }
+                let .Some(t) = c.next(from) else { continue }
+                let t_us = t * SEC
+                if t_us <= real { now + 1 } else { now + (t_us - real) }
+            }
+        }
+        if at == 0 { continue }
+        if best == 0 || at < best { best = at }
+    }
+    if best == 0 { e.r[i].due = 0; e.set(i, .Elapsed); return }
+    if e.u[i].random_delay > 0 { best += e.random(i) % e.u[i].random_delay }
+    e.r[i].due = std.num.max(best, now + 1)
+    e.set(i, .Waiting)
+}
+
+/// The same number for a timer on one machine every time, different between machines.
+fn Engine.random(e: Engine, i: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    let s = "${e.f.machine}${e.u[i].name}"
+    let b: [u8] = s
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+priv fn stamp_of(f: Facts, name: str) -> str { "${f.state_dir}/systemd/timers/stamp-$name" }
+
+fn Engine.elapsed(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    if e.r[i].sub != .Waiting || e.stopping { return }
+    e.r[i].fired = mono()
+    if e.u[i].persistent {
+        let p = stamp_of(e.f, e.u[i].name)
+        let _ = mkdirs(dir_of(p), 493)
+        let _ = replace_file(p, "", 420, false)
+    }
+    let j = e.id(e.u[i].timer_unit.clone())
+    let why = e.want_start(j)
+    if why.len() > 0 { e.note(i, 3, "Can't start what it is for: $why") }
+    e.arm(i)
+}
+
+/// The clock was set: calendar times are worked out again.
+pub fn Engine.clock_changed(mut e: Engine) needs { Sys, std.os.Libc } {
+    for i in 0..e.u.len() { if e.u[i].kind == .Timer && e.r[i].sub == .Waiting { e.arm(i) } }
+}
+
+/// Paths are looked at twice a second while they wait. The kernel's file events come later.
+pub fn Engine.look(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    if e.r[i].sub != .Waiting || e.stopping { return }
+    e.r[i].due = mono() + 500_000
+    let j = e.id(e.u[i].timer_unit.clone())
+    let hit = false
+    let marks: Vec<u64> = []
+    for w in e.u[i].watches {
+        if e.u[i].make_dir { let _ = mkdirs(w.address, 493) }
+        let now = info(w.address)
+        match w.kind {
+            "PathExists" => if now is .Some(_) { hit = true }
+            "PathExistsGlob" => if glob_exists(w.address) { hit = true }
+            "DirectoryNotEmpty" => if list(w.address).len() > 0 { hit = true }
+            _ => marks.push(if now is .Some(s) { s.mtime_ns ^ s.size ^ s.ino } else { 0 })
+        }
+    }
+    let old = e.r[i].watched.clone()
+    if old.len() == marks.len() { for k in 0..old.len() { if old[k] != marks[k] { hit = true } } }
+    e.r[i].watched = move marks
+    if !hit || e.active(j) != .Inactive || e.r[j].job != .Idle { return }
+    let why = e.want_start(j)
+    if why.len() > 0 { e.note(i, 3, "Can't start what it is for: $why") }
+}
+
+test "addresses" {
+    assert read_v4("10.0.0.1") == .Some(0x0a000001) && read_v4("1.2.3.256") is .None && read_v4("1.2.3") is .None
+    let six = read_v6("::1") ?? []
+    assert six.len() == 8 && six[7] == 1 && six[0] == 0
+    assert read_v6("1::2::3") is .None && read_v6("1:2:3:4:5:6:7") is .None && (read_v6("::ffff:1.2.3.4") ?? []).len() == 8
+    assert inet_address("70000") is .None && (inet_address("80") ?? std.bytes.Bytes.new()).len() == 28 && (inet_address("1.2.3.4:80") ?? std.bytes.Bytes.new()).len() == 16
+}

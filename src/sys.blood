@@ -1,0 +1,350 @@
+/// The kernel, as this program uses it. Calls that can fail for a reason somebody wants to know
+/// answer a number that is 0 or more, or the negative error code.
+namespace bsys
+
+@target(os: "linux")
+pub shareable extern service Sys {
+    fn c_read(fd: i32, mut b: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn c_write(fd: i32, b: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn c_pread(fd: i32, mut b: [u8], ...at: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn c_pwrite(fd: i32, b: [u8], ...at: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    fn c_open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn c_close(fd: i32) -> i32 = "close";
+    fn c_fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat";
+    fn c_stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "stat";
+    fn c_lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "lstat";
+    fn c_fcntl(fd: i32, op: i32, ...arg: i64) -> i32 = "fcntl";
+    fn c_access(@ptr path: [u8], mode: i32) -> i32 = "access";
+    fn c_readlink(@ptr path: [u8], mut b: [u8]) -> i64 = "readlink";
+    fn c_symlink(@ptr text: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";
+    fn c_rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+    fn c_unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
+    fn c_mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+    fn c_rmdir(@ptr path: [u8]) -> i32 = "rmdir";
+    fn c_chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
+    fn c_chown(@ptr path: [u8], u: u32, g: u32) -> i32 = "chown";
+    fn c_ftruncate(fd: i32, n: i64) -> i32 = "ftruncate";
+    fn c_fsync(fd: i32) -> i32 = "fsync";
+    fn c_mkfifo(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    fn c_umask(mask: u32) -> u32 = "umask";
+    fn c_chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
+    fn c_chroot(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chroot";
+    fn c_dup2(a: i32, b: i32) -> i32 = "dup2";
+    fn c_pipe2(@ptr mut ends: [i32], flags: i32) -> i32 = "pipe2";
+    fn c_getdents(fd: i32, mut b: [u8]) -> i64 = "getdents";
+    fn c_getpid() -> i32 = "getpid";
+    fn c_getuid() -> u32 = "getuid";
+    fn c_getgid() -> u32 = "getgid";
+    fn c_setsid() -> i32 = "setsid";
+    fn c_kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
+    fn c_exit(code: i32) = "_exit";
+    fn c_execve(@ptr path: [u8], @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve";
+    fn c_waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
+    fn c_syscall(nr: i64, ...a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn c_prctl(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
+    fn c_setgroups(n: u64, @ptr list: [u32]) -> i32 fails { std.os.Errno } = "setgroups";
+    fn c_setresuid(a: u32, b: u32, c: u32) -> i32 fails { std.os.Errno } = "setresuid";
+    fn c_setresgid(a: u32, b: u32, c: u32) -> i32 fails { std.os.Errno } = "setresgid";
+    fn c_setrlimit(what: i32, @ptr v: [u64]) -> i32 = "setrlimit";
+    fn c_getrlimit(what: i32, @ptr mut v: [u64]) -> i32 = "getrlimit";
+    fn c_sigfillset(@ptr mut set: [u64]) -> i32 = "sigfillset";
+    fn c_sigaddset(@ptr mut set: [u64], sig: i32) -> i32 = "sigaddset";
+    fn c_sigprocmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "sigprocmask";
+    fn c_signal(sig: i32, handler: u64) -> u64 = "signal";
+    fn c_signalfd(fd: i32, @ptr set: [u64], flags: i32) -> i32 = "signalfd";
+    fn c_epoll_create(flags: i32) -> i32 = "epoll_create1";
+    fn c_epoll_ctl(ep: i32, op: i32, fd: i32, @ptr ev: [u32]) -> i32 = "epoll_ctl";
+    fn c_epoll_wait(ep: i32, @ptr mut ev: [u32], max: i32, ms: i32) -> i32 = "epoll_wait";
+    fn c_inotify(flags: i32) -> i32 = "inotify_init1";
+    fn c_inotify_add(fd: i32, @ptr path: [u8], mask: u32) -> i32 = "inotify_add_watch";
+    fn c_socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn c_bind(fd: i32, @ptr a: [u8], n: u32) -> i32 fails { std.os.Errno } = "bind";
+    fn c_listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    fn c_accept(fd: i32, a: u64, n: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+    fn c_connect(fd: i32, @ptr a: [u8], n: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn c_shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn c_setsockopt(fd: i32, level: i32, opt: i32, @ptr v: [i32], n: u32) -> i32 = "setsockopt";
+    fn c_getsockopt(fd: i32, level: i32, opt: i32, @ptr mut v: [i32], @ptr mut n: [u32]) -> i32 = "getsockopt";
+    fn c_recvmsg(fd: i32, @ptr mut m: [u64], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    fn c_clock(id: i32, @ptr mut t: [i64]) -> i32 = "clock_gettime";
+    fn c_nanosleep(@ptr t: [i64], left: u64) -> i32 = "nanosleep";
+    fn c_poll(@ptr mut fds: [u32], n: u64, ms: i32) -> i32 = "poll";
+    fn c_localtime(@ptr t: [i64], @ptr mut tm: [i32]) -> u64 = "localtime_r";
+    fn c_mktime(@ptr mut tm: [i32]) -> i64 = "mktime";
+    fn c_gethostname(mut b: [u8]) -> i32 = "gethostname";
+    fn c_uname(@ptr mut b: [u8]) -> i32 = "uname";
+    fn c_sync() = "sync";
+    fn c_reboot(how: i32) -> i32 = "reboot";
+    fn c_mount(@ptr from: [u8], @ptr to: [u8], @ptr kind: [u8], flags: u64, @ptr data: [u8]) -> i32 fails { std.os.Errno } = "mount";
+    fn c_umount(@ptr path: [u8], flags: i32) -> i32 = "umount2";
+    fn c_isatty(fd: i32) -> i32 = "isatty";
+    /// With a count of 0 this copies nothing, and answers the address C sees.
+    fn c_addr(@ptr mut to: [u8], @ptr from: [u8], n: u64) -> u64 = "memmove";
+    fn c_addr32(@ptr mut to: [i32], @ptr from: [u8], n: u64) -> u64 = "memmove";
+    fn c_addr64(@ptr mut to: [u64], @ptr from: [u8], n: u64) -> u64 = "memmove";
+}
+
+pub const O_RDONLY: i32 = 0
+pub const O_WRONLY: i32 = 1
+pub const O_RDWR: i32 = 2
+pub const O_CREAT: i32 = 0x40
+pub const O_TRUNC: i32 = 0x200
+pub const O_APPEND: i32 = 0x400
+pub const O_NONBLOCK: i32 = 0x800
+pub const O_DIRECTORY: i32 = 0x10000
+pub const O_CLOEXEC: i32 = 0x80000
+pub const ENOENT: i32 = 2
+pub const EAGAIN: i32 = 11
+pub const EEXIST: i32 = 17
+pub const NSEC: u64 = 1_000_000_000
+pub const SEC: u64 = 1_000_000
+
+/// `s` with the NUL that C needs.
+pub fn cstr(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_bytes(s)
+    b.push_byte(0)
+    b
+}
+
+pub fn close(fd: i32) needs { Sys } { if fd >= 0 { let _ = Sys.c_close(fd) } }
+
+pub fn open(path: str, flags: i32, mode: u32) -> i32 needs { Sys, std.os.Libc } {
+    try { Sys.c_open(cstr(path).view_of(), flags | O_CLOEXEC, mode)? } catch { std.os.Errno { code } => 0 - code }
+}
+
+/// One read into `b`, replacing what it held. 0 is the end, below 0 the error.
+pub fn read(fd: i32, mut b: [u8]) -> i64 needs { Sys, std.os.Libc } {
+    loop {
+        let n: i64 = try { Sys.c_read(fd, mut b)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
+        if n != 0 - std.os.EINTR.to_i64() { break n }
+        continue()
+    }
+}
+
+/// Everything, or the error.
+pub fn write(fd: i32, d: [u8]) -> i32 needs { Sys, std.os.Libc } {
+    let at: u64 = 0
+    while at < d.len() {
+        let n: i64 = try { Sys.c_write(fd, d[at..])? } catch { std.os.Errno { code } => if code == std.os.EINTR { 0 } else { 0 - code.to_i64() } }
+        if n < 0 { return n.to_i32() }
+        at += n.to_u64()
+    }
+    0
+}
+
+/// A whole file, of at most 64 MB.
+pub fn read_all(path: str) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let fd = open(path, O_RDONLY, 0)
+    if fd < 0 { return .None }
+    let b = std.bytes.Bytes.zeroed(4096)
+    let len: u64 = 0
+    let ok = true
+    loop {
+        if len == b.len() { b.resize(len * 4, 0) }
+        let room = b.len()
+        let n = read(fd, mut b.slice_mut(len, room))
+        if n < 0 || len > 1 << 26 { ok = false; break }
+        if n == 0 { break }
+        len += n.to_u64()
+        continue()
+    }
+    close(fd)
+    b.truncate(len)
+    if ok { .Some(b) } else { .None }
+}
+
+pub fn read_text(path: str) -> Option<str> needs { Sys, std.os.Libc } {
+    let .Some(b) = read_all(path) else { return .None }
+    .Some(std.text.from_utf8_lossy(b))
+}
+
+/// Writes into a file that exists, in one call: what the files of /proc and /sys need.
+pub fn poke(path: str, text: str) -> i32 needs { Sys, std.os.Libc } {
+    let fd = open(path, O_WRONLY, 0)
+    if fd < 0 { return fd }
+    let r = write(fd, text)
+    close(fd)
+    r
+}
+
+/// Writes a new file beside `path` and renames it over it, so that a reader sees the old text or
+/// the new one, never a part. With `sync` that also holds after a power cut.
+pub fn replace_file(path: str, text: [u8], mode: u32, sync: bool) -> i32 needs { Sys, std.os.Libc } {
+    let tmp = "$path.new~"
+    let fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode)
+    if fd < 0 { return fd }
+    let r = write(fd, text)
+    if r == 0 && sync && Sys.c_fsync(fd) != 0 { r = -5 }
+    close(fd)
+    if r == 0 { r = try { Sys.c_rename(cstr(tmp).view_of(), cstr(path).view_of())? } catch { std.os.Errno { code } => 0 - code } }
+    if r != 0 {
+        let _ = unlink(tmp)
+        return r
+    }
+    if sync {
+        let d = open(dir_of(path), O_RDONLY | O_DIRECTORY, 0)
+        if d >= 0 { let _ = Sys.c_fsync(d) }
+        close(d)
+    }
+    0
+}
+
+pub fn unlink(path: str) -> i32 needs { Sys, std.os.Libc } {
+    try { Sys.c_unlink(cstr(path).view_of())? } catch { std.os.Errno { code } => 0 - code }
+}
+
+pub fn symlink(text: str, path: str) -> i32 needs { Sys, std.os.Libc } {
+    try { Sys.c_symlink(cstr(text).view_of(), cstr(path).view_of())? } catch { std.os.Errno { code } => 0 - code }
+}
+
+pub fn exists(path: str) -> bool needs { Sys } { Sys.c_access(cstr(path).view_of(), 0) == 0 }
+
+pub fn mkdir(path: str, mode: u32) -> i32 needs { Sys, std.os.Libc } {
+    try { Sys.c_mkdir(cstr(path).view_of(), mode)? } catch { std.os.Errno { code } => 0 - code }
+}
+
+/// Makes `path` and what is missing above it.
+pub fn mkdirs(path: str, mode: u32) -> i32 needs { Sys, std.os.Libc } {
+    let r = mkdir(path, mode)
+    if r == 0 - EEXIST { return 0 }
+    if r != 0 - ENOENT { return r }
+    let up = dir_of(path)
+    if up.len() == 0 || up == path { return r }
+    let r2 = mkdirs(up, 0x1ed)
+    if r2 != 0 { return r2 }
+    let r3 = mkdir(path, mode)
+    if r3 == 0 - EEXIST { 0 } else { r3 }
+}
+
+pub fn readlink(path: str) -> Option<str> needs { Sys } {
+    let b = std.bytes.Bytes.zeroed(4096)
+    let n = Sys.c_readlink(cstr(path).view_of(), mut b.slice_mut(0, 4096))
+    if n < 0 { return .None }
+    b.truncate(n.to_u64())
+    .Some(std.text.from_utf8_lossy(b))
+}
+
+/// The names in a folder, sorted, without `.` and `..`. Empty when there is no such folder.
+pub fn list(path: str) -> Vec<str> needs { Sys, std.os.Libc } {
+    let out: Vec<str> = []
+    let fd = open(path, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 { return out }
+    let b = std.bytes.Bytes.zeroed(32768)
+    loop {
+        let n = Sys.c_getdents(fd, mut b.slice_mut(0, 32768))
+        if n <= 0 { break }
+        let d: [u8] = b.view_of()
+        let at: u64 = 0
+        let end = n.to_u64()
+        while at + 19 < end {
+            let size = std.bytes.load_u16_le(d, at + 16).to_u64()
+            if size < 20 || at + size > end { break }
+            let z = std.bytes.find_byte(d, at + 19, at + size, 0)
+            let name = std.text.from_utf8_lossy(d[at + 19..z])
+            if name != "." && name != ".." { out.push(move name) }
+            at += size
+        }
+        continue()
+    }
+    close(fd)
+    out.sort()
+    out
+}
+
+/// What somebody asks about a file: kind and permissions, size, change time, owner, inode.
+@derive(Copy)
+pub struct Info { mode: u32, size: u64, mtime_ns: u64, uid: u32, gid: u32, ino: u64, dev: u64 }
+
+pub fn Info.is_dir(i: Info) -> bool { i.mode & 0xf000 == 0x4000 }
+pub fn Info.is_file(i: Info) -> bool { i.mode & 0xf000 == 0x8000 }
+pub fn Info.is_link(i: Info) -> bool { i.mode & 0xf000 == 0xa000 }
+
+priv fn info_of(st: std.sys.CStat) -> Info {
+    let own = st.words[3].to_u64()
+    let mt = st.words[11].to_u64().wrapping_mul(NSEC).wrapping_add(st.words[12].to_u64())
+    Info { mode: (own & 0xffff_ffff).to_u32(), uid: (own >> 32).to_u32(), gid: (st.words[4].to_u64() & 0xffff_ffff).to_u32(), size: st.words[6].to_u64(), mtime_ns: mt, ino: st.words[1].to_u64(), dev: st.words[0].to_u64() }
+}
+
+pub fn info(path: str) -> Option<Info> needs { Sys } {
+    let st = std.sys.zero_stat()
+    if Sys.c_stat(cstr(path).view_of(), mut st) == 0 { .Some(info_of(st)) } else { .None }
+}
+
+/// The same, for a link itself.
+pub fn link_info(path: str) -> Option<Info> needs { Sys } {
+    let st = std.sys.zero_stat()
+    if Sys.c_lstat(cstr(path).view_of(), mut st) == 0 { .Some(info_of(st)) } else { .None }
+}
+
+pub fn fd_info(fd: i32) -> Option<Info> needs { Sys } {
+    let st = std.sys.zero_stat()
+    if Sys.c_fstat(fd, mut st) == 0 { .Some(info_of(st)) } else { .None }
+}
+
+priv fn clock(id: i32) -> u64 needs { Sys } {
+    let t: [i64; 2] = [0, 0]
+    let _ = Sys.c_clock(id, mut t)
+    if t[0] < 0 || t[1] < 0 { return 0 }
+    t[0].to_u64().wrapping_mul(SEC).wrapping_add(t[1].to_u64() / 1000)
+}
+
+/// Microseconds since the start of the machine, without the time it slept. Nobody can set it, so
+/// every timeout uses it: a wrong or jumping clock changes nothing.
+pub fn mono() -> u64 needs { Sys } { clock(1) }
+pub fn boot() -> u64 needs { Sys } { clock(7) }
+/// Microseconds since 1970, as far as this machine knows.
+pub fn wall() -> u64 needs { Sys } { clock(0) }
+
+pub fn sleep_ms(ms: u64) needs { Sys } {
+    let t: [i64; 2] = [(ms / 1000).to_i64(), (ms % 1000 * 1_000_000).to_i64()]
+    let _ = Sys.c_nanosleep(t, 0)
+}
+
+pub fn env(name: str) -> Option<str> needs { std.sys.Env } {
+    let v = std.sys.Env.var(name)
+    if v is .Some(s) && s.len() > 0 { .Some(s.clone()) } else { .None }
+}
+
+/// Words for C: the text of all of them, and where each begins.
+pub struct CWords { text: std.bytes.Bytes, at: Vec<u64> }
+
+pub fn CWords.new(list: Vec<str>) -> CWords needs { Sys } {
+    let text = std.bytes.Bytes.new()
+    let starts: Vec<u64> = []
+    for w in list {
+        starts.push(text.len())
+        text.push_str(w)
+        text.push_byte(0)
+    }
+    text.push_byte(0)
+    let len = text.len()
+    let base = Sys.c_addr(mut text.slice_mut(0, len), b"\0", 0)
+    let at: Vec<u64> = [base + s for s in starts]
+    at.push(0)
+    CWords { text: move text, at: move at }
+}
+
+/// Reading the block here keeps it alive until after the call that used its addresses.
+pub fn CWords.alive(w: CWords) -> bool { w.text.view_of()[w.text.len() - 1].black_box() == 0 }
+
+/// The address of a unix socket. A leading `@` is the abstract kind.
+pub fn unix_address(path: str) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    a.push_u16_le(1)
+    let p: [u8] = path
+    if p.len() > 0 && p[0] == '@' {
+        a.push_byte(0)
+        a.push_bytes(p[1..])
+    } else {
+        a.push_bytes(p)
+        a.push_byte(0)
+    }
+    a
+}
+
+pub fn say(text: str) needs { Sys, std.os.Libc } { let _ = write(1, text) }
+pub fn complain(text: str) needs { Sys, std.os.Libc } {
+    let line = "$text\n"
+    let _ = write(2, line)
+}

@@ -1,0 +1,351 @@
+/// Small text helpers. Every one of them is safe for any input.
+namespace bsys
+
+/// The part before the last `/`: "" for a name without one, "/" for a file of the top folder.
+pub fn dir_of(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' { return if i == 0 { "/" } else { path[0..i].clone() } }
+    }
+    ""
+}
+
+pub fn base_of(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' { i -= 1 }
+    path[i..].clone()
+}
+
+/// Where the byte `c` first is, or the length. `c` must be ASCII, so slicing there is safe.
+pub fn at_byte(s: str, c: u8) -> u64 { std.bytes.find_byte(s, 0, s.len(), c) }
+
+pub fn last_byte(s: str, c: u8) -> Option<u64> { std.bytes.rfind_byte(s, c) }
+
+pub fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+pub fn before(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) { .Some(s[0..s.len() - suffix.len()].clone()) } else { .None }
+}
+
+/// The words between blanks.
+pub fn fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && is_blank(b[i]) { i += 1 }
+        let from = i
+        while i < b.len() && !is_blank(b[i]) { i += 1 }
+        if i > from { out.push(s[from..i].clone()) }
+    }
+    out
+}
+
+pub fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+pub fn number(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 20 { return .None }
+    let n: u64 = 0
+    let b: [u8] = s
+    for c in b {
+        if c < '0' || c > '9' { return .None }
+        if n > 1_844_674_407_370_955_160 { return .None }
+        n = n * 10
+        let d = (c - '0').to_u64()
+        if n > std.u64.MAX - d { return .None }
+        n += d
+    }
+    .Some(n)
+}
+
+/// A number in base 8, as file modes are written.
+pub fn octal(s: str) -> Option<u32> {
+    if s.len() == 0 || s.len() > 10 { return .None }
+    let n: u32 = 0
+    let b: [u8] = s
+    for c in b {
+        if c < '0' || c > '7' { return .None }
+        n = n * 8 + (c - '0').to_u32()
+        if n > 0xffff { return .None }
+    }
+    .Some(n)
+}
+
+/// `yes`, `true`, `on`, `1` and their opposites.
+pub fn yes_no(s: str) -> Option<bool> {
+    let l = lower(s)
+    if l == "1" || l == "yes" || l == "y" || l == "true" || l == "t" || l == "on" { return .Some(true) }
+    if l == "0" || l == "no" || l == "n" || l == "false" || l == "f" || l == "off" { return .Some(false) }
+    .None
+}
+
+pub fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let d: [u8] = s
+    for c in d { b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(b)
+}
+
+pub fn join(list: Vec<str>, gap: str) -> str { std.text.join(list, gap) }
+
+pub fn has(list: Vec<str>, x: str) -> bool {
+    for w in list { if w == x { return true } }
+    false
+}
+
+pub fn add_new(mut list: Vec<str>, x: str) { if !has(list, x) { list.push(x.clone()) } }
+
+/// A time span as systemd writes them: `90`, `1min 30s`, `500ms`, `infinity`. In microseconds;
+/// `infinity` is the largest number. A bare number counts `unit` microseconds each.
+pub fn span(s: str, unit: u64) -> Option<u64> {
+    let t = s.trim()
+    if t == "infinity" { return .Some(std.u64.MAX) }
+    if t.len() == 0 { return .None }
+    let b: [u8] = t
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && is_blank(b[i]) { i += 1 }
+        if i >= b.len() { break }
+        let from = i
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+        let whole: u64 = if i > from { number(t[from..i].clone()) ?? return .None } else { 0 }
+        // Up to 6 digits after the point count.
+        let part: u64 = 0
+        let scale: u64 = 1
+        let digits = i > from
+        if i < b.len() && b[i] == '.' {
+            i += 1
+            while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+                if scale < 1_000_000 { part = part * 10 + (b[i] - '0').to_u64(); scale = scale * 10 }
+                digits = true
+                i += 1
+            }
+        }
+        if !digits { return .None }
+        while i < b.len() && is_blank(b[i]) { i += 1 }
+        let u = i
+        while i < b.len() && !is_blank(b[i]) && !(b[i] >= '0' && b[i] <= '9') { i += 1 }
+        let size = if i == u { unit } else { unit_size(t[u..i].clone()) ?? return .None }
+        if size == 0 || whole > std.u64.MAX / 4 / size { return .None }
+        let sum = whole * size + (if size >= 1_000_000 { size / scale * part } else { size * part / scale })
+        if total > std.u64.MAX / 2 - std.num.min(sum, std.u64.MAX / 2) { return .None }
+        total += sum
+    }
+    .Some(total)
+}
+
+priv fn unit_size(u: str) -> Option<u64> {
+    match u {
+        "us" | "usec" | "µs" | "μs" => .Some(1)
+        "ms" | "msec" => .Some(1000)
+        "s" | "sec" | "second" | "seconds" => .Some(SEC)
+        "m" | "min" | "minute" | "minutes" => .Some(60 * SEC)
+        "h" | "hr" | "hour" | "hours" => .Some(3600 * SEC)
+        "d" | "day" | "days" => .Some(86400 * SEC)
+        "w" | "week" | "weeks" => .Some(604800 * SEC)
+        "M" | "month" | "months" => .Some(2629800 * SEC)
+        "y" | "year" | "years" => .Some(31557600 * SEC)
+        _ => .None
+    }
+}
+
+/// A size: `512M`, `1.5G`, `infinity`. `whole` is what 100% means, 0 where that has no meaning.
+pub fn size(s: str, whole: u64) -> Option<u64> {
+    let t = s.trim()
+    if t == "infinity" { return .Some(std.u64.MAX) }
+    if t.len() == 0 { return .None }
+    let b: [u8] = t
+    if b[b.len() - 1] == '%' {
+        let p = percent(t) ?? return .None
+        return .Some(whole / 10000 * p)
+    }
+    let i: u64 = 0
+    while i < b.len() && (b[i] >= '0' && b[i] <= '9' || b[i] == '.') { i += 1 }
+    let n = t[0..i].clone()
+    let u = t[i..].trim()
+    let shift: u64 = match u { "" | "B" => 0, "K" => 10, "M" => 20, "G" => 30, "T" => 40, "P" => 50, "E" => 60, _ => 99 }
+    if shift == 99 { return .None }
+    let dot = at_byte(n, '.')
+    let whole_part = number(n[0..dot].clone()) ?? return .None
+    if shift > 0 && whole_part >= 1 << (64 - shift) { return .None }
+    let v = whole_part << shift
+    if dot < n.len() {
+        let part: u64 = 0
+        let scale: u64 = 1
+        let nb: [u8] = n
+        for k in dot + 1..nb.len() {
+            if nb[k] == '.' { return .None }
+            if scale < 1000 { part = part * 10 + (nb[k] - '0').to_u64(); scale = scale * 10 }
+        }
+        let one: u64 = 1
+        v += if shift <= 50 { (one << shift) * part / scale } else { (one << shift) / scale * part }
+    }
+    .Some(v)
+}
+
+/// `12.5%` as hundredths of a percent.
+pub fn percent(s: str) -> Option<u64> {
+    let .Some(t) = before(s.trim(), "%") else { return .None }
+    let dot = at_byte(t, '.')
+    let n = number(t[0..dot].clone()) ?? return .None
+    if n > 1_000_000 { return .None }
+    let v = n * 100
+    if dot < t.len() {
+        let rest = t[dot + 1..].clone()
+        if rest.len() > 2 { return .None }
+        let p = number(rest) ?? return .None
+        v += if rest.len() == 1 { p * 10 } else { p }
+    }
+    .Some(v)
+}
+
+/// A time span for people: `1min 30s`, `5h 2min`, `850ms`.
+pub fn show_span(us: u64) -> str {
+    if us == std.u64.MAX { return "infinity" }
+    if us == 0 { return "0" }
+    let out = ""
+    let left = us
+    let sizes: [u64; 9] = [31557600 * SEC, 2629800 * SEC, 604800 * SEC, 86400 * SEC, 3600 * SEC, 60 * SEC, SEC, 1000, 1]
+    let names: [str; 9] = ["y", "month", "w", "d", "h", "min", "s", "ms", "us"]
+    for i in 0..9 {
+        let n = left / sizes[i]
+        if n == 0 { continue }
+        left = left % sizes[i]
+        if out.len() > 0 { out.push(" ") }
+        out.push_u64(n)
+        out.push(names[i])
+        if i == 1 && n > 1 { out.push("s") }
+    }
+    out
+}
+
+/// `*`, `?` and `[...]` as the shell matches them, `/` like any other character.
+pub fn glob(pattern: str, text: str) -> bool {
+    let p: [u8] = pattern
+    let t: [u8] = text
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: u64 = std.u64.MAX
+    let mark: u64 = 0
+    while j < t.len() {
+        if i < p.len() && p[i] == '*' {
+            star = i
+            mark = j
+            i += 1
+        } else {
+            let next = if i < p.len() { one(p, i, t[j]) } else { 0 }
+            if next > 0 {
+                i = next
+                j += 1
+            } else if star != std.u64.MAX {
+                mark += 1
+                i = star + 1
+                j = mark
+            } else { return false }
+        }
+    }
+    while i < p.len() && p[i] == '*' { i += 1 }
+    i == p.len()
+}
+
+/// Where the pattern goes on after matching `c` at `i`, or 0.
+priv fn one(p: [u8], i: u64, c: u8) -> u64 {
+    if p[i] == '?' { return i + 1 }
+    if p[i] == '\\' && i + 1 < p.len() { return if p[i + 1] == c { i + 2 } else { 0 } }
+    if p[i] != '[' { return if p[i] == c { i + 1 } else { 0 } }
+    let k = i + 1
+    let not = k < p.len() && (p[k] == '!' || p[k] == '^')
+    if not { k += 1 }
+    let from = k
+    let hit = false
+    while k < p.len() && (p[k] != ']' || k == from) {
+        if k + 2 < p.len() && p[k + 1] == '-' && p[k + 2] != ']' {
+            if c >= p[k] && c <= p[k + 2] { hit = true }
+            k += 3
+        } else {
+            if p[k] == c { hit = true }
+            k += 1
+        }
+    }
+    if k >= p.len() { return if c == '[' { i + 1 } else { 0 } }
+    if hit != not { k + 1 } else { 0 }
+}
+
+pub fn is_glob(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c == '*' || c == '?' || c == '[' { return true } }
+    false
+}
+
+/// How systemd writes text inside a unit name: `/` as `-`, others as `\x2d`.
+pub fn escape_name(s: str, path: bool) -> str {
+    let t = s.clone()
+    if path {
+        let b: [u8] = s
+        let clean = std.bytes.Bytes.new()
+        for i in 0..b.len() { if b[i] != '/' || (clean.len() > 0 && i + 1 < b.len() && b[i + 1] != '/') { clean.push_byte(b[i]) } }
+        t = std.text.from_utf8_lossy(clean)
+        if t.len() == 0 { return "-" }
+    }
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = t
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '/' { out.push_byte('-') }
+        else if std.text.is_ascii_alnum(c) || c == ':' || c == '_' || (c == '.' && i > 0) { out.push_byte(c) }
+        else {
+            out.push_str("\\x")
+            out.push_hex(c.to_u64(), 2, std.enc.Case.Lower)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn unescape_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '-' { out.push_byte('/') }
+        else if b[i] == '\\' && i + 3 < b.len() && b[i + 1] == 'x' && hex(b[i + 2]) is .Some(h) && hex(b[i + 3]) is .Some(l) {
+            out.push_byte((h * 16 + l).to_u8())
+            i += 3
+        } else { out.push_byte(b[i]) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn hex(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10) }
+    else { .None }
+}
+
+test "spans and sizes read as systemd reads them" {
+    assert span("90", SEC) == .Some(90 * SEC)
+    assert span("1min 30s", SEC) == .Some(90 * SEC)
+    assert span("1min30s", SEC) == .Some(90 * SEC)
+    assert span("1.5h", SEC) == .Some(5400 * SEC)
+    assert span("infinity", SEC) == .Some(std.u64.MAX)
+    assert span("5 parsecs", SEC) == .None
+    assert span("99999999999999999999", SEC) == .None
+    assert size("1.5G", 0) == .Some(1610612736)
+    assert size("50%", 1000000) == .Some(500000)
+    assert size("16777216T", 0) == .None
+    assert show_span(90 * SEC) == "1min 30s"
+}
+
+test "patterns and escapes" {
+    assert glob("ssh*.service", "sshd.service") && !glob("a?c", "ac") && glob("[a-c]x", "bx") && !glob("[!a]x", "ax")
+    assert escape_name("/dev/disk by", true) == "dev-disk\\x20by"
+    assert unescape_name("dev-disk\\x20by") == "dev/disk by"
+    assert escape_name("/", true) == "-"
+}
