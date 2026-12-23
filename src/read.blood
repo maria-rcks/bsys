@@ -7,7 +7,7 @@ priv struct Want {
 
 /// One place where records lie.
 @derive(Copy)
-priv struct Part { file: u64, from: u64, to: u64 }
+pub struct Part { file: u64, from: u64, to: u64 }
 
 pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, std.tasks.Tasks } {
     let system = !has(args, "--user") && (Sys.c_getuid() == 0 || env("BSYS_RUN") is .None)
@@ -179,7 +179,7 @@ priv fn boot_range(dir: str, files: Vec<str>, id: str) -> Option<(Part, Part)> n
     .None
 }
 
-priv fn read_part(fd: i32, p: Part) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
+pub fn read_part(fd: i32, p: Part) -> std.bytes.Bytes needs { Sys, std.os.Libc } {
     let len = p.to - p.from
     let b = std.bytes.Bytes.zeroed(len)
     let at: u64 = 0

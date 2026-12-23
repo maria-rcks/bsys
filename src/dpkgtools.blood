@@ -1,0 +1,669 @@
+/// The small tools around dpkg that maintainer scripts and people call: `dpkg-query`,
+/// `dpkg-divert`, `dpkg-statoverride`, `dpkg-trigger`, `dpkg-maintscript-helper`, `dpkg-realpath`.
+namespace bsys
+
+/// Options with a value, written `--name VALUE` or `--name=VALUE`.
+priv fn option(args: Vec<str>, mut i: u64, name: str) -> Option<str> {
+    let a = args[i].clone()
+    if after(a, "$name=") is .Some(v) { i += 1; return .Some(v) }
+    if a == name && i + 1 < args.len() { i += 2; return .Some(args[i - 1].clone()) }
+    .None
+}
+
+fn admin_dir() -> str needs { std.sys.Env } { env("DPKG_ADMINDIR") ?? "/var/lib/dpkg" }
+
+// dpkg-query
+
+/// The three letters of `dpkg -l`.
+priv fn letters(n: Inst) -> str {
+    let w = match n.want { "install" => "i", "hold" => "h", "deinstall" => "r", "purge" => "p", _ => "u" }
+    let s = match n.state { "not-installed" => "n", "config-files" => "c", "half-installed" => "H", "unpacked" => "U", "half-configured" => "F", "triggers-awaited" => "W", "triggers-pending" => "t", _ => "i" }
+    "$w$s${if n.flag == "reinstreq" { "R" } else { " " }}"
+}
+
+/// `Source: name (version)`, where both parts fall back to the package's own.
+priv fn source_of(n: Inst) -> (str, str) {
+    let s = n.para.get("Source")
+    if s.len() == 0 { return (n.name.clone(), n.version.clone()) }
+    let p = at_byte(s, '(')
+    if p == s.len() { return (s.trim(), n.version.clone()) }
+    (s[0..p].trim(), s[p + 1..at_byte(s, ')')].trim())
+}
+
+/// The part of a version that the author of the program gave it.
+fn upstream(v: str) -> str {
+    let c = at_byte(v, ':')
+    let r = if c < v.len() { v[c + 1..].clone() } else { v.clone() }
+    let d: [u8] = r
+    let i = d.len()
+    while i > 0 { i -= 1; if d[i] == '-' { return r[0..i].clone() } }
+    r.clone()
+}
+
+pub fn field_of(db: Db, i: u64, name: str) -> str needs { Sys, std.os.Libc } {
+    let n: view Inst = db.all[i]
+    match name {
+        "binary:Package" => n.label()
+        "binary:Synopsis" | "binary:Summary" => { let d = n.para.get("Description"); d[0..at_byte(d, '\n')].clone() }
+        "db:Status-Abbrev" => letters(n)
+        "db:Status-Want" => n.want.clone()
+        "db:Status-Status" => n.state.clone()
+        "db:Status-Eflag" => n.flag.clone()
+        "db-fsys:Files" => { let t = ""; for l in raw_lines(db.info(i, "list")) { t.push(" $l\n") }; t }
+        "db-fsys:Last-Modified" => if info(db.info(i, "list")) is .Some(x) { "${x.mtime_ns / 1_000_000_000}" } else { "" }
+        "source:Package" => source_of(n).0
+        "source:Version" => source_of(n).1
+        "source:Upstream-Version" => upstream(source_of(n).1)
+        "Status" | "status" => "${n.want} ${n.flag} ${n.state}"
+        "Conffiles" => after(n.para.get(name), "\n") ?? ""
+        "Multi-Arch" | "Essential" | "Protected" => { let v = n.para.get(name); if v.len() == 0 && n.state != "not-installed" { "no" } else { v } }
+        _ => n.para.get(name)
+    }
+}
+
+/// For questions with a pattern, packages that others only talk about count too.
+priv fn Db.add_named(mut db: Db) {
+    let known: Set<str> = Set.new()
+    for n in db.all { let _ = known.insert(n.name.clone()) }
+    let more: Vec<str> = []
+    for n in db.all { for f in ["Depends", "Pre-Depends", "Recommends", "Suggests", "Breaks", "Conflicts", "Replaces", "Enhances", "Provides"] { let v = n.para.get(f); if v.len() > 0 { for g in read_needs(v) { for w in g { if known.insert(w.name.clone()) { more.push(w.name.clone()) } } } } } }
+    for m in more { db.add(Inst { name: m.clone(), arch: "", version: "", want: "unknown", flag: "ok", state: "not-installed", same: false, para: Para.new() }) }
+}
+
+/// `${field;width}` and `\n`, `\t`, `\r`.
+priv fn shaped(db: Db, i: u64, f: str) -> str needs { Sys, std.os.Libc } {
+    let out = ""
+    let b: [u8] = f
+    let k: u64 = 0
+    let from: u64 = 0
+    while k < b.len() {
+        if b[k] == '\\' && k + 1 < b.len() {
+            out.push(f[from..k])
+            out.push(match b[k + 1] { 'n' => "\n", 't' => "\t", 'r' => "\r", _ => f[k + 1..k + 2].clone() })
+            k += 2; from = k
+        } else if b[k] == '$' && k + 1 < b.len() && b[k + 1] == '{' {
+            out.push(f[from..k])
+            let e = std.bytes.find_byte(b, k, b.len(), '}')
+            let inner = f[k + 2..e].clone()
+            let c = at_byte(inner, ';')
+            let v = field_of(db, i, inner[0..c])
+            // A field that isn't there has no width either, and a width counts bytes.
+            if c < inner.len() && (v.len() > 0 || inner[0..c].contains(":") || has(fields(FIELD_ORDER), inner[0..c])) && inner[c + 1..] != "0" {
+                let w = inner[c + 1..].clone()
+                let left = w.starts_with("-")
+                let width = number(after(w, "-") ?? w) ?? 0
+                // A width cuts longer values off.
+                let vb: [u8] = v
+                let cut = std.text.from_utf8_lossy(vb[0..std.num.min(width, vb.len())])
+                let fill = " ".repeat(width - std.num.min(width, vb.len()))
+                out.push(if left { "$cut$fill" } else { "$fill$cut" })
+            } else { out.push(v) }
+            k = e + 1; from = std.num.min(k, b.len())
+        } else { k += 1 }
+    }
+    out.push(f[from..])
+    out
+}
+
+/// Which packages a pattern means, in the order of their names.
+pub fn matching(db: Db, pats: Vec<str>, gone_too: bool, mut missed: Vec<str>) -> Vec<u64> {
+    let idx: Vec<u64> = [k for k in 0..db.all.len()]
+    idx.sort_by { a, b => { let c = db.all[a].name.cmp(db.all[b].name); if c == .Equal { db.all[a].arch.cmp(db.all[b].arch) } else { c } } }
+    if pats.len() == 0 { return idx.filter { i => gone_too || db.all[i].state != "not-installed" } }
+    let hit: Vec<bool> = [false for _ in 0..pats.len()]
+    let out: Vec<u64> = []
+    for i in idx {
+        let any = false
+        for k in 0..pats.len() {
+            let c = at_byte(pats[k], ':')
+            if glob(pats[k][0..c], db.all[i].name) && (c == pats[k].len() || glob(pats[k][c + 1..], db.all[i].arch)) { any = true; hit[k] = true }
+        }
+        if any { out.push(i) }
+    }
+    for k in 0..pats.len() { if !hit[k] { missed.push(pats[k].clone()) } }
+    out
+}
+
+pub fn dpkg_query(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let what = ""
+    let form = "$${binary:Package}\\t$${Version}\\n"
+    let pats: Vec<str> = []
+    let dir = admin_dir()
+    let i: u64 = 0
+    while i < args.len() {
+        if option(args, mut i, "--admindir") is .Some(v) { dir = v; continue }
+        if option(args, mut i, "--root") is .Some(v) { dir = "$v/var/lib/dpkg"; continue }
+        if option(args, mut i, "--showformat") is .Some(v) { form = v; continue }
+        if option(args, mut i, "-f") is .Some(v) { form = v; continue }
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "-l" | "--list" | "-W" | "--show" | "-s" | "--status" | "-L" | "--listfiles" | "-S" | "--search" | "-p" | "--print-avail" | "-c" | "--control-path" | "--control-list" | "--control-show" => what = a
+            "--load-avail" | "--no-pager" | "--" => ()
+            "--version" => { say("Debian dpkg-query package management program query tool version 1.22.22 (amd64).\n"); return 0 }
+            _ => if after(a, "-f") is .Some(v) && !a.starts_with("--") { form = v } else if a.starts_with("-") { complain("dpkg-query: error: unknown option $a"); return 2 } else { pats.push(a) }
+        }
+    }
+    let db = Db.read(dir)
+    if pats.len() > 0 && (what == "-l" || what == "--list" || what == "-W" || what == "--show") { db.add_named() }
+    let missed: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    let code: u8 = 0
+    match what {
+        "-W" | "--show" => {
+            for i in matching(db, pats, false, mut missed) { out.push_str(shaped(db, i, form)) }
+        }
+        "-l" | "--list" => list_packages(db, matching(db, pats, false, mut missed), mut out)
+        "-s" | "--status" | "-p" | "--print-avail" => {
+            if what == "-p" || what == "--print-avail" { db = Db.read("$dir/none"); if read_all_large("$dir/available") is .Some(b) { db.take(b) } }
+            let l: Vec<Option<u64>> = if pats.len() == 0 { [.Some(i) for i in matching(db, pats, true, mut missed)] } else { [db.find(p) for p in pats] }
+            for k in 0..l.len() {
+                let i = l[k] ?? { complain("dpkg-query: package '${pats[k]}' is not installed and no information is available"); code = 1; continue }
+                if db.all[i].state == "not-installed" && what != "-p" && what != "--print-avail" { complain("dpkg-query: package '${pats[k]}' is not installed and no information is available"); code = 1; continue }
+                if out.len() > 0 && pats.len() > 0 { out.push_byte('\n') }
+                let t = std.bytes.Bytes.new()
+                db.write_one(i, mut t)
+                out.push_str(std.text.from_utf8_lossy(t.view_of()[0..if pats.len() > 0 { t.len() - 1 } else { t.len() }]))
+            }
+            if code != 0 { say(std.text.from_utf8_lossy(out)); complain("Use dpkg --info (= dpkg-deb --info) to examine archive files."); return code }
+        }
+        "-L" | "--listfiles" => {
+            if pats.len() == 0 { complain("dpkg-query: error: --listfiles needs at least one package name argument"); return 2 }
+            for p in pats {
+                let i = db.find(p) ?? { complain("dpkg-query: package '$p' is not installed"); code = 1; continue }
+                if !db.all[i].here() && db.all[i].state != "config-files" { complain("dpkg-query: package '$p' is not installed"); code = 1; continue }
+                if out.len() > 0 { out.push_byte('\n') }
+                for f in raw_lines(db.info(i, "list")) {
+                    out.push_str("$f\n")
+                    for d in db.diverts { if d.from == f { out.push_str(if d.by == ":" { "locally diverted to: ${d.to}\n" } else if d.by == db.all[i].name { "package diverts others to: ${d.to}\n" } else { "diverted by ${d.by} to: ${d.to}\n" }) } }
+                }
+            }
+            if code != 0 { say(std.text.from_utf8_lossy(out)); complain("Use dpkg --contents (= dpkg-deb --contents) to list archive files contents."); return code }
+        }
+        "-S" | "--search" => {
+            if pats.len() == 0 { complain("dpkg-query: error: --search needs at least one file name pattern argument"); return 2 }
+            let idx = matching(db, [], false, mut missed)
+            let files: Vec<(u64, str)> = []
+            for i in idx { files.push((i, read_text(db.info(i, "list")) ?? "")) }
+            for p in pats {
+                let q = if p.starts_with("*") || p.starts_with("[") || p.starts_with("?") || p.starts_with("/") { p.clone() } else { "*$p*" }
+                let exact = !(q.contains("*") || q.contains("[") || q.contains("?") || q.contains("\\"))
+                if exact { while q.len() > 1 && (q.ends_with("/") || q.ends_with("/.")) { q = q[0..q.len() - (if q.ends_with("/.") { 2 } else { 1 })].clone() } }
+                let some = false
+                for d in db.diverts {
+                    for side in [d.from.clone(), d.to.clone()] {
+                        if !glob_or_same(q, side, exact) { continue }
+                        some = true
+                        let who = if d.by == ":" { "local diversion" } else { "diversion by ${d.by}" }
+                        out.push_str("$who from: ${d.from}\n$who to: ${d.to}\n")
+                    }
+                }
+                // One line per path, with all packages that have it.
+                let order: Vec<str> = []
+                let who: Map<str, str> = Map.new()
+                for f in files {
+                    if exact && !f.1.contains(q) { continue }
+                    for l in f.1.split("\n") {
+                        if l.len() == 0 || !glob_or_same(q, l, exact) { continue }
+                        if who.lookup(l) is .Some(w) { who.insert(l.clone(), "$w, ${db.all[f.0].label()}") } else { order.push(l.clone()); who.insert(l.clone(), db.all[f.0].label()) }
+                    }
+                }
+                for l in order { some = true; out.push_str("${who.lookup(l) ?? ""}: $l\n") }
+                if !some { say(std.text.from_utf8_lossy(out)); out = std.bytes.Bytes.new(); complain("dpkg-query: no path found matching pattern $p"); code = 1 }
+            }
+        }
+        "-c" | "--control-path" | "--control-list" | "--control-show" => {
+            if pats.len() == 0 { complain("dpkg-query: error: $what needs at least one package name argument"); return 2 }
+            let i = db.find(pats[0]) ?? { complain("dpkg-query: error: package '${pats[0]}' is not installed"); return 2 }
+            let label = db.all[i].label()
+            if pats.len() > 1 {
+                let f = db.info(i, pats[1])
+                if what == "--control-show" { let b = read_all_large(f) ?? { complain("dpkg-query: error: control file '${pats[1]}' does not exist"); return 2 }; out.push_str(std.text.from_utf8_lossy(b.view_of())) } else if exists(f) { out.push_str("$f\n") }
+            } else { for f in list("$dir/info") { if after(f, "$label.") is .Some(e) && e != "list" && e != "conffiles" { out.push_str(if what == "--control-list" { "${after(f, "$label.") ?? ""}\n" } else { "$dir/info/$f\n" }) } } }
+        }
+        _ => { complain("dpkg-query: error: need an action option"); return 2 }
+    }
+    let _ = write(1, out)
+    for m in missed { complain("dpkg-query: no packages found matching $m"); code = 1 }
+    code
+}
+
+priv fn glob_or_same(q: str, l: str, exact: bool) -> bool { if exact { q == l } else { glob(q, l) } }
+
+priv fn list_packages(db: Db, l: Vec<u64>, mut out: std.bytes.Bytes) needs { Sys, std.os.Libc } {
+    if l.len() == 0 { return }
+    let w: Vec<u64> = [14, 12, 12, 33]
+    let rows: Vec<Vec<str>> = []
+    for i in l {
+        let row: Vec<str> = [db.all[i].label(), if db.all[i].version.len() > 0 { db.all[i].version.clone() } else { "<none>" }, if db.all[i].arch.len() > 0 { db.all[i].arch.clone() } else { "<none>" }, if db.all[i].para.has("Description") { field_of(db, i, "binary:Summary") } else { "(no description available)" }]
+        for k in 0..4 { let n = char_count(row[k]); if n > w[k] { w[k] = n } }
+        rows.push(move row)
+    }
+    out.push_str("Desired=Unknown/Install/Remove/Purge/Hold\n| Status=Not/Inst/Conf-files/Unpacked/halF-conf/Half-inst/trig-aWait/Trig-pend\n|/ Err?=(none)/Reinst-required (Status,Err: uppercase=bad)\n")
+    out.push_str("||/ ${wide("Name", w[0])} ${wide("Version", w[1])} ${wide("Architecture", w[2])} Description\n")
+    out.push_str("+++-${"=".repeat(w[0])}-${"=".repeat(w[1])}-${"=".repeat(w[2])}-${"=".repeat(w[3])}\n")
+    for k in 0..l.len() { out.push_str("${letters(db.all[l[k]])} ${wide(rows[k][0], w[0])} ${wide(rows[k][1], w[1])} ${wide(rows[k][2], w[2])} ${rows[k][3]}\n") }
+}
+
+priv fn char_count(s: str) -> u64 { let n: u64 = 0; let b: [u8] = s; for c in b { if c & 0xc0 != 0x80 { n += 1 } }; n }
+priv fn wide(s: str, w: u64) -> str { let n = char_count(s); if n >= w { s.clone() } else { "$s${" ".repeat(w - n)}" } }
+
+// dpkg-divert
+
+pub fn dpkg_divert(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let what = "--add"
+    let by = env("DPKG_MAINTSCRIPT_PACKAGE") ?? ""
+    let by_set = false
+    let to = ""
+    let rename = false
+    let quiet = false
+    let test_ = false
+    let file = ""
+    let dir = admin_dir()
+    let root = env("DPKG_ROOT") ?? ""
+    let i: u64 = 0
+    while i < args.len() {
+        if option(args, mut i, "--package") is .Some(v) { by = v; by_set = true; continue }
+        if option(args, mut i, "--divert") is .Some(v) { to = v; continue }
+        if option(args, mut i, "--admindir") is .Some(v) { dir = v; continue }
+        if option(args, mut i, "--instdir") is .Some(v) { root = v; continue }
+        if option(args, mut i, "--root") is .Some(v) { dir = "$v/var/lib/dpkg"; root = v; continue }
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "--add" | "--remove" | "--list" | "--listpackage" | "--truename" => what = a
+            "--local" => { by = ":"; by_set = true }
+            "--rename" => rename = true
+            "--no-rename" => rename = false
+            "--quiet" => quiet = true
+            "--test" => test_ = true
+            "--version" => { say("Debian dpkg-divert version 1.22.22 (amd64).\n"); return 0 }
+            _ => if a.starts_with("--") { complain("dpkg-divert: error: unknown option $a"); return 2 } else { file = a }
+        }
+    }
+    let l = raw_lines("$dir/diversions")
+    let all: Vec<Divert> = []
+    let k: u64 = 0
+    while k + 2 < l.len() { all.push(Divert { from: l[k].clone(), to: l[k + 1].clone(), by: l[k + 2].clone() }); k += 3 }
+    match what {
+        "--list" => { for d in all { if file.len() == 0 || glob(file, d.from) || glob(file, d.to) || glob(file, d.by) { say("${named(d)}\n") } }; return 0 }
+        "--truename" => { for d in all { if d.from == file { say("${d.to}\n"); return 0 } }; say("$file\n"); return 0 }
+        "--listpackage" => { for d in all { if d.from == file { say(if d.by == ":" { "LOCAL\n" } else { "${d.by}\n" }) } }; return 0 }
+        _ => ()
+    }
+    if !file.starts_with("/") { complain("dpkg-divert: error: filename \"$file\" is not absolute"); return 2 }
+    if what == "--add" {
+        if by.len() == 0 { by = ":" }
+        if to.len() == 0 { to = "$file.distrib" }
+        let d = Divert { from: file.clone(), to: to.clone(), by: by.clone() }
+        if info("$root$file") is .Some(x) && x.is_dir() { complain("dpkg-divert: error: cannot divert directories"); return 2 }
+        if to == file { complain("dpkg-divert: error: cannot divert file '$file' to itself\n\nUse --help for help about diverting files."); return 2 }
+        // Another one for the same file counts first.
+        let near: Vec<Divert> = all.filter { o => o.from == file }
+        for o in all { if o.from != file { near.push(o.clone()) } }
+        for o in near {
+            if o.from != file && o.to != to && o.from != to && o.to != file { continue }
+            if o.from == d.from && o.to == d.to && o.by == d.by { if !quiet { say("Leaving '${named(d)}'\n") }; return 0 }
+            complain("dpkg-divert: error: '${named(d)}' clashes with '${named(o)}'")
+            return 2
+        }
+        if !quiet { say("Adding '${named(d)}'\n") }
+        if test_ { return 0 }
+        let move_ = rename && link_info("$root$file") is .Some(_) && !owned_by(dir, file, by)
+        if move_ && link_info("$root$to") is .Some(_) { complain("dpkg-divert: error: rename involves overwriting '$to' with\n  different file '$file', not allowed"); return 2 }
+        all.push(d)
+        if !save_diverts(dir, all) { return 2 }
+        // The list first: whoever installs from now on already puts the file aside.
+        if move_ && rename_path("$root$file", "$root$to") != 0 { complain("dpkg-divert: error: can't rename $file"); return 2 }
+        return 0
+    }
+    for k in 0..all.len() {
+        if all[k].from != file { continue }
+        let d = all[k].clone()
+        if to.len() > 0 && to != d.to { complain("dpkg-divert: error: mismatch on divert-to\n  when removing '${asked(file, to, by)}'\n  found '${named(d)}'"); return 2 }
+        if (by_set || by.len() > 0) && by != d.by { complain("dpkg-divert: error: mismatch on package\n  when removing '${asked(file, to, by)}'\n  found '${named(d)}'"); return 2 }
+        if !quiet { say("Removing '${named(d)}'\n") }
+        if test_ { return 0 }
+        let move_ = rename && link_info("$root${d.to}") is .Some(_)
+        if move_ && link_info("$root$file") is .Some(_) { complain("dpkg-divert: error: rename involves overwriting '$file' with\n  different file '${d.to}', not allowed"); return 2 }
+        if move_ && rename_path("$root${d.to}", "$root$file") != 0 { complain("dpkg-divert: error: can't rename ${d.to}"); return 2 }
+        let _ = try all.remove(k)
+        return if save_diverts(dir, all) { 0 } else { 2 }
+    }
+    if !quiet { say("No diversion '${asked(file, to, by)}', none removed.\n") }
+    0
+}
+
+/// The words for a diversion of which only some parts are known.
+priv fn asked(file: str, to: str, by: str) -> str { "${if by.len() == 0 { "any " } else if by == ":" { "local " } else { "" }}diversion of $file${if to.len() > 0 { " to $to" } else { "" }}${if by.len() > 0 && by != ":" { " by $by" } else { "" }}" }
+priv fn named(d: Divert) -> str { if d.by == ":" { "local diversion of ${d.from} to ${d.to}" } else { "diversion of ${d.from} to ${d.to} by ${d.by}" } }
+pub fn rename_path(a: str, b: str) -> i32 needs { Sys, std.os.Libc } { try { Sys.c_rename(cstr(a).view_of(), cstr(b).view_of())? } catch { std.os.Errno { .. } => -1 } }
+
+/// A package that puts others aside keeps its own file where it is.
+priv fn owned_by(dir: str, file: str, by: str) -> bool needs { Sys, std.os.Libc } {
+    if by == ":" { return false }
+    for f in list("$dir/info") { if f == "$by.list" || f.starts_with("$by:") && f.ends_with(".list") { if has(raw_lines("$dir/info/$f"), file) { return true } } }
+    false
+}
+
+/// The version before stays beside it as `-old`.
+priv fn save_with_old(path: str, text: str) -> bool needs { Sys, std.os.Libc } {
+    let _ = unlink("$path-old")
+    let _ = try Sys.c_link(cstr(path).view_of(), cstr("$path-old").view_of())
+    if replace_file(path, text, 420, true) != 0 { complain("can't write $path"); return false }
+    true
+}
+
+priv fn save_diverts(dir: str, all: Vec<Divert>) -> bool needs { Sys, std.os.Libc } {
+    let t = ""
+    for d in all { t.push("${d.from}\n${d.to}\n${d.by}\n") }
+    save_with_old("$dir/diversions", t)
+}
+
+// dpkg-statoverride
+
+pub fn dpkg_statoverride(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let what = ""
+    let force = false
+    let force_remove = false
+    let quiet = false
+    let update = false
+    let rest: Vec<str> = []
+    let dir = admin_dir()
+    let root = env("DPKG_ROOT") ?? ""
+    let i: u64 = 0
+    while i < args.len() {
+        if option(args, mut i, "--admindir") is .Some(v) { dir = v; continue }
+        if option(args, mut i, "--instdir") is .Some(v) { root = v; continue }
+        if option(args, mut i, "--root") is .Some(v) { dir = "$v/var/lib/dpkg"; root = v; continue }
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "--add" | "--remove" | "--list" => what = a
+            "--force" | "--force-all" => { force = true; force_remove = true }
+            "--force-statoverride-add" => force = true
+            "--force-statoverride-remove" => force_remove = true
+            "--quiet" => quiet = true
+            "--update" => update = true
+            "--version" => { say("Debian dpkg-statoverride version 1.22.22 (amd64).\n"); return 0 }
+            _ => if a.starts_with("--force-") || a.starts_with("--no-force-") || a.starts_with("--refuse-") { () } else if a.starts_with("--") { complain("dpkg-statoverride: error: unknown option $a"); return 2 } else { rest.push(a) }
+        }
+    }
+    let file = "$dir/statoverride"
+    let l = raw_lines(file).filter { x => x.len() > 0 }
+    match what {
+        "--list" => {
+            let some = false
+            let p = if rest.len() > 0 { rest[0].clone() } else { "*" }
+            for x in l { let f = split_four(x); if glob(p, f[3]) { some = true; say("$x\n") } }
+            if some { 0 } else { 1 }
+        }
+        "--add" => {
+            if rest.len() != 4 { complain("dpkg-statoverride: error: --add needs four arguments"); return 2 }
+            let path = rest[3].clone()
+            if !path.starts_with("/") || path.contains("\n") { complain("dpkg-statoverride: error: path '$path' is not absolute"); return 2 }
+            let k = l.find_index({ x => split_four(x)[3] == path })
+            if k is .Some(q) {
+                if !force { complain("dpkg-statoverride: error: an override for '$path' already exists; aborting"); return 2 }
+                complain("dpkg-statoverride: warning: an override for '$path' already exists, but --force specified so will be ignored")
+                let _ = try l.remove(q)
+            }
+            let uid = if after(rest[0], "#") is .Some(n) { (number(n) ?? 0).to_u32() } else { let u = find_user(rest[0]) ?? { complain("dpkg-statoverride: error: user '${rest[0]}' does not exist"); return 2 }; u.uid }
+            let gid = if after(rest[1], "#") is .Some(n) { (number(n) ?? 0).to_u32() } else { find_group(rest[1]) ?? { complain("dpkg-statoverride: error: group '${rest[1]}' does not exist"); return 2 } }
+            let mode = octal(rest[2]) ?? { complain("dpkg-statoverride: error: invalid statoverride mode ${rest[2]}"); return 2 }
+            // A number that has a name here is written as the name.
+            if rest[0].starts_with("#") && find_user("$uid") is .Some(u) && number(u.name) is .None { rest[0] = u.name.clone() }
+            if rest[1].starts_with("#") { let g = group_name(gid); if g.len() > 0 && number(g) is .None { rest[1] = g } }
+            let m = std.bytes.Bytes.new()
+            octal_into(mut m, mode)
+            l.push("${rest[0]} ${rest[1]} ${std.text.from_utf8_lossy(m)} $path")
+            if update {
+                if link_info("$root$path") is .Some(_) { let _ = Sys.c_chown(cstr("$root$path").view_of(), uid, gid); let _ = Sys.c_chmod(cstr("$root$path").view_of(), mode) }
+                else if !quiet { complain("dpkg-statoverride: warning: --update given but $path does not exist") }
+            }
+            if save_with_old(file, "${join(l, "\n")}\n") { 0 } else { 2 }
+        }
+        "--remove" => {
+            if rest.len() != 1 { complain("dpkg-statoverride: error: --remove needs a single argument"); return 2 }
+            let path = rest[0].clone()
+            let q = l.find_index({ x => split_four(x)[3] == path }) ?? {
+                if !quiet { complain("dpkg-statoverride: warning: no override present") }
+                return if force_remove { 0 } else { 2 }
+            }
+            if update && !quiet { complain("dpkg-statoverride: warning: --update is useless for --remove") }
+            let _ = try l.remove(q)
+            if save_with_old(file, if l.len() == 0 { "" } else { "${join(l, "\n")}\n" }) { 0 } else { 2 }
+        }
+        _ => { complain("dpkg-statoverride: error: need an action option"); 2 }
+    }
+}
+
+/// `user group mode path`, where the path may have blanks in it.
+priv fn split_four(l: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let r = l.clone()
+    for _ in 0..3 { let e = at_byte(r, ' '); out.push(r[0..e].clone()); r = if e < r.len() { r[e + 1..].clone() } else { "" } }
+    out.push(r)
+    out
+}
+
+fn octal_into(mut b: std.bytes.Bytes, v: u32) { if v >= 8 { octal_into(mut b, v / 8) }; b.push_byte('0' + (v % 8).to_u8()) }
+
+// dpkg-trigger
+
+pub fn dpkg_trigger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let by = env("DPKG_MAINTSCRIPT_PACKAGE") ?? ""
+    if by.len() > 0 && env("DPKG_MAINTSCRIPT_ARCH") is .Some(a) {
+        // A name alone is enough where only one kind can be there.
+        if exists("${admin_dir()}/info/$by:$a.list") { by = "$by:$a" }
+    }
+    let wait = true
+    let act = true
+    let name = ""
+    let dir = admin_dir()
+    let i: u64 = 0
+    while i < args.len() {
+        if option(args, mut i, "--admindir") is .Some(v) { dir = v; continue }
+        if option(args, mut i, "--by-package") is .Some(v) { by = v; continue }
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "--check-supported" => return 0
+            "--no-await" => wait = false
+            "--await" => wait = true
+            "--no-act" => act = false
+            "--version" => { say("Debian dpkg-trigger package trigger utility version 1.22.22.\n"); return 0 }
+            _ => if a.starts_with("-") { complain("dpkg-trigger: error: unknown option $a"); return 2 } else { name = a }
+        }
+    }
+    let b: [u8] = name
+    let ok = name.len() > 0
+    for c in b { if c <= ' ' || c >= 127 { ok = false } }
+    if !ok { complain("dpkg-trigger: error: takes one argument, the trigger name"); return 2 }
+    if wait && by.len() == 0 { complain("dpkg-trigger: error: must be called from a maintainer script (or with a --by-package option)"); return 2 }
+    if !act { return 0 }
+    // Two at once must not lose one, so each adds one whole line at the end.
+    let fd = open("$dir/triggers/Unincorp", O_WRONLY | O_CREAT | O_APPEND, 420)
+    if fd < 0 { complain("dpkg-trigger: error: can't write $dir/triggers/Unincorp"); return 2 }
+    let _ = write(fd, "$name ${if wait { by } else { "-" }}\n")
+    close(fd)
+    0
+}
+
+// dpkg-realpath
+
+pub fn dpkg_realpath(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let root = env("DPKG_ROOT") ?? ""
+    let end_ = "\n"
+    let path = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if option(args, mut i, "--root") is .Some(v) { root = v; continue }
+        if option(args, mut i, "--instdir") is .Some(v) { root = v; continue }
+        if option(args, mut i, "--admindir") is .Some(_) { continue }
+        if args[i] == "--zero" || args[i] == "-z" { end_ = "\0" } else { path = args[i].clone() }
+        i += 1
+    }
+    if path.len() == 0 { complain("dpkg-realpath: error: missing pathname"); return 2 }
+    say("${real_under(root, path)}$end_")
+    0
+}
+
+/// Where a path leads when all links on the way are followed, inside `root`.
+fn real_under(root: str, path: str) -> str needs { Sys } {
+    let at = ""
+    let left = clean_path(path)
+    let hops: u64 = 0
+    while left.len() > 1 || left.len() == 1 && left != "/" {
+        let r = left[1..].clone()
+        let e = at_byte(r, '/')
+        let next = "$at/${r[0..e]}"
+        left = r[e..].clone()
+        if readlink("$root$next") is .Some(t) {
+            hops += 1
+            if hops > 40 { return "" }
+            left = clean_path(if t.starts_with("/") { "$t$left" } else { "$at/$t$left" })
+            at = ""
+            continue
+        }
+        at = move next
+    }
+    if at.len() == 0 { "/" } else { at }
+}
+
+// dpkg-maintscript-helper
+
+/// What maintainer scripts do with files that a new version no longer has, or has in another shape.
+/// The same call stands in every script, and does the part that belongs to it.
+pub fn maintscript_helper(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let cmds: Vec<str> = ["rm_conffile", "mv_conffile", "symlink_to_dir", "dir_to_symlink"]
+    if args.len() == 0 { complain("dpkg-maintscript-helper: error: missing command"); return 1 }
+    let script = env("DPKG_MAINTSCRIPT_NAME") ?? ""
+    let pkg = env("DPKG_MAINTSCRIPT_PACKAGE") ?? ""
+    if args[0] == "supports" { return if args.len() > 1 && has(cmds, args[1]) && script.len() > 0 && pkg.len() > 0 { 0 } else { 1 } }
+    if !has(cmds, args[0]) { if args[0] == "--version" { return 0 }; complain("dpkg-maintscript-helper: error: command ${args[0]} is unknown"); return 1 }
+    if script.len() == 0 || pkg.len() == 0 { complain("dpkg-maintscript-helper: error: environment variable DPKG_MAINTSCRIPT_NAME or DPKG_MAINTSCRIPT_PACKAGE is required"); return 1 }
+    // Its own words, then `--`, then those of the script.
+    let own: Vec<str> = []
+    let theirs: Vec<str> = []
+    let past = false
+    for k in 1..args.len() { if !past && args[k] == "--" { past = true } else if past { theirs.push(args[k].clone()) } else { own.push(args[k].clone()) } }
+    if !past || theirs.len() == 0 { complain("dpkg-maintscript-helper: error: missing arguments after --"); return 1 }
+    let two = args[0] != "rm_conffile"
+    if own.len() < (if two { 2 } else { 1 }) { complain("dpkg-maintscript-helper: error: missing arguments"); return 1 }
+    let root = env("DPKG_ROOT") ?? ""
+    let one = "$root${own[0]}"
+    let other = if two { own[1].clone() } else { "" }
+    let rest = own.slice(if two { 2 } else { 1 }, own.len())
+    let prior = if rest.len() > 0 { rest[0].clone() } else { "" }
+    if rest.len() > 1 && rest[1].len() > 0 { pkg = rest[1].clone() }
+    if !own[0].starts_with("/") { complain("dpkg-maintscript-helper: error: '${own[0]}' is not an absolute path"); return 1 }
+    let step = theirs[0].clone()
+    let last = if theirs.len() > 1 { theirs[1].clone() } else { "" }
+    // Only upgrades from a version that still had it count.
+    let old_ = last.len() > 0 && (prior.len() == 0 || version_ok(last, "<=", prior))
+    let forward = script == "preinst" && (step == "install" || step == "upgrade") && old_
+    let settle_ = script == "postinst" && step == "configure" && old_
+    let back = script == "postrm" && (step == "abort-install" || step == "abort-upgrade") && old_
+    let purge = script == "postrm" && step == "purge"
+    let db = Db.read(admin_dir())
+    let me = db.find(pkg)
+    match args[0] {
+        "rm_conffile" => {
+            if forward && (me is .None || !still_wants(db, me ?? 0, own[0])) || forward && me is .Some(_) {
+                if link_info(one) is .None { return 0 }
+                // Nobody else may have it by now.
+                if me is .Some(i) && !db.has_conf(i, own[0]) { return 0 }
+                if me is .Some(i) && changed_conf(db, i, own[0], one) { say("Obsolete conffile ${own[0]} has been modified by you.\nSaving as ${own[0]}.dpkg-bak ...\n"); let _ = rename_path(one, "$one.dpkg-backup") } else { say("Moving obsolete conffile ${own[0]} out of the way...\n"); let _ = rename_path(one, "$one.dpkg-remove") }
+            }
+            if settle_ {
+                if link_info("$one.dpkg-backup") is .Some(_) { let _ = rename_path("$one.dpkg-backup", "$one.dpkg-bak") }
+                if link_info("$one.dpkg-remove") is .Some(_) { say("Removing obsolete conffile ${own[0]} ...\n"); let _ = unlink("$one.dpkg-remove") }
+            }
+            if back { for e in ["dpkg-remove", "dpkg-backup"] { if link_info("$one.$e") is .Some(_) { say("Reinstalling ${own[0]} that was moved away\n"); let _ = rename_path("$one.$e", one) } } }
+            if purge { for e in ["dpkg-bak", "dpkg-remove", "dpkg-backup"] { let _ = unlink("$one.$e") } }
+        }
+        "mv_conffile" => {
+            let to = "$root$other"
+            if forward && link_info(one) is .Some(_) { if me is .Some(i) && !changed_conf(db, i, own[0], one) { say("Moving obsolete conffile ${own[0]} out of the way...\n"); let _ = rename_path(one, "$one.dpkg-remove") } }
+            if settle_ {
+                let _ = unlink("$one.dpkg-remove")
+                if link_info(one) is .Some(_) && !(me is .Some(i) && still_wants(db, i, own[0])) {
+                    say("Preserving user changes to $other (renamed from ${own[0]})...\n")
+                    if link_info(to) is .Some(_) { let _ = rename_path(to, "$to.dpkg-new") }
+                    let _ = rename_path(one, to)
+                }
+            }
+            if back && link_info("$one.dpkg-remove") is .Some(_) { say("Reinstalling ${own[0]} that was moved away\n"); let _ = rename_path("$one.dpkg-remove", one) }
+        }
+        "symlink_to_dir" => {
+            let p = trim_slash(one)
+            if forward && readlink(p) is .Some(t) && same_target(p, t, other) { let _ = rename_path(p, "$p.dpkg-backup") }
+            if settle_ && readlink("$p.dpkg-backup") is .Some(_) { let _ = unlink("$p.dpkg-backup") }
+            if back && readlink("$p.dpkg-backup") is .Some(_) && link_info(p) is .None { let _ = rename_path("$p.dpkg-backup", p) }
+            if purge && readlink("$p.dpkg-backup") is .Some(_) { let _ = unlink("$p.dpkg-backup") }
+        }
+        _ => {
+            let p = trim_slash(one)
+            let mark = "$p/.dpkg-staging-dir"
+            let real_dir = link_info(p) is .Some(x) && x.is_dir()
+            if forward && real_dir {
+                // Everything in it has to be this package's, and nothing of it a configuration file.
+                let i = me ?? return 0
+                let mine = db.files(i)
+                if db.confs_below(i, "${trim_slash(own[0])}/") { complain("dpkg-maintscript-helper: error: directory '${own[0]}' contains conffiles, cannot switch to symlink"); return 1 }
+                if !only_mine(p, trim_slash(own[0]), mine) { complain("dpkg-maintscript-helper: error: directory '${own[0]}' contains files not owned by package $pkg, cannot switch to symlink"); return 1 }
+                if rename_path(p, "$p.dpkg-backup") != 0 { return 1 }
+                let _ = mkdir(p, 493)
+                let _ = replace_file(mark, "", 420, false)
+            }
+            if settle_ && real_dir && exists(mark) && link_info("$p.dpkg-backup") is .Some(b) && b.is_dir() {
+                let to = if other.starts_with("/") { "$root$other" } else { clean_path("${dir_of(p)}/$other") }
+                let _ = unlink(mark)
+                for f in list(p) { if link_info("$to/$f") is .Some(y) && y.is_dir() && link_info("$p/$f") is .Some(z) && z.is_dir() { merge_dir("$p/$f", "$to/$f") } else { let _ = rename_path("$p/$f", "$to/$f") } }
+                if Sys.c_rmdir(cstr(p).view_of()) != 0 { return 1 }
+                if symlink(other, p) != 0 { return 1 }
+                remove_tree("$p.dpkg-backup")
+            }
+            if back && link_info("$p.dpkg-backup") is .Some(b) && b.is_dir() {
+                if exists(mark) { let _ = unlink(mark); remove_tree(p) } else if link_info(p) is .Some(y) && y.is_link() { let _ = unlink(p) }
+                let _ = rename_path("$p.dpkg-backup", p)
+            }
+            if purge && link_info("$p.dpkg-backup") is .Some(b) && b.is_dir() { remove_tree("$p.dpkg-backup") }
+        }
+    }
+    0
+}
+
+priv fn trim_slash(p: str) -> str { if p.len() > 1 && p.ends_with("/") { trim_slash(p[0..p.len() - 1].clone()) } else { p.clone() } }
+
+priv fn same_target(link: str, have: str, want: str) -> bool needs { Sys } {
+    if have == want { return true }
+    full_target(link, have) == full_target(link, want)
+}
+
+priv fn full_target(link: str, t: str) -> str { if t.starts_with("/") { clean_path(t) } else { clean_path("${dir_of(link)}/$t") } }
+
+priv fn merge_dir(from: str, to: str) needs { Sys, std.os.Libc } {
+    for f in list(from) { if link_info("$to/$f") is .Some(y) && y.is_dir() && link_info("$from/$f") is .Some(z) && z.is_dir() { merge_dir("$from/$f", "$to/$f") } else { let _ = rename_path("$from/$f", "$to/$f") } }
+    let _ = Sys.c_rmdir(cstr(from).view_of())
+}
+
+priv fn only_mine(at: str, path: str, mine: Vec<str>) -> bool needs { Sys, std.os.Libc } {
+    for f in list(at) {
+        if !has(mine, "$path/$f") { return false }
+        if link_info("$at/$f") is .Some(x) && x.is_dir() && !only_mine("$at/$f", "$path/$f", mine) { return false }
+    }
+    true
+}
+
+/// Whether the package that is there still ships this configuration file.
+priv fn still_wants(db: Db, i: u64, path: str) -> bool { for c in db.all[i].confs() { if c.path == path { return !c.old } }; false }
+fn Db.has_conf(db: Db, i: u64, path: str) -> bool { for c in db.all[i].confs() { if c.path == path { return true } }; false }
+fn Db.confs_below(db: Db, i: u64, dir: str) -> bool { for c in db.all[i].confs() { if c.path.starts_with(dir) { return true } }; false }
+
+/// Whether somebody changed it since it came.
+priv fn changed_conf(db: Db, i: u64, path: str, at: str) -> bool needs { Sys, std.os.Libc } {
+    for c in db.all[i].confs() { if c.path == path { return if read_all_large(at) is .Some(b) { md5_of(b.view_of()) != c.sum } else { false } } }
+    false
+}

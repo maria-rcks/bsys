@@ -1,0 +1,64 @@
+/// Debian versions: `[epoch:]upstream[-revision]`, and what `<<`, `<=`, `=`, `>=`, `>>` mean for them
+/// (deb-version(7)).
+namespace bsys
+
+/// The three parts. A missing revision counts as "0", and a missing epoch as 0.
+priv fn parts(v: [u8]) -> (u64, [u8], [u8]) {
+    let c = std.bytes.find_byte(v, 0, v.len(), ':')
+    let epoch: u64 = 0
+    let from: u64 = 0
+    if c < v.len() { for i in 0..c { if v[i] >= '0' && v[i] <= '9' && epoch < 1 << 40 { epoch = epoch * 10 + (v[i] - '0').to_u64() } }; from = c + 1 }
+    let dash = std.bytes.rfind_byte(v[from..], '-')
+    if dash is .Some(d) { (epoch, v[from..from + d], v[from + d + 1..]) } else { (epoch, v[from..], v[v.len()..]) }
+}
+
+/// The order of one character: `~` before everything, even the end, then letters, then the rest.
+priv fn weight(c: u8) -> i32 { if c == '~' { -1 } else if std.text.is_ascii_alpha(c) { c.to_i32() } else { c.to_i32() + 256 } }
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Compares text and numbers in turn.
+priv fn compare_part(a: [u8], b: [u8]) -> i32 {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        while i < a.len() && !digit(a[i]) || j < b.len() && !digit(b[j]) {
+            let x = if i < a.len() && !digit(a[i]) { weight(a[i]) } else { 0 }
+            let y = if j < b.len() && !digit(b[j]) { weight(b[j]) } else { 0 }
+            if x != y { return if x < y { -1 } else { 1 } }
+            i += 1
+            j += 1
+        }
+        while i < a.len() && a[i] == '0' { i += 1 }
+        while j < b.len() && b[j] == '0' { j += 1 }
+        let p = i
+        let q = j
+        while i < a.len() && digit(a[i]) { i += 1 }
+        while j < b.len() && digit(b[j]) { j += 1 }
+        // Without zeros in front, the longer number is the larger one.
+        if i - p != j - q { return if i - p < j - q { -1 } else { 1 } }
+        for k in 0..i - p { if a[p + k] != b[q + k] { return if a[p + k] < b[q + k] { -1 } else { 1 } } }
+    }
+    0
+}
+
+/// Below 0 when `a` is older than `b`, 0 when they are equal, above 0 when it is newer.
+pub fn compare_versions(a: [u8], b: [u8]) -> i32 {
+    if std.bytes.eq(a, b) { return 0 }
+    let x = parts(a)
+    let y = parts(b)
+    if x.0 != y.0 { return if x.0 < y.0 { -1 } else { 1 } }
+    let r = compare_part(x.1, y.1)
+    if r != 0 { r } else { compare_part(x.2, y.2) }
+}
+
+/// Whether `have OP want` holds. `<` and `>` are old ways to write `<=` and `>=`.
+pub fn version_ok(have: [u8], op: str, want: [u8]) -> bool {
+    let c = compare_versions(have, want)
+    match op { "<<" | "lt" => c < 0, "<=" | "<" | "le" => c <= 0, "=" | "eq" => c == 0, ">=" | ">" | "ge" => c >= 0, ">>" | "gt" => c > 0, "ne" => c != 0, _ => false }
+}
+
+test "versions" {
+    assert compare_versions(b"1.0~rc1-1", b"1.0-1") < 0 && compare_versions(b"1:0.9", b"2.0") > 0 && compare_versions(b"1.10", b"1.9") > 0 && compare_versions(b"1.0", b"1.0-0") == 0
+    assert compare_versions(b"1.0a", b"1.0+b") < 0 && compare_versions(b"1.0", b"1.0a") < 0 && compare_versions(b"0:1.0", b"1.0") == 0 && compare_versions(b"1.0-1+b2", b"1.0-1+b10") < 0
+}

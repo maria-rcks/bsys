@@ -1,0 +1,177 @@
+/// The list of installed packages, in dpkg's own files under /var/lib/dpkg, so that every other tool
+/// still understands the machine.
+namespace bsys
+
+/// A package that is installed, or was.
+pub struct Inst { name: str, arch: str, version: str, want: str, flag: str, state: str, same: bool, para: Para }
+
+pub struct Divert { from: str, to: str, by: str }
+pub struct Own { user: str, group: str, mode: u32, path: str }
+
+pub struct Db {
+    dir: str, all: Vec<Inst>, by: Map<str, Vec<u64>>, diverts: Vec<Divert>, owns: Vec<Own>
+    /// Which packages have a path. Read when it is first needed.
+    owners: Map<str, Vec<u64>>, owners_read: bool, lock: i32, front: i32
+}
+
+/// The order in which dpkg writes the fields. Others follow as they came.
+const FIELD_ORDER: str = "Package Essential Protected Status Priority Section Installed-Size Origin Maintainer Bugs Architecture Multi-Arch Source Version Config-Version Replaces Provides Depends Pre-Depends Recommends Suggests Breaks Conflicts Enhances Conffiles Filename Size MD5sum SHA1 SHA256 Description Triggers-Pending Triggers-Awaited"
+
+pub fn Db.read(dir: str) -> Db needs { Sys, std.os.Libc } {
+    let db = Db { dir: dir.clone(), all: [], by: Map.new(), diverts: [], owns: [], owners: Map.new(), owners_read: false, lock: -1, front: -1 }
+    if read_all_large("$dir/status") is .Some(b) { db.take(b) }
+    // What dpkg wrote down in small pieces and didn't merge yet.
+    for n in list("$dir/updates") { if number(n) is .Some(_) { if read_all_large("$dir/updates/$n") is .Some(b) { db.take(b) } } }
+    let l = (read_text("$dir/diversions") ?? "").split("\n")
+    let i: u64 = 0
+    while i + 2 < l.len() { db.diverts.push(Divert { from: l[i].clone(), to: l[i + 1].clone(), by: l[i + 2].clone() }); i += 3 }
+    for x in (read_text("$dir/statoverride") ?? "").split("\n") { let f = fields(x); if f.len() == 4 { db.owns.push(Own { user: f[0].clone(), group: f[1].clone(), mode: octal(f[2]) ?? 420, path: f[3].clone() }) } }
+    db
+}
+
+pub fn Db.take(mut db: Db, d: [u8]) {
+    let at: u64 = 0
+    while read_para(d, mut at) is .Some(p) {
+        let s = fields(p.get("Status"))
+        let n = Inst { name: p.get("Package"), arch: p.get("Architecture"), version: p.get("Version"), want: if s.len() == 3 { s[0].clone() } else { "unknown" }, flag: if s.len() == 3 { s[1].clone() } else { "ok" }, state: if s.len() == 3 { s[2].clone() } else { "not-installed" }, same: p.get("Multi-Arch") == "same", para: p.clone() }
+        if db.find_exact(n.name, n.arch) is .Some(i) { db.all[i] = move n } else { db.add(move n) }
+    }
+}
+
+pub fn Db.add(mut db: Db, move n: Inst) -> u64 {
+    let i = db.all.len()
+    let l = db.by.lookup(n.name) ?? []
+    l.push(i)
+    db.by.insert(n.name.clone(), move l)
+    db.all.push(move n)
+    i
+}
+
+pub fn Db.find_exact(db: Db, name: str, arch: str) -> Option<u64> {
+    let l = db.by.get_view(name) ?? return .None
+    for k in 0..l.len() { let i = l[k]; if db.all[i].arch == arch || arch.len() == 0 { return .Some(i) } }
+    // A package that is gone may come back as one for all processors.
+    for k in 0..l.len() { let i = l[k]; if db.all[i].state == "not-installed" || arch == "all" || db.all[i].arch == "all" { return .Some(i) } }
+    .None
+}
+
+/// `name` or `name:arch`.
+pub fn Db.find(db: Db, what: str) -> Option<u64> {
+    let c = at_byte(what, ':')
+    let name = what[0..c].clone()
+    let arch = if c < what.len() { what[c + 1..].clone() } else { "" }
+    db.find_exact(name, if arch == "any" || arch == "native" { "" } else { arch })
+}
+
+pub fn Inst.here(n: Inst) -> bool { n.state != "not-installed" && n.state != "config-files" }
+/// Working, as far as others that depend on it care.
+pub fn Inst.works(n: Inst) -> bool { n.state == "installed" || n.state == "triggers-pending" || n.state == "triggers-awaited" }
+/// How dpkg names it where two kinds of it can stand side by side.
+pub fn Inst.label(n: Inst) -> str { if n.same { "${n.name}:${n.arch}" } else { n.name.clone() } }
+
+pub fn Db.info(db: Db, i: u64, end_: str) -> str { "${db.dir}/info/${db.all[i].label()}.$end_" }
+
+/// One package as dpkg writes it.
+pub fn Db.write_one(db: Db, i: u64, mut o: std.bytes.Bytes) {
+    let n: view Inst = db.all[i]
+    let p = Para.new()
+    let q = n.para.clone()
+    q.set("Status", "${n.want} ${n.flag} ${n.state}")
+    for f in fields(FIELD_ORDER) { if q.at(f) is .Some(k) && (q.values[k].len() > 0) { p.names.push(f.clone()); p.values.push(q.values[k].clone()) } }
+    for k in 0..q.names.len() { if p.at(q.names[k]) is .None && q.values[k].len() > 0 { p.names.push(q.names[k].clone()); p.values.push(q.values[k].clone()) } }
+    p.write(mut o)
+}
+
+/// Writes the whole list, so that a power cut leaves the old or the new one.
+pub fn Db.save(mut db: Db) -> bool needs { Sys, std.os.Libc } {
+    let idx: Vec<u64> = [k for k in 0..db.all.len()]
+    idx.sort_by { a, b => { let c = db.all[a].name.cmp(db.all[b].name); if c == .Equal { db.all[a].arch.cmp(db.all[b].arch) } else { c } } }
+    let o = std.bytes.Bytes.with_capacity(1 << 20)
+    for i in idx {
+        let n: view Inst = db.all[i]
+        if n.state == "not-installed" && n.want != "hold" && n.want != "install" { continue }
+        db.write_one(i, mut o)
+    }
+    if exists("${db.dir}/status") { let _ = unlink("${db.dir}/status-old"); let _ = try Sys.c_link(cstr("${db.dir}/status").view_of(), cstr("${db.dir}/status-old").view_of()) }
+    if replace_file("${db.dir}/status", o, 420, true) != 0 { return false }
+    for n in list("${db.dir}/updates") { let _ = unlink("${db.dir}/updates/$n") }
+    true
+}
+
+/// Only one program at a time changes packages. Both locks are those that dpkg and apt take.
+pub fn Db.take_lock(mut db: Db, wait: bool) -> bool needs { Sys, std.os.Libc } {
+    if env_has("DPKG_FRONTEND_LOCKED") { return true }
+    for f in ["lock-frontend", "lock"] {
+        let fd = open("${db.dir}/$f", O_RDWR | O_CREAT, 416)
+        if fd < 0 { return false }
+        let l: [u64; 4] = [1, 0, 0, 0]
+        let at = Sys.c_addr64(mut l, b"\0", 0)
+        // fcntl: try, or wait for whoever has it.
+        let ok = try { Sys.c_syscall(72, fd.to_u64(), if wait { 7 } else { 6 }, at, 0, 0)? == 0 } catch { std.os.Errno { .. } => false }
+        if !ok || l[1].black_box() != 0 { close(fd); return false }
+        if f == "lock" { db.lock = fd } else { db.front = fd }
+    }
+    true
+}
+
+priv fn env_has(name: str) -> bool needs { Sys, std.os.Libc } { (read_text("/proc/self/environ") ?? "").contains("$name=") }
+
+/// The paths of a package, without the first one, `/.`.
+pub fn Db.files(db: Db, i: u64) -> Vec<str> needs { Sys, std.os.Libc } { (read_text(db.info(i, "list")) ?? "").split("\n").filter { l => l.len() > 0 && l != "/." } }
+
+pub fn Db.read_owners(mut db: Db) needs { Sys, std.os.Libc } {
+    if db.owners_read { return }
+    db.owners_read = true
+    for i in 0..db.all.len() { if db.all[i].state != "not-installed" { for f in db.files(i) { db.owned(f, i) } } }
+}
+
+pub fn Db.owned(mut db: Db, path: str, i: u64) {
+    let l = db.owners.lookup(path) ?? []
+    if !l.contains(i) { l.push(i); db.owners.insert(path.clone(), move l) }
+}
+
+pub fn Db.disowned(mut db: Db, path: str, i: u64) {
+    let l = db.owners.lookup(path) ?? return
+    l.retain { x => x != i }
+    if l.len() == 0 { let _ = db.owners.remove(path) } else { db.owners.insert(path.clone(), move l) }
+}
+
+/// Where a path of a package really lies, when somebody moved it aside.
+pub fn Db.placed(db: Db, path: str, by: str) -> str { for d in db.diverts { if d.from == path && d.by != by { return d.to.clone() } }; path.clone() }
+
+/// The lines of a file as they are. A name may begin with `#`.
+pub fn raw_lines(path: str) -> Vec<str> needs { Sys, std.os.Libc } { (read_text(path) ?? "").split("\n").filter { l => l.len() > 0 } }
+
+/// The configuration files of a package with the sums they had when they came.
+/// `old`: the package no longer has it. `leaves`: the package asked for it to go with an upgrade.
+pub struct Conf { path: str, sum: str, old: bool, leaves: bool }
+
+pub fn Inst.confs(n: Inst) -> Vec<Conf> {
+    let out: Vec<Conf> = []
+    for l in n.para.get("Conffiles").split("\n") { let f = fields(l); if f.len() >= 2 { out.push(Conf { path: f[0].clone(), sum: f[1].clone(), old: has(f, "obsolete"), leaves: has(f, "remove-on-upgrade") }) } }
+    out
+}
+
+pub fn Inst.set_confs(mut n: Inst, l: Vec<Conf>) {
+    if l.len() == 0 { n.para.drop("Conffiles"); return }
+    let t = ""
+    for c in l { t.push("\n ${c.path} ${c.sum}${if c.old { " obsolete" } else { "" }}${if c.leaves { " remove-on-upgrade" } else { "" }}") }
+    n.para.set("Conffiles", t)
+}
+
+pub fn md5_of(d: [u8]) -> str { let t = std.bytes.Bytes.new(); for b in std.crypto.md5(d) { t.push_hex(b.to_u64(), 2, std.enc.Case.Lower) }; std.text.from_utf8_lossy(t) }
+
+/// What a package calls itself for others: its name, and what it says it provides.
+pub fn Inst.offers(n: Inst, want: Need) -> bool {
+    if n.name == want.name { return want.op.len() == 0 || version_ok(n.version, want.op, want.version) }
+    let p = n.para.get("Provides")
+    if p.len() == 0 { return false }
+    for g in read_needs(p) { for q in g { if q.name == want.name && (want.op.len() == 0 || q.version.len() > 0 && version_ok(q.version, want.op, want.version)) { return true } } }
+    false
+}
+
+/// Whether a need is met by what works on the machine, and by what.
+pub fn Db.met(db: Db, any: Vec<Need>, configured: bool) -> bool {
+    for w in any { for n in db.all { if (if configured { n.works() } else { n.here() && n.state != "half-installed" }) && n.offers(w) { return true } } }
+    false
+}

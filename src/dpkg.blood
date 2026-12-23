@@ -1,0 +1,210 @@
+/// `dpkg`, `dpkg-query` and `dpkg-deb`: questions about versions, packages and archives.
+namespace bsys
+
+pub fn dpkg_deb(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    if args.len() < 2 { complain("dpkg-deb: error: need an action option and a file"); return 2 }
+    let what = args[0].clone()
+    let b = read_all_large(args[1]) ?? { complain("dpkg-deb: error: failed to read archive '${args[1]}': No such file or directory"); return 2 }
+    let bare = what == "-f" || what == "--field" || what == "-e" || what == "--control" || what == "-I" || what == "--info"
+    let d = read_deb(b.view_of(), bare) ?? { complain("dpkg-deb: error: '${args[1]}' is not a Debian format archive"); return 2 }
+    match what {
+        "-f" | "--field" => {
+            for f in control_files(d) {
+                if f.0 != "control" { continue }
+                let at: u64 = 0
+                let p = read_para(f.1.view_of(), mut at) ?? return 2
+                if args.len() == 2 { let o = std.bytes.Bytes.new(); p.write(mut o); let _ = write(1, o.view_range(0, o.len() - 1)) }
+                else if args.len() == 3 { if p.has(args[2]) { say("${p.get(args[2])}\n") } }
+                else { for i in 0..p.names.len() { for k in 2..args.len() { if lower(args[k]) == lower(p.names[i]) { say("${p.names[i]}: ${p.values[i]}\n") } } } }
+            }
+            0
+        }
+        "-c" | "--contents" => {
+            // Columns as tar makes them: they only ever get wider.
+            let wide: u64 = 19
+            let o = std.bytes.Bytes.new()
+            for m in tar_members(d.data) ?? return 2 {
+                let who = "${if m.user.len() > 0 { m.user.clone() } else { "${m.uid}" }}/${if m.group.len() > 0 { m.group.clone() } else { "${m.gid}" }}"
+                let size_ = if m.kind == '3' || m.kind == '4' { "${m.major},${m.minor}" } else { "${m.size}" }
+                wide = std.num.max(wide, who.len() + 1 + size_.len())
+                let t = stamp(((m.mtime).to_i64() + zone_shift(m.mtime)).to_u64() * SEC)
+                o.push_str("${mode_text(m)} $who${" ".repeat(wide - who.len() - size_.len())}$size_ ${t[0..10].clone()} ${t[11..16].clone()} .${m.name}${if m.kind == '5' && m.name != "/" { "/" } else { "" }}${if m.kind == '2' { " -> ${m.link}" } else if m.kind == '1' { " link to ${m.link}" } else { "" }}\n")
+            }
+            let _ = write(1, o)
+            0
+        }
+        "-x" | "--extract" | "-X" | "--vextract" => { if args.len() < 3 { return 2 }; if extract(d.data, args[2]) { 0 } else { 2 } }
+        "-e" | "--control" => { let to = if args.len() > 2 { args[2].clone() } else { "DEBIAN" }; if extract(d.control, to) { 0 } else { 2 } }
+        "--fsys-tarfile" => { let _ = write(1, d.data); 0 }
+        "--ctrl-tarfile" => { let _ = write(1, d.control); 0 }
+        _ => { complain("dpkg-deb: error: unknown option $what"); 2 }
+    }
+}
+
+pub fn read_all_large(path: str) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    let fd = open(path, O_RDONLY, 0)
+    if fd < 0 { return .None }
+    let size_: u64 = if fd_info(fd) is .Some(i) && i.is_file() { i.size } else { close(fd); return .None }
+    let b = read_part(fd, Part { file: 0, from: 0, to: size_ })
+    close(fd)
+    if b.len() == size_ { .Some(b) } else { .None }
+}
+
+priv fn mode_text(m: Member) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(match m.kind { '5' => 'd', '2' => 'l', '1' => 'h', '3' => 'c', '4' => 'b', '6' => 'p', _ => '-' })
+    for i in 0..3 {
+        let x = m.mode >> (6 - i.to_u32() * 3)
+        b.push_byte(if x & 4 != 0 { 'r' } else { '-' })
+        b.push_byte(if x & 2 != 0 { 'w' } else { '-' })
+        let more = m.mode >> (11 - i.to_u32()) & 1 != 0
+        b.push_byte(if more { if i == 2 { if x & 1 != 0 { 't' } else { 'T' } } else if x & 1 != 0 { 's' } else { 'S' } } else if x & 1 != 0 { 'x' } else { '-' })
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Unpacks a tar into a folder, as `dpkg-deb -x` does.
+pub fn extract(d: [u8], to: str) -> bool needs { Sys, std.os.Libc } {
+    let all = tar_members(d) ?? return false
+    let root = Sys.c_getuid() == 0
+    let _ = mkdirs(to, 493)
+    let top = before(to, "/") ?? to.clone()
+    for m in all {
+        let p = if m.name == "/" { top.clone() } else { "$top${m.name}" }
+        let ok = match m.kind {
+            '5' => mkdirs(p, m.mode) == 0
+            '2' => { if link_info(p) is .Some(_) { let _ = unlink(p) }; symlink(m.link, p) == 0 }
+            '1' => { if link_info(p) is .Some(_) { let _ = unlink(p) }; try { Sys.c_link(cstr("$top${clean_path("/${m.link}")}").view_of(), cstr(p).view_of())? == 0 } catch { std.os.Errno { .. } => false } }
+            '0' => { if link_info(p) is .Some(_) { let _ = unlink(p) }; let fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | 0x20000, 384); let r = fd >= 0 && write(fd, d[m.at..m.at + m.size]) == 0; close(fd); r }
+            _ => true
+        }
+        if !ok { complain("dpkg-deb: error: $p can't be made"); return false }
+        if m.kind == '1' { continue }
+        if root { let _ = Sys.c_lchown(cstr(p).view_of(), m.uid, m.gid) }
+        if m.kind != '2' { let _ = Sys.c_chmod(cstr(p).view_of(), m.mode) }
+    }
+    // Times last, because making files in a folder changes the folder's.
+    for m in all { if m.kind != '1' { set_mtime(if m.name == "/" { top.clone() } else { "$top${m.name}" }, m.mtime) } }
+    true
+}
+
+pub fn set_mtime(path: str, t: u64) needs { Sys, std.os.Libc } {
+    let b = cstr(path)
+    let len = b.len()
+    let at = Sys.c_addr(mut b.slice_mut(0, len), b"\0", 0)
+    let v: [u64; 4] = [t, 0, t, 0]
+    let w = Sys.c_addr64(mut v, b"\0", 0)
+    // utimensat, not following a link
+    let _ = try Sys.c_syscall(280, 0xffff_ff9c, at, w, 0x100, 0)
+    if b.byte(0).black_box() == 0 || v[1].black_box() != 0 { return }
+}
+
+pub fn dpkg(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    if args.len() == 0 { complain("dpkg: error: need an action option"); return 2 }
+    match args[0] {
+        "--compare-versions" => {
+            if args.len() != 4 { complain("dpkg: error: --compare-versions takes three arguments: <version> <relation> <version>"); return 2 }
+            for v in [args[1].clone(), args[3].clone()] { if v.ends_with("-") || v.contains(" ") { complain("dpkg: error: version '$v' has bad syntax"); return 2 } }
+            // An empty version is older than every other, unless the relation says otherwise (`lt-nl`).
+            let nl = args[2].ends_with("-nl")
+            let op = before(args[2], "-nl") ?? args[2].clone()
+            if args[1].len() == 0 || args[3].len() == 0 {
+                let c: i32 = if args[1].len() == args[3].len() { 0 } else if (args[1].len() == 0) != nl { -1 } else { 1 }
+                let ok = match op { "lt" | "<<" => c < 0, "le" | "<=" | "<" => c <= 0, "eq" | "=" => c == 0, "ne" => c != 0, "ge" | ">=" | ">" => c >= 0, _ => c > 0 }
+                return if ok { 0 } else { 1 }
+            }
+            if version_ok(args[1], op, args[3]) { 0 } else { 1 }
+        }
+        "--validate-version" | "--validate-pkgname" | "--validate-archname" | "--validate-trigname" => {
+            let args = args.filter { a => a != "--" }
+            if args.len() != 2 { complain("dpkg: error: ${args[0]} takes one <string> argument"); return 2 }
+            let v = args[1].clone()
+            let name = args[0] == "--validate-pkgname" || args[0] == "--validate-archname"
+            let ok = v.len() > 0 && !(name && !(v[0..1] >= "0" && v[0..1] <= "9" || v[0..1] >= "a" && v[0..1] <= "z"))
+            let vb: [u8] = v
+            for c in vb { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c == '-' || c == '+' || c == '.' || !name && (c > ' ' && c < 127)) { ok = false } }
+            if args[0] == "--validate-version" && (v.ends_with("-") || v.starts_with(":") || v.len() > 0 && !(v[0..1] >= "0" && v[0..1] <= "9")) { complain("dpkg: warning: version '$v' has bad syntax"); return 1 }
+            if ok { 0 } else { complain("dpkg: error: '$v' is not valid"); 1 }
+        }
+        "--print-architecture" => { say("amd64\n"); 0 }
+        "--print-foreign-architectures" => { for a in raw_lines("${admin_dir()}/arch") { if a != "amd64" { say("$a\n") } }; 0 }
+        "--add-architecture" | "--remove-architecture" => {
+            if args.len() != 2 { complain("dpkg: error: ${args[0]} takes one argument"); return 2 }
+            let l = raw_lines("${admin_dir()}/arch").filter { a => a != args[1] }
+            if l.len() == 0 { l.push("amd64") }
+            if args[0] == "--add-architecture" && args[1] != "amd64" { l.push(args[1].clone()) }
+            if replace_file("${admin_dir()}/arch", "${join(l, "\n")}\n", 420, true) == 0 { 0 } else { complain("dpkg: error: can't write the list of architectures"); 2 }
+        }
+        "-l" | "--list" | "-s" | "--status" | "-L" | "--listfiles" | "-S" | "--search" | "-p" | "--print-avail" => dpkg_query(args)
+        "--get-selections" | "--set-selections" | "--clear-selections" => selections(args)
+        "-C" | "--audit" | "-V" | "--verify" => looked_over(args)
+        "--assert-support-predepends" | "--assert-working-epoch" | "--assert-long-filenames" | "--assert-multi-conrep" | "--assert-multi-arch" | "--assert-versioned-provides" | "--assert-protected-field" => 0
+        "--update-avail" | "--merge-avail" | "--clear-avail" | "--forget-old-unavail" => 0
+        "--version" => { say("Debian 'dpkg' package management program version 1.22.22 (bsys).\n"); 0 }
+        "-x" | "-X" | "-c" | "-f" | "-e" | "-I" | "--extract" | "--contents" | "--field" | "--control" | "--info" | "--fsys-tarfile" | "--ctrl-tarfile" => dpkg_deb(args)
+        _ => dpkg_change(args)
+    }
+}
+
+/// What a person wants for each package: `install`, `hold`, `deinstall` or `purge`.
+priv fn selections(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let db = Db.read(admin_dir())
+    let missed: Vec<str> = []
+    if args[0] == "--get-selections" {
+        let out = std.bytes.Bytes.new()
+        for i in matching(db, args.slice(1, args.len()), false, mut missed) {
+            let n = db.all[i].label()
+            // Names fill up to column 48 with tabs.
+            let tabs: u64 = if n.len() >= 48 { 1 } else { (48 - n.len() + 7) / 8 }
+            out.push_str("$n${"\t".repeat(tabs)}${db.all[i].want}\n")
+        }
+        let _ = write(1, out)
+        for m in missed { complain("dpkg: no packages found matching $m") }
+        return 0
+    }
+    if Sys.c_getuid() != 0 { complain("dpkg: error: requested operation requires superuser privilege"); return 2 }
+    if !db.take_lock(false) { complain("dpkg: error: dpkg frontend lock was locked by another process"); return 2 }
+    if args[0] == "--clear-selections" { for i in 0..db.all.len() { if db.all[i].para.get("Essential") != "yes" && db.all[i].want != "purge" { db.all[i].want = "deinstall" } }; return if db.save() { 0 } else { 2 } }
+    for l in read_input().split("\n") {
+        let f = fields(l)
+        if f.len() == 0 || f[0].starts_with("#") { continue }
+        if f.len() != 2 || !has(["install", "hold", "deinstall", "purge"], f[1]) { complain("dpkg: error: unexpected line in selections: $l"); return 2 }
+        let i = db.find(f[0]) ?? { complain("dpkg: warning: package not in status nor available database: ${f[0]}"); continue }
+        db.all[i].want = f[1].clone()
+    }
+    if db.save() { 0 } else { 2 }
+}
+
+/// `--audit`: what is half done. `--verify`: which files are no longer as they came.
+priv fn looked_over(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let db = Db.read(admin_dir())
+    let missed: Vec<str> = []
+    let l = matching(db, args.slice(1, args.len()), false, mut missed)
+    let code: u8 = 0
+    if args[0] == "-C" || args[0] == "--audit" {
+        for s in ["unpacked", "half-configured", "half-installed", "triggers-awaited", "triggers-pending"] {
+            let some = false
+            for i in l {
+                if db.all[i].state != s { continue }
+                if !some { say("The following packages are $s:\n") }
+                some = true; code = 1
+                say(" ${db.all[i].label()} ${field_of(db, i, "binary:Summary")}\n")
+            }
+        }
+        return code
+    }
+    for i in l {
+        if !db.all[i].here() { continue }
+        let confs = db.all[i].confs()
+        let sums: Vec<(str, str, bool)> = []
+        for m in raw_lines(db.info(i, "md5sums")) { if m.len() > 34 { sums.push((m[0..32].clone(), "/${m[34..]}", false)) } }
+        for c in confs { if !c.old && !c.leaves { sums.push((c.sum.clone(), c.path.clone(), true)) } }
+        for s in sums {
+            let p = db.placed(s.1, db.all[i].name)
+            let kind = if s.2 { "c" } else { " " }
+            let b = read_all_large(p) ?? { code = 1; say("${if link_info(p) is .None { "missing  " } else { "??5??????" }} $kind ${s.1}\n"); continue }
+            if md5_of(b.view_of()) != s.0 { code = 1; say("??5?????? $kind ${s.1}\n") }
+        }
+    }
+    code
+}

@@ -1,0 +1,105 @@
+/// Control files: paragraphs of `Name: value` lines, where a line that begins with a blank goes on
+/// with the value before it (deb822(5)).
+namespace bsys
+
+/// One paragraph. Names keep their size and order.
+pub struct Para { names: Vec<str>, values: Vec<str> }
+
+pub fn Para.new() -> Para { Para { names: [], values: [] } }
+
+pub fn Para.at(p: Para, name: str) -> Option<u64> { p.names.find_index({ n => n == name || n.len() == name.len() && std.bytes.eq_ignore_ascii_case(n, 0, n.len(), name) }) }
+pub fn Para.get(p: Para, name: str) -> str { if p.at(name) is .Some(i) { p.values[i].clone() } else { "" } }
+pub fn Para.has(p: Para, name: str) -> bool { p.at(name) is .Some(_) }
+
+pub fn Para.set(mut p: Para, name: str, value: str) {
+    if p.at(name) is .Some(i) { p.values[i] = value.clone() } else { p.names.push(name.clone()); p.values.push(value.clone()) }
+}
+
+pub fn Para.drop(mut p: Para, name: str) { if p.at(name) is .Some(i) { let _ = try p.names.remove(i); let _ = try p.values.remove(i) } }
+
+/// Reads the paragraph at `at`, and moves on to the next one. `None` at the end.
+pub fn read_para(d: [u8], mut at: u64) -> Option<Para> {
+    let p = Para.new()
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let l = d[at..e]
+        at = std.num.min(e + 1, d.len())
+        let bare = true
+        for c in l { if !is_blank(c) { bare = false; break } }
+        if bare { if p.names.len() > 0 { return .Some(p) }; if e >= d.len() { break }; continue }
+        if l[0] == '#' { continue }
+        if (l[0] == ' ' || l[0] == '\t') && p.values.len() > 0 {
+            let k = p.values.len() - 1
+            p.values[k].push("\n")
+            p.values[k].push(std.text.from_utf8_lossy(l))
+            continue
+        }
+        let c = std.bytes.find_byte(l, 0, l.len(), ':')
+        if c == l.len() { continue }
+        p.names.push(std.text.from_utf8_lossy(l[0..c]))
+        p.values.push(std.text.from_utf8_lossy(l[c + 1..]).trim_start())
+    }
+    if p.names.len() > 0 { .Some(p) } else { .None }
+}
+
+pub fn Para.write(p: Para, mut out: std.bytes.Bytes) {
+    for i in 0..p.names.len() {
+        out.push_str(p.names[i])
+        out.push_byte(':')
+        // A value that begins on the next line has no blank after the colon.
+        if p.values[i].len() > 0 && !p.values[i].starts_with("\n") { out.push_byte(' ') }
+        out.push_str(p.values[i])
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+}
+
+/// One package in a list such as `Depends:`, with what has to hold for its version.
+pub struct Need { name: str, arch: str, op: str, version: str }
+
+/// `a (>= 1) | b, c:any [amd64] <!nocheck>`: groups with `,` between, choices with `|`.
+pub fn read_needs(v: str) -> Vec<Vec<Need>> {
+    let out: Vec<Vec<Need>> = []
+    for g in v.split(",") {
+        let any: Vec<Need> = []
+        for w in g.split("|") {
+            let t = w.trim()
+            if t.len() == 0 { continue }
+            let n = Need { name: "", arch: "", op: "", version: "" }
+            let b: [u8] = t
+            let i: u64 = 0
+            while i < b.len() && !is_blank(b[i]) && b[i] != '(' && b[i] != '[' && b[i] != '<' { i += 1 }
+            let name = t[0..i].clone()
+            let c = at_byte(name, ':')
+            n.name = name[0..c].clone()
+            if c < name.len() { n.arch = name[c + 1..].clone() }
+            let p = at_byte(t, '(')
+            if p < t.len() {
+                let q = std.bytes.find_byte(b, p, b.len(), ')')
+                let inner = t[p + 1..q].trim()
+                let d: [u8] = inner
+                let k: u64 = 0
+                while k < d.len() && (d[k] == '<' || d[k] == '>' || d[k] == '=') { k += 1 }
+                n.op = if k == 0 { "=" } else { inner[0..k].clone() }
+                n.version = inner[k..].trim()
+            }
+            any.push(move n)
+        }
+        if any.len() > 0 { out.push(move any) }
+    }
+    out
+}
+
+test "paragraphs and what they need" {
+    let at: u64 = 0
+    let d = b"\nPackage: a\nDescription: x\n y\n .\nConffiles:\n /etc/a 12\n\n\nPackage: b\n"
+    let p = read_para(d, mut at) ?? Para.new()
+    assert p.get("package") == "a" && p.get("Description") == "x\n y\n ." && p.get("Conffiles") == "\n /etc/a 12"
+    let q = read_para(d, mut at) ?? Para.new()
+    assert q.get("Package") == "b" && read_para(d, mut at) is .None
+    let o = std.bytes.Bytes.new()
+    p.write(mut o)
+    assert o.to_str()? == "Package: a\nDescription: x\n y\n .\nConffiles:\n /etc/a 12\n\n"
+    let n = read_needs("libc6 (>= 2.38), a:any | b(=1.0) [amd64], ")
+    assert n.len() == 2 && n[0][0].op == ">=" && n[0][0].version == "2.38" && n[1][0].arch == "any" && n[1][1].name == "b" && n[1][1].version == "1.0"
+}

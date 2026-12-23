@@ -18,7 +18,7 @@ priv fn words_given() -> Call needs { std.sys.Env } {
     while std.os.arg_bytes(args.len()) is .Some(w) { args.push(std.text.from_utf8_lossy(w)) }
     let me = if std.os.argv0_bytes() is .Some(w) { base_of(std.text.from_utf8_lossy(w)) } else { "bsys" }
     // Names under which other programs know its parts.
-    if me != "bsys" && me != "init" && (me.ends_with("ctl") || me.starts_with("systemd-") || has(["reboot", "poweroff", "halt", "shutdown", "telinit", "runlevel"], me)) { return Call { verb: me, args } }
+    if me != "bsys" && me != "init" && (me.ends_with("ctl") || me.starts_with("systemd-") || me.starts_with("dpkg") || has(["reboot", "poweroff", "halt", "shutdown", "telinit", "runlevel"], me)) { return Call { verb: me, args } }
     if args.len() == 0 { return Call { verb: "--help", args } }
     let verb = args[0].clone()
     Call { verb, args: args.slice(1, args.len()) }
@@ -30,6 +30,14 @@ priv fn run(c: Call) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         "log" => logger(c.args)
         "keep" => keep()
         "reboot" | "poweroff" | "halt" | "shutdown" | "telinit" | "runlevel" => turn_off(c.verb, c.args)
+        "dpkg" => dpkg(c.args)
+        "dpkg-deb" => dpkg_deb(c.args)
+        "dpkg-query" => dpkg_query(c.args)
+        "dpkg-divert" => dpkg_divert(c.args)
+        "dpkg-statoverride" => dpkg_statoverride(c.args)
+        "dpkg-trigger" => dpkg_trigger(c.args)
+        "dpkg-realpath" => dpkg_realpath(c.args)
+        "dpkg-maintscript-helper" => maintscript_helper(c.args)
         "bus" => bus(c.args)
         "tmpfiles" | "systemd-tmpfiles" => tmpfiles(c.args)
         "sysusers" | "systemd-sysusers" => sysusers(c.args)

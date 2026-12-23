@@ -18,6 +18,7 @@ pub shareable extern service Sys {
     fn c_readlink(@ptr path: [u8], mut b: [u8]) -> i64 = "readlink";
     fn c_symlink(@ptr text: [u8], @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlink";
     fn c_rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+    fn c_link(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "link";
     fn c_unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
     fn c_mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
     fn c_rmdir(@ptr path: [u8]) -> i32 = "rmdir";

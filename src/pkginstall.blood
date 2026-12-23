@@ -1,0 +1,846 @@
+/// Putting packages on the machine and taking them away, with their own scripts, in the order that
+/// Debian's policy lays down (chapters 6 and 7).
+///
+/// A power cut at any point leaves something that the next start finishes or takes back by itself:
+///
+///   1. `begin` is written down. The new files are laid beside the old ones as `NAME.dpkg-new`.
+///   2. All of them are on the disk, and `commit` is written down.
+///   3. The new files take the places of the old ones, one rename each, and the list is written.
+///
+/// Before `commit` everything is taken back, after it everything is finished.
+namespace bsys
+
+pub struct Tools {
+    db: Db, quiet: bool, force: Vec<str>, bad: Vec<str>, said_db: bool, last: u64
+    /// Triggers that somebody set off, for packages that wait for them.
+    waiting: Vec<(str, str)>, watched: Vec<(str, str, bool)>, watched_read: bool
+}
+
+pub fn Tools.new(dir: str) -> Tools needs { Sys, std.os.Libc } { Tools { db: Db.read(dir), quiet: false, force: [], bad: [], said_db: false, last: 0, waiting: [], watched: [], watched_read: false } }
+
+/// Text on the way: like dpkg's own, so that a person sees what they know.
+fn Tools.tell(t: Tools, text: str) needs { Sys, std.os.Libc } { if !t.quiet { say("$text\n") } }
+
+fn Tools.forced(t: Tools, what: str) -> bool { has(t.force, what) || has(t.force, "all") }
+
+priv const JOURNAL: str = "/var/lib/bsys/packages"
+
+/// Keeps a line about what is going on, on the disk before anything is done.
+priv fn note_step(text: str) needs { Sys, std.os.Libc } {
+    let _ = mkdirs(JOURNAL, 448)
+    if text.len() == 0 { let _ = unlink("$JOURNAL/step") } else { let _ = replace_file("$JOURNAL/step", text, 384, true) }
+}
+
+/// Runs a script of a package. Answers its exit status; 0 when there is none.
+fn Tools.script(mut t: Tools, file: str, name: str, i: u64, args: Vec<str>) -> i32 needs { Sys, std.os.Libc } {
+    if !exists(file) { return 0 }
+    let n = t.db.all[i].clone()
+    let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
+    let at = Sys.c_addr64(mut a, b"\0", 0)
+    let words_: Vec<str> = [file.clone()]
+    for w in args { words_.push(w.clone()) }
+    let w = CWords.new(words_)
+    let vars: Vec<str> = []
+    for v in (read_text("/proc/self/environ") ?? "").split("\0") { if v.len() > 0 { vars.push(v.clone()) } }
+    let count: u64 = 0
+    for x in t.db.all { if x.name == n.name && x.here() { count += 1 } }
+    for v in ["DPKG_MAINTSCRIPT_PACKAGE=${n.name}", "DPKG_MAINTSCRIPT_ARCH=${n.arch}", "DPKG_MAINTSCRIPT_NAME=$name", "DPKG_MAINTSCRIPT_PACKAGE_REFCOUNT=${std.num.max(count, 1)}", "DPKG_ADMINDIR=${t.db.dir}", "DPKG_ROOT=", "DPKG_RUNNING_VERSION=1.22.22", "DPKG_FORCE=security-mac,downgrade${if t.force.len() > 0 { ",${join(t.force, ",")}" } else { "" }}", "DPKG_FRONTEND_LOCKED=true"] { put(mut vars, v) }
+    if value_of(vars, "PATH").len() == 0 { vars.push("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") }
+    let e = CWords.new(vars)
+    // The script calls dpkg's tools, and those read the list from the disk.
+    let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    if pid == 0 {
+        let _ = Sys.c_umask(18)
+        let _ = try Sys.c_chdir(b"/\0")
+        let _ = try Sys.c_execve(cstr(file).view_of(), w.at.view_of(), e.at.view_of())
+        // Without a first line that names a shell.
+        Sys.c_exit(126)
+    }
+    if pid < 0 || a[4].black_box() != 17 || !w.alive() || !e.alive() { return 127 }
+    let st: i32 = 0
+    while Sys.c_waitpid(pid.to_i32(), mut st, 0) < 0 { sleep_ms(1) }
+    // Triggers and aside-moved files that the script asked for.
+    t.reread()
+    let code = if st & 0x7f != 0 { 128 + (st & 0x7f) } else { st >> 8 & 0xff }
+    if code != 0 { complain("dpkg: error: ${n.label()} package $name script ${if args.len() > 0 { "($file ${args[0]}) " } else { "" }}returned error exit status $code") }
+    code
+}
+
+/// What a script may have changed behind our back.
+fn Tools.reread(mut t: Tools) needs { Sys, std.os.Libc } {
+    let l = (read_text("${t.db.dir}/diversions") ?? "").split("\n")
+    t.db.diverts.clear()
+    let i: u64 = 0
+    while i + 2 < l.len() { t.db.diverts.push(Divert { from: l[i].clone(), to: l[i + 1].clone(), by: l[i + 2].clone() }); i += 3 }
+    t.db.owns.clear()
+    for x in (read_text("${t.db.dir}/statoverride") ?? "").split("\n") { let f = fields(x); if f.len() == 4 { t.db.owns.push(Own { user: f[0].clone(), group: f[1].clone(), mode: octal(f[2]) ?? 420, path: f[3].clone() }) } }
+    let un = "${t.db.dir}/triggers/Unincorp"
+    if info(un) is .Some(x) && x.size > 0 {
+        for q in raw_lines(un) { let f = fields(q); if f.len() >= 1 { t.fire(f[0], if f.len() > 1 { f[1].clone() } else { "" }) } }
+        let _ = replace_file(un, "", 420, false)
+    }
+}
+
+// Triggers
+
+fn Tools.read_watched(mut t: Tools) needs { Sys, std.os.Libc } {
+    if t.watched_read { return }
+    t.watched_read = true
+    t.watched.clear()
+    for i in 0..t.db.all.len() {
+        if !t.db.all[i].here() || t.db.all[i].state == "unpacked" && false { continue }
+        for l in lines_in(t.db.info(i, "triggers")) { let f = fields(l); if f.len() == 2 && f[0].starts_with("interest") { t.watched.push((f[1].clone(), t.db.all[i].label(), f[0].ends_with("-noawait"))) } }
+    }
+}
+
+priv fn waits(x: str, label: str) -> bool { x == label || x == "$label/noawait" }
+
+/// Keeps dpkg's own list of who waits for what.
+fn Tools.write_watched(mut t: Tools, label: str, here: bool) needs { Sys, std.os.Libc } {
+    let dir = "${t.db.dir}/triggers"
+    let want: Vec<(str, str)> = []
+    if here { for l in lines_in("${t.db.dir}/info/$label.triggers") { let f = fields(l); if f.len() == 2 && f[0].starts_with("interest") { want.push((f[1].clone(), if f[0].ends_with("-noawait") { "$label/noawait" } else { label.clone() })) } } }
+    let old = raw_lines("$dir/File")
+    let now: Vec<str> = []
+    for l in old {
+        let f = fields(l)
+        if f.len() < 2 || !waits(f[1], label) { now.push(l.clone()); continue }
+    }
+    for w in want { if w.0.starts_with("/") && !has(now, "${w.0} ${w.1}") { now.push("${w.0} ${w.1}") } }
+    if join(old, "\n") != join(now, "\n") { let _ = replace_file("$dir/File", if now.len() > 0 { "${join(now, "\n")}\n" } else { "" }, 420, false) }
+    for n in list(dir) {
+        if n == "File" || n == "Lock" || n == "Unincorp" { continue }
+        let l = raw_lines("$dir/$n")
+        let k = l.find_index({ x => waits(x, label) }) ?? continue
+        if want.find_index({ w => w.0 == n && w.1 == l[k] }) is .Some(_) { continue }
+        let _ = try l.remove(k)
+        if l.len() == 0 { let _ = unlink("$dir/$n") } else { let _ = replace_file("$dir/$n", "${join(l, "\n")}\n", 420, false) }
+    }
+    for w in want {
+        if w.0.starts_with("/") { continue }
+        let l = raw_lines("$dir/${w.0}")
+        if !has(l, w.1) { l.push(w.1.clone()); let _ = replace_file("$dir/${w.0}", "${join(l, "\n")}\n", 420, false) }
+    }
+}
+
+/// Somebody set off a trigger: those who are interested have work to do later.
+fn Tools.fire(mut t: Tools, name: str, by: str) needs { Sys, std.os.Libc } {
+    t.read_watched()
+    for w in t.watched { if w.0 == name { let p = (w.1.clone(), name.clone()); if t.waiting.find_index({ x => x.0 == p.0 && x.1 == p.1 }) is .None { t.waiting.push(p) } } }
+    let _ = by
+}
+
+/// A file came or went: triggers named after its folder, or a folder above, go off.
+fn Tools.touched(mut t: Tools, path: str) needs { Sys, std.os.Libc } {
+    t.read_watched()
+    let hit: Vec<str> = []
+    for w in t.watched { if w.0.starts_with("/") && (path == w.0 || path.starts_with(w.0) && path.len() > w.0.len() && path[w.0.len()..w.0.len() + 1] == "/") { add_new(mut hit, w.0) } }
+    for h in hit { t.fire(h, "") }
+}
+
+/// Marks what waits, so that it survives the end of this program.
+fn Tools.mark_waiting(mut t: Tools) {
+    for w in t.waiting.clone() {
+        let i = t.db.find(w.0) ?? continue
+        if t.db.all[i].state != "installed" && t.db.all[i].state != "triggers-pending" && t.db.all[i].state != "triggers-awaited" { continue }
+        let have = fields(t.db.all[i].para.get("Triggers-Pending"))
+        if !has(have, w.1) { have.push(w.1.clone()) }
+        t.db.all[i].para.set("Triggers-Pending", join(have, " "))
+        t.db.all[i].state = "triggers-pending"
+    }
+    t.waiting.clear()
+}
+
+/// Whether everything it needs works. When told to pass over what isn't there, only what is about to
+/// be set up counts as missing.
+fn Tools.needs_met(t: Tools, i: u64) -> bool {
+    for g in read_needs("${t.db.all[i].para.get("Pre-Depends")},${t.db.all[i].para.get("Depends")}") { if !t.db.met(g, true) && (!t.forced("depends") || t.db.met(g, false)) { return false } }
+    true
+}
+
+/// Lets the packages do what triggers asked of them.
+pub fn Tools.run_triggers(mut t: Tools) -> bool needs { Sys, std.os.Libc } {
+    let ok = true
+    for _ in 0..20 {
+        t.mark_waiting()
+        let some = false
+        for i in 0..t.db.all.len() {
+            // Not before everything it needs works itself.
+            if t.db.all[i].state != "triggers-pending" || !t.needs_met(i) { continue }
+            some = true
+            let names_ = t.db.all[i].para.get("Triggers-Pending")
+            t.tell("Processing triggers for ${t.db.all[i].label()} (${t.db.all[i].version}) ...")
+            t.db.all[i].para.drop("Triggers-Pending")
+            t.db.all[i].state = "half-configured"
+            let _ = t.db.save()
+            if t.script(t.db.info(i, "postinst"), "postinst", i, ["triggered", names_]) != 0 { ok = false; t.bad.push(t.db.all[i].label()); let _ = t.db.save(); continue }
+            t.db.all[i].state = "installed"
+            let _ = t.db.save()
+        }
+        if !some && t.waiting.len() == 0 { break }
+    }
+    ok
+}
+
+// Unpacking
+
+/// Takes a package file and puts its files in place. The package still has to be configured.
+pub fn Tools.unpack(mut t: Tools, path: str) -> bool needs { Sys, std.os.Libc } {
+    let b = read_all_large(path) ?? { complain("dpkg: error: cannot access archive '$path': No such file or directory"); return false }
+    let d = read_deb(b.view_of(), false) ?? { complain("dpkg-deb: error: '$path' is not a Debian format archive"); return false }
+    let members = tar_members(d.data) ?? { complain("dpkg: error processing archive $path: its files can't be read"); return false }
+    let ctl = control_files(d)
+    let at: u64 = 0
+    let para = Para.new()
+    for c in ctl { if c.0 == "control" { para = read_para(c.1.view_of(), mut at) ?? Para.new() } }
+    let name = para.get("Package")
+    let arch = para.get("Architecture")
+    let version = para.get("Version")
+    if name.len() == 0 || version.len() == 0 { complain("dpkg: error processing archive $path: it has no name or version"); return false }
+    if arch != "all" && arch != "amd64" && !t.forced("architecture") { complain("dpkg: error processing archive $path (--unpack): package architecture ($arch) does not match system (amd64)"); return false }
+    let fresh = Inst { name: name.clone(), arch: arch.clone(), version: version.clone(), want: "install", flag: "ok", state: "not-installed", same: para.get("Multi-Arch") == "same", para: para.clone() }
+    let i = t.db.find_exact(name, arch) ?? { t.tell("Selecting previously unselected package ${fresh.label()}."); t.db.add(fresh.clone()) }
+    t.last = i
+    let was = t.db.all[i].clone()
+    if was.state == "not-installed" { t.db.all[i] = fresh.clone(); was = fresh.clone() }
+    if !t.said_db { t.said_db = true; t.db.read_owners(); t.tell("(Reading database ... ${t.db.owners.len()} files and directories currently installed.)") }
+    if was.here() && version_ok(version, "<<", was.version) { complain("dpkg: warning: downgrading $name (${was.version}) to ($version)") }
+    t.tell("Preparing to unpack $path ...")
+    if was.want != "hold" { was.want = "install"; t.db.all[i].want = "install" }
+    let upgrade = was.here()
+    let old = was.version.clone()
+    if !t.ready_for(fresh, path) { return false }
+
+    // Everything that could be in the way is looked at before anything changes.
+    let confs: Vec<str> = []
+    for c in ctl { if c.0 == "conffiles" { for l in std.text.from_utf8_lossy(c.1.view_of()).split("\n") { let q = l.trim(); if q.len() > 0 { confs.push(after(q, "remove-on-upgrade ") ?? q) } } } }
+    let gone_confs: Vec<str> = []
+    for c in ctl { if c.0 == "conffiles" { for l in std.text.from_utf8_lossy(c.1.view_of()).split("\n") { if after(l.trim(), "remove-on-upgrade ") is .Some(q) { gone_confs.push(q) } } } }
+    let taken: Vec<(u64, str)> = []
+    let skip: Vec<str> = []
+    for m in members {
+        if m.kind == '5' || m.name == "/" { continue }
+        for o in t.db.owners.lookup(m.name) ?? [] {
+            if o == i || !t.db.all[o].here() || t.db.all[o].name == name && t.db.all[o].same && fresh.same { continue }
+            if t.db.placed(m.name, t.db.all[o].name) != t.db.placed(m.name, name) { continue }
+            if info(t.db.placed(m.name, name)) is .Some(x) && x.is_dir() { continue }
+            // The other one took this file over from us, so it keeps it.
+            if replaces(t.db.all[o], fresh) { skip.push(m.name.clone()); continue }
+            if replaces(fresh, t.db.all[o]) || t.forced("overwrite") { taken.push((o, m.name.clone())); continue }
+            complain("dpkg: error processing archive $path (--unpack):\n trying to overwrite '${m.name}', which is also in package ${t.db.all[o].label()} ${t.db.all[o].version}")
+            t.bad.push(path.clone())
+            return false
+        }
+    }
+
+    if skip.len() > 0 { members.retain { m => !has(skip, m.name) } }
+
+    // A copy that is still there after a power cut.
+    let keep_ = "$JOURNAL/${name}_$arch.deb"
+    let _ = mkdirs(JOURNAL, 448)
+    let _ = unlink(keep_)
+    if !(try { Sys.c_link(cstr(path).view_of(), cstr(keep_).view_of())? == 0 } catch { std.os.Errno { .. } => false }) { if replace_file(keep_, b, 384, true) != 0 { complain("dpkg: error: there is no room for a copy of $path"); return false } }
+    note_step("begin\n$name\n$arch\n$version\n${if upgrade { old.clone() } else { "" }}\n${was.state}\n")
+
+    // The scripts that come first.
+    let own = "$JOURNAL/new"
+    remove_tree(own)
+    let _ = mkdirs(own, 448)
+    for c in ctl { let _ = replace_file("$own/${c.0}", c.1.view_of(), if is_script(c.0) { 493 } else { 420 }, false) }
+    if upgrade && was.state != "half-installed" {
+        t.db.all[i].state = "half-configured"
+        let _ = t.db.save()
+        if was.works() || was.state == "half-configured" {
+            if t.script(t.db.info(i, "prerm"), "prerm", i, ["upgrade", version.clone()]) != 0 {
+                complain("dpkg: trying script from the new package instead ...")
+                if t.script("$own/prerm", "prerm", i, ["failed-upgrade", old.clone(), version.clone()]) != 0 {
+                    let back = t.script(t.db.info(i, "postinst"), "postinst", i, ["abort-upgrade", version.clone()]) == 0
+                    t.db.all[i].state = if back { "installed" } else { "half-configured" }
+                    if !back { t.db.all[i].flag = "reinstreq" }
+                    let _ = t.db.save()
+                    note_step("")
+                    return false
+                }
+            }
+        }
+    }
+    if !t.make_way(fresh, i) { t.take_back(i, was, version, false); return false }
+    t.db.all[i].state = "half-installed"
+    t.db.all[i].want = "install"
+    if !upgrade && was.state == "not-installed" { t.db.all[i].version = version.clone() }
+    let _ = t.db.save()
+    let pre: Vec<str> = if upgrade { ["upgrade", old.clone(), version.clone()] } else if was.state == "config-files" { ["install", old.clone(), version.clone()] } else { ["install"] }
+    if t.script("$own/preinst", "preinst", i, pre) != 0 { t.take_back(i, was, version, true); return false }
+    t.tell("Unpacking ${fresh.label()} ($version) ${if upgrade { "over ($old) " } else { "" }}...")
+
+    // Step 1: all new files, beside the old ones.
+    let made = t.lay_out(d.data, members, name, confs)
+    if !made { t.take_back(i, was, version, true); return false }
+    Sys.c_sync()
+    // Step 2: from here on there is no way back, only forward.
+    note_step("commit\n$name\n$arch\n$version\n${if upgrade { old.clone() } else { "" }}\n${was.state}\n")
+    t.settle(i, fresh, members, ctl, confs, gone_confs, taken, was)
+}
+
+priv fn is_script(n: str) -> bool { n == "preinst" || n == "postinst" || n == "prerm" || n == "postrm" || n == "config" }
+
+/// Whether one package may take files of another over: it says `Replaces:`.
+priv fn replaces(n: Inst, o: Inst) -> bool {
+    for g in read_needs(n.para.get("Replaces")) { for w in g { if w.name == o.name && (w.op.len() == 0 || version_ok(o.version, w.op, w.version)) || w.name != o.name && w.op.len() == 0 && o.offers(w) { return true } } }
+    false
+}
+
+/// `Pre-Depends:` has to hold before anything happens.
+fn Tools.ready_for(mut t: Tools, n: Inst, path: str) -> bool needs { Sys, std.os.Libc } {
+    for g in read_needs(n.para.get("Pre-Depends")) {
+        if t.db.met(g, true) || t.forced("depends") { continue }
+        // Something unpacked may be all that is missing.
+        let i: u64 = 0
+        while i < t.db.all.len() {
+            if t.db.all[i].state == "unpacked" || t.db.all[i].state == "half-configured" { let hit = false; for w in g { if t.db.all[i].offers(w) { hit = true } }; if hit && t.configure(i) { break } }
+            i += 1
+        }
+        if t.db.met(g, true) { continue }
+        complain("dpkg: regarding $path containing ${n.name}, pre-dependency problem:\n ${n.name} pre-depends on ${g[0].name}\n")
+        t.bad.push(path.clone())
+        return false
+    }
+    true
+}
+
+/// Which package on the machine says with `field` that it can't stand beside this one.
+fn Db.against(db: Db, n: Inst, me: u64, field: str) -> Option<u64> {
+    let names_: Vec<str> = [n.name.clone()]
+    for g in read_needs(n.para.get("Provides")) { for w in g { names_.push(w.name.clone()) } }
+    for i in 0..db.all.len() {
+        if i == me || !db.all[i].here() || db.all[i].name == n.name { continue }
+        let v = db.all[i].para.get(field)
+        if v.len() == 0 || names_.find_index({ x => v.contains(x) }) is .None { continue }
+        for g in read_needs(v) { for w in g { if n.offers(w) { return .Some(i) } } }
+    }
+    .None
+}
+
+/// Packages that can't stand beside the new one stop working, or go when they are to go anyway.
+fn Tools.make_way(mut t: Tools, n: Inst, me: u64) -> bool needs { Sys, std.os.Libc } {
+    if t.db.against(n, me, "Conflicts") is .Some(o) && !t.forced("conflicts") && !replaces(n, t.db.all[o]) {
+        complain("dpkg: regarding ${n.name} ${n.version}:\n ${t.db.all[o].label()} conflicts with ${n.name}, and is there\ndpkg: error: conflicting packages - not installing ${n.label()}")
+        return false
+    }
+    for field in ["Conflicts", "Breaks"] {
+        for g in read_needs(n.para.get(field)) {
+            for w in g {
+                for o in 0..t.db.all.len() {
+                    if o == me || !t.db.all[o].here() || !t.db.all[o].offers(w) || t.db.all[o].name == n.name { continue }
+                    if t.db.all[o].want == "deinstall" || t.db.all[o].want == "purge" { if !t.remove(o, false, n.name) { return false }; continue }
+                    if field == "Breaks" && t.db.all[o].works() {
+                        // It gets a newer version soon. Until then it counts as not working.
+                        t.tell("De-configuring ${t.db.all[o].label()} (${t.db.all[o].version}), to allow installation of ${n.name} (${n.version}) ...")
+                        if t.script(t.db.info(o, "prerm"), "prerm", o, ["deconfigure", "in-favour", n.name.clone(), n.version.clone()]) != 0 { return false }
+                        t.db.all[o].state = "unpacked"
+                        let _ = t.db.save()
+                        continue
+                    }
+                    if field == "Breaks" || t.forced("conflicts") { continue }
+                    if replaces(n, t.db.all[o]) { if !t.remove(o, false, n.name) { return false }; continue }
+                    complain("dpkg: error: ${n.name} conflicts with ${t.db.all[o].label()}")
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Goes back to how it was before, and tells the scripts so.
+fn Tools.take_back(mut t: Tools, i: u64, was: Inst, version: str, scripts: bool) needs { Sys, std.os.Libc } {
+    let own = "$JOURNAL/new"
+    t.sweep_new(i)
+    let ok = true
+    if scripts { ok = t.script("$own/postrm", "postrm", i, if was.here() { ["abort-upgrade", was.version.clone(), version.clone()] } else if was.state == "config-files" { ["abort-install", was.version.clone(), version.clone()] } else { ["abort-install"] }) == 0 }
+    let state = was.state.clone()
+    if was.here() && ok { if t.script(t.db.info(i, "postinst"), "postinst", i, ["abort-upgrade", version.clone()]) != 0 { state = "half-configured" } }
+    t.db.all[i] = was.clone()
+    t.db.all[i].state = if ok { state } else { "half-installed" }
+    if !ok { t.db.all[i].flag = "reinstreq" }
+    let _ = t.db.save()
+    note_step("")
+    remove_tree(own)
+    t.bad.push(was.name.clone())
+}
+
+/// Removes what step 1 laid out.
+fn Tools.sweep_new(mut t: Tools, i: u64) needs { Sys, std.os.Libc } {
+    for l in raw_lines("$JOURNAL/laid") { let _ = unlink("$l.dpkg-new") }
+    // Folders that only this made, the deepest first.
+    let dirs = raw_lines("$JOURNAL/folders")
+    dirs.reverse()
+    for l in dirs { let _ = Sys.c_rmdir(cstr(l).view_of()) }
+    let _ = i
+}
+
+/// Step 1. Folders are made, everything else gets a name of its own beside the old file.
+fn Tools.lay_out(mut t: Tools, d: [u8], members: Vec<Member>, name: str, confs: Vec<str>) -> bool needs { Sys, std.os.Libc } {
+    // First the list of what will be there, so that it can be found after a power cut.
+    let laid = std.bytes.Bytes.new()
+    for m in members { if m.kind != '5' { laid.push_str("${t.db.placed(m.name, name)}\n") } }
+    if replace_file("$JOURNAL/laid", laid, 384, true) != 0 { return false }
+    let made: Vec<str> = []
+    for m in members {
+        if m.name == "/" { continue }
+        let p = t.db.placed(m.name, name)
+        let own = t.db.owns.find_index({ o => o.path == m.name })
+        let uid = m.uid
+        let gid = m.gid
+        let mode = m.mode
+        // Names count more than numbers, because system users have other numbers on each machine.
+        if m.user.len() > 0 && m.user != "root" && find_user(m.user) is .Some(u) { uid = u.uid }
+        if m.group.len() > 0 && m.group != "root" && find_group(m.group) is .Some(g) { gid = g }
+        if own is .Some(k) { if find_user(after(t.db.owns[k].user, "#") ?? t.db.owns[k].user) is .Some(u) { uid = u.uid }; if find_group(after(t.db.owns[k].group, "#") ?? t.db.owns[k].group) is .Some(g) { gid = g }; mode = t.db.owns[k].mode }
+        if m.kind == '5' {
+            if info(p) is .Some(x) && x.is_dir() { continue }
+            // Something else is in the place of a folder.
+            if link_info(p) is .Some(_) { let _ = try Sys.c_rename(cstr(p).view_of(), cstr("$p.dpkg-tmp").view_of()) }
+            made.push(p.clone())
+            let _ = replace_file("$JOURNAL/folders", "${join(made, "\n")}\n", 384, false)
+            if mkdir(p, 448) != 0 { complain("dpkg: error: can't make the folder $p"); return false }
+            let _ = Sys.c_chown(cstr(p).view_of(), uid, gid)
+            let _ = Sys.c_chmod(cstr(p).view_of(), mode)
+            continue
+        }
+        let q = "$p.dpkg-new"
+        if link_info(q) is .Some(_) { remove_tree(q) }
+        let ok = match m.kind {
+            '0' => { let fd = open(q, O_WRONLY | O_CREAT | O_TRUNC | 0x20000, 384); let r = fd >= 0 && write(fd, d[m.at..m.at + m.size]) == 0; close(fd); r }
+            '2' => symlink(m.link, q) == 0
+            '1' => { let from = t.db.placed(clean_path("/${m.link}"), name); try { Sys.c_link(cstr("$from.dpkg-new").view_of(), cstr(q).view_of())? == 0 } catch { std.os.Errno { .. } => false } }
+            '6' => try { Sys.c_mkfifo(cstr(q).view_of(), 384)? == 0 } catch { std.os.Errno { .. } => false }
+            '3' | '4' => { device_node(q, m); true }
+            _ => false
+        }
+        if !ok { complain("dpkg: error: can't write $q (is the disk full?)"); return false }
+        if m.kind == '1' { continue }
+        let _ = Sys.c_lchown(cstr(q).view_of(), uid, gid)
+        if m.kind != '2' { let _ = Sys.c_chmod(cstr(q).view_of(), mode) }
+        set_mtime(q, m.mtime)
+    }
+    let _ = confs
+    true
+}
+
+priv fn device_node(path: str, m: Member) needs { Sys, std.os.Libc } {
+    let b = cstr(path)
+    let len = b.len()
+    let at = Sys.c_addr(mut b.slice_mut(0, len), b"\0", 0)
+    let _ = try Sys.c_syscall(133, at, if m.kind == '3' { 0x2180 } else { 0x6180 }, m.minor.to_u64() & 255 | m.major.to_u64() << 8, 0, 0)
+    if b.byte(0).black_box() == 0 { return }
+}
+
+/// Step 3, which can be done again from its beginning at any time.
+fn Tools.settle(mut t: Tools, i: u64, fresh: Inst, members: Vec<Member>, ctl: Vec<(str, Vec<u8>, u64)>, confs: Vec<str>, gone_confs: Vec<str>, taken: Vec<(u64, str)>, was: Inst) -> bool needs { Sys, std.os.Libc } {
+    let name = fresh.name.clone()
+    let old_files = if was.here() { t.db.files(i) } else { [] }
+    let now: Vec<str> = []
+    let keep_: Set<str> = Set.new()
+    for m in members {
+        if m.name == "/" { continue }
+        now.push(m.name.clone())
+        let p = t.db.placed(m.name, name)
+        let _ = keep_.insert(m.name.clone())
+        if m.kind == '5' || has(confs, m.name) { continue }
+        if link_info("$p.dpkg-new") is .None { continue }
+        // A folder in the place of a file stays, as with dpkg, unless it is empty.
+        if link_info(p) is .Some(x) && x.is_dir() { if Sys.c_rmdir(cstr(p).view_of()) != 0 { if info("$p.dpkg-new") is .Some(y) && y.is_dir() { let _ = unlink("$p.dpkg-new"); continue }; complain("dpkg: warning: $p is a folder with something in it, so the file of ${fresh.label()} is $p.dpkg-new"); continue } }
+        let _ = try Sys.c_rename(cstr("$p.dpkg-new").view_of(), cstr(p).view_of())
+    }
+    for m in members { if m.name != "/" && m.kind != '5' { t.touched(m.name) } }
+    // The old package's last word, with its files gone already.
+    if was.here() {
+        if t.script(t.db.info(i, "postrm"), "postrm", i, ["upgrade", fresh.version.clone()]) != 0 { let _ = t.script("$JOURNAL/new/postrm", "postrm", i, ["failed-upgrade", was.version.clone(), fresh.version.clone()]) }
+        // What only the old version had goes. The same file under two names counts once.
+        let ids: Set<str> = Set.new()
+        for m in members { if m.kind != '5' && link_info(t.db.placed(m.name, name)) is .Some(x) { let _ = ids.insert("${x.dev}:${x.ino}") } }
+        old_files.reverse()
+        let conf_old = was.confs()
+        for f in old_files {
+            if keep_.contains(f) || conf_old.find_index({ c => c.path == f }) is .Some(_) { continue }
+            t.db.disowned(f, i)
+            if (t.db.owners.lookup(f) ?? []).len() > 0 { continue }
+            let p = t.db.placed(f, name)
+            let .Some(x) = link_info(p) else { continue }
+            if x.is_dir() { let _ = Sys.c_rmdir(cstr(p).view_of()) } else if !ids.contains("${x.dev}:${x.ino}") { let _ = unlink(p); t.touched(f) }
+        }
+        for c in gone_confs {
+            // Left as it came: it goes. Changed by somebody: it stays under another name.
+            let p = t.db.placed(c, name)
+            let k = conf_old.find_index({ q => q.path == c }) ?? continue
+            let b = read_all_large(p) ?? continue
+            if md5_of(b.view_of()) == conf_old[k].sum { let _ = unlink(p) } else { let _ = try Sys.c_rename(cstr(p).view_of(), cstr("$p.dpkg-old").view_of()) }
+        }
+    }
+    // Files that another package gives up.
+    for x in taken {
+        t.db.disowned(x.1, x.0)
+        let left = t.db.files(x.0).filter { f => f != x.1 }
+        let _ = replace_file(t.db.info(x.0, "list"), "/.\n${join(left, "\n")}\n", 420, false)
+    }
+    // Its own papers.
+    let label = fresh.label()
+    for f in list("${t.db.dir}/info") { if after(f, "$label.") is .Some(e) && !e.contains(".") && (!e.contains(":")) { let _ = unlink("${t.db.dir}/info/$f") } }
+    for c in ctl { if c.0 == "control" { continue }; let _ = replace_file("${t.db.dir}/info/$label.${c.0}", c.1.view_of(), if is_script(c.0) { 493 } else { 420 }, false); set_mtime("${t.db.dir}/info/$label.${c.0}", c.2) }
+    t.write_watched(label, true)
+    let _ = replace_file("${t.db.dir}/info/$label.list", "/.\n${join(now, "\n")}\n", 420, false)
+    for f in now { t.db.owned(f, i) }
+    // Configuration files keep the sums of the version that was configured last, until the next one is.
+    let n = fresh.clone()
+    n.want = if was.want == "hold" { "hold" } else { "install" }
+    n.state = "unpacked"
+    if was.state != "not-installed" { let cv = was.para.get("Config-Version"); n.para.set("Config-Version", if was.works() { was.version.clone() } else { cv }) }
+    let list_: Vec<Conf> = []
+    let had = was.confs()
+    for c in confs { list_.push(Conf { path: c.clone(), sum: if had.find_index({ q => q.path == c && !q.leaves }) is .Some(k) { had[k].sum.clone() } else { "newconffile" }, old: false, leaves: has(gone_confs, c) }) }
+    had.reverse()
+    let kept: Vec<str> = []
+    for h in had { if !has(confs, h.path) && link_info(t.db.placed(h.path, name)) is .Some(_) && (t.db.owners.lookup(h.path) ?? []).filter({ o => o != i }).len() == 0 { list_.push(Conf { path: h.path.clone(), sum: h.sum.clone(), old: true, leaves: h.leaves }); if !has(now, h.path) { kept.push(h.path.clone()); t.db.owned(h.path, i) } } }
+    if kept.len() > 0 { let _ = replace_file("${t.db.dir}/info/$label.list", "/.\n${join(now, "\n")}\n${join(kept, "\n")}\n", 420, false) }
+    n.set_confs(list_)
+    t.db.all[i] = move n
+    t.watched_read = false
+    t.mark_waiting()
+    Sys.c_sync()
+    let ok = t.db.save()
+    note_step("")
+    remove_tree("$JOURNAL/new")
+    for f in ["laid", "folders", "${name}_${fresh.arch}.deb"] { let _ = unlink("$JOURNAL/$f") }
+    ok
+}
+
+// Configuring
+
+/// Lets a package set itself up, after those it depends on.
+pub fn Tools.configure(mut t: Tools, i: u64) -> bool needs { Sys, std.os.Libc } {
+    if t.db.all[i].state != "unpacked" && t.db.all[i].state != "half-configured" { return true }
+    t.configure_in(i, mut [])
+}
+
+fn Tools.configure_in(mut t: Tools, i: u64, mut path: Vec<u64>) -> bool needs { Sys, std.os.Libc } {
+    path.push(i)
+    for g in read_needs("${t.db.all[i].para.get("Pre-Depends")},${t.db.all[i].para.get("Depends")}") {
+        if t.db.met(g, true) { continue }
+        for j in 0..t.db.all.len() {
+            // In a circle somebody has to begin.
+            if path.contains(j) || t.db.all[j].state != "unpacked" && t.db.all[j].state != "half-configured" { continue }
+            let hit = false
+            for w in g { if t.db.all[j].offers(w) { hit = true } }
+            if hit && t.configure_in(j, mut path) { break }
+        }
+        if t.db.met(g, true) || t.forced("depends") { continue }
+        let round = false
+        for j in path { for w in g { if j != i && t.db.all[j].offers(w) { round = true } } }
+        if round { continue }
+        complain("dpkg: dependency problems prevent configuration of ${t.db.all[i].label()}:\n ${t.db.all[i].label()} depends on ${join([w.name.clone() for w in g], " | ")}; however:\n  it is not installed or not configured.\n")
+        t.bad.push(t.db.all[i].label())
+        return false
+    }
+    if t.db.all[i].state != "unpacked" && t.db.all[i].state != "half-configured" { return true }
+    if !t.forced("breaks") {
+        let n = t.db.all[i].clone()
+        if t.db.against(n, i, "Breaks") is .Some(o) {
+            complain("dpkg: dependency problems prevent configuration of ${n.label()}:\n ${t.db.all[o].label()} (${t.db.all[o].version}) breaks ${n.name} and is ${t.db.all[o].state}.\n  Version of ${n.name} to be configured is ${n.version}.\n\ndpkg: error processing package ${n.label()} (--configure):\n dependency problems - leaving unconfigured")
+            t.bad.push(n.label())
+            return false
+        }
+    }
+    t.tell("Setting up ${t.db.all[i].label()} (${t.db.all[i].version}) ...")
+    if !t.set_confs(i) { t.bad.push(t.db.all[i].label()); return false }
+    let last = t.db.all[i].para.get("Config-Version")
+    t.db.all[i].state = "half-configured"
+    let _ = t.db.save()
+    let args: Vec<str> = ["configure", last]
+    if t.script(t.db.info(i, "postinst"), "postinst", i, args) != 0 {
+        complain("dpkg: error processing package ${t.db.all[i].label()} (--configure):\n installed ${t.db.all[i].label()} package post-installation script subprocess failed")
+        t.bad.push(t.db.all[i].label())
+        let _ = t.db.save()
+        return false
+    }
+    t.db.all[i].state = "installed"
+    t.db.all[i].para.drop("Config-Version")
+    t.db.all[i].para.drop("Triggers-Pending")
+    // What it was to do for triggers is done by setting it up.
+    let label = t.db.all[i].label()
+    t.waiting.retain { w => w.0 != label }
+    for l in lines_in(t.db.info(i, "triggers")) { let f = fields(l); if f.len() == 2 && f[0].starts_with("activate") { t.fire(f[1], label) } }
+    t.db.save()
+}
+
+/// Puts new configuration files in place, and leaves alone what somebody changed.
+fn Tools.set_confs(mut t: Tools, i: u64) -> bool needs { Sys, std.os.Libc } {
+    let l = t.db.all[i].confs()
+    let name = t.db.all[i].name.clone()
+    for c in mut l {
+        if c.old || c.leaves { continue }
+        let p = t.db.placed(c.path, name)
+        // Where a link leads, the file lies.
+        let real = p.clone()
+        for _ in 0..10 { let .Some(x) = readlink(real) else { break }; real = if x.starts_with("/") { x } else { clean_path("${dir_of(real)}/$x") } }
+        let fresh_ = "$p.dpkg-new"
+        let b = read_all_large(fresh_) ?? continue
+        let new_ = md5_of(b.view_of())
+        let have = read_all_large(real)
+        let here = if have is .Some(h) { md5_of(h.view_of()) } else { "" }
+        let first = c.sum == "newconffile"
+        let mine = here.len() > 0 && here != c.sum && here != new_
+        let theirs = new_ != c.sum
+        let put_ = if here == new_ { false } else if here.len() == 0 { first || t.forced("confmiss") } else if first { false } else if !mine { theirs } else { false }
+        if here == new_ { let _ = unlink(fresh_) }
+        else if put_ || mine && theirs && t.forced("confnew") && !t.forced("confold") {
+            if here.len() > 0 { let _ = copy_owner(real, fresh_) }
+            if put_ == false { let _ = try Sys.c_rename(cstr(real).view_of(), cstr("$real.dpkg-old").view_of()) }
+            if !(try { Sys.c_rename(cstr(fresh_).view_of(), cstr(real).view_of())? == 0 } catch { std.os.Errno { .. } => false }) { return false }
+            t.tell("Installing new version of config file ${c.path} ...")
+        } else if here.len() == 0 && !theirs { let _ = unlink(fresh_) }
+        else if first || mine && theirs || here.len() == 0 {
+            // Changed here and in the package. The one here stays, and the new one lies beside it.
+            let _ = try Sys.c_rename(cstr(fresh_).view_of(), cstr("$real.dpkg-dist").view_of())
+            t.tell("Keeping your version of ${c.path}. The package's version is ${real}.dpkg-dist")
+        } else { let _ = unlink(fresh_) }
+        c.sum = new_
+    }
+    t.db.all[i].set_confs(l)
+    true
+}
+
+/// The new version of a configuration file keeps the owner and mode that the old one has here.
+priv fn copy_owner(from: str, to: str) -> bool needs { Sys, std.os.Libc } {
+    let .Some(i) = info(from) else { return false }
+    Sys.c_chown(cstr(to).view_of(), i.uid, i.gid) == 0 && Sys.c_chmod(cstr(to).view_of(), i.mode & 0xfff) == 0
+}
+
+/// Sets up everything that is unpacked.
+pub fn Tools.configure_all(mut t: Tools) -> bool needs { Sys, std.os.Libc } {
+    let ok = true
+    for i in 0..t.db.all.len() { if (t.db.all[i].state == "unpacked" || t.db.all[i].state == "half-configured") && !has(t.bad, t.db.all[i].label()) { if !t.configure(i) { ok = false } } }
+    ok
+}
+
+// Removing
+
+/// Takes a package off the machine. Its configuration files stay, unless it is purged.
+pub fn Tools.remove(mut t: Tools, i: u64, purge: bool, in_favour: str) -> bool needs { Sys, std.os.Libc } {
+    let n = t.db.all[i].clone()
+    if n.here() {
+        // Others that need it have to go first, or not at all.
+        if in_favour.len() == 0 && !t.forced("depends") {
+            for j in 0..t.db.all.len() {
+                if j == i || !t.db.all[j].works() || t.db.all[j].want == "deinstall" || t.db.all[j].want == "purge" { continue }
+                for g in read_needs("${t.db.all[j].para.get("Pre-Depends")},${t.db.all[j].para.get("Depends")}") {
+                    let uses = false
+                    let other = false
+                    for w in g { if n.offers(w) { uses = true }; for k in 0..t.db.all.len() { if k != i && t.db.all[k].works() && t.db.all[k].offers(w) { other = true } } }
+                    if uses && !other { complain("dpkg: dependency problems prevent removal of ${n.label()}:\n ${t.db.all[j].label()} depends on ${g[0].name}.\n"); t.bad.push(n.label()); return false }
+                }
+            }
+        }
+        if (n.para.get("Essential") == "yes" || n.para.get("Protected") == "yes") && !t.forced("remove-essential") && !t.forced("remove-protected") && in_favour.len() == 0 { complain("dpkg: error processing package ${n.label()} (--remove):\n this is an essential package; it should not be removed"); t.bad.push(n.label()); return false }
+        t.db.read_owners()
+        t.said_db = true
+        t.tell("Removing ${n.label()} (${n.version}) ...")
+        note_step("remove\n${n.name}\n${n.arch}\n${n.version}\n${if purge { "purge" } else { "" }}\n${n.state}\n")
+        t.db.all[i].want = if purge { "purge" } else { "deinstall" }
+        t.db.all[i].state = "half-configured"
+        let _ = t.db.save()
+        if n.state != "unpacked" && n.state != "half-installed" {
+            let args: Vec<str> = if in_favour.len() > 0 { ["remove", "in-favour", in_favour.clone()] } else { ["remove"] }
+            if t.script(t.db.info(i, "prerm"), "prerm", i, args) != 0 {
+                let ok = t.script(t.db.info(i, "postinst"), "postinst", i, ["abort-remove"]) == 0
+                t.db.all[i].state = if ok { "installed" } else { "half-configured" }
+                let _ = t.db.save()
+                note_step("")
+                t.bad.push(n.label())
+                return false
+            }
+        }
+        t.db.all[i].state = "half-installed"
+        let _ = t.db.save()
+        let confs = n.confs()
+        let files = t.db.files(i)
+        files.reverse()
+        let left: Vec<str> = []
+        let shared: Vec<str> = []
+        for f in files {
+            t.db.disowned(f, i)
+            if confs.find_index({ c => c.path == f }) is .Some(_) { left.push(f.clone()); continue }
+            if (t.db.owners.lookup(f) ?? []).len() > 0 { shared.push(f.clone()); continue }
+            let p = t.db.placed(f, n.name)
+            let .Some(x) = link_info(p) else { continue }
+            // A folder for configuration files stays, even when somebody deleted those.
+            if x.is_dir() { if confs.find_index({ c => c.path.starts_with("$f/") }) is .Some(_) || Sys.c_rmdir(cstr(p).view_of()) != 0 { left.push(f.clone()) } } else if info(p) is .Some(y) && y.is_dir() && x.is_link() && has_below(files, f) { continue } else { let _ = unlink(p); t.touched(f) }
+        }
+        // What is still there is what a purge has to look after.
+        left.reverse()
+        let post = exists(t.db.info(i, "postrm"))
+        let failed = t.script(t.db.info(i, "postrm"), "postrm", i, ["remove"]) != 0
+        // The script may have taken more away.
+        left.retain { f => link_info(t.db.placed(f, n.name)) is .Some(_) || confs.find_index({ c => c.path == f || c.path.starts_with("$f/") }) is .Some(_) }
+        if confs.len() == 0 && !post { t.write_watched(n.label(), false); t.gone(i); note_step(""); return true }
+        for f in list("${t.db.dir}/info") { if after(f, "${n.label()}.") is .Some(e) && e != "postrm" && e != "list" && !e.contains(".") { let _ = unlink("${t.db.dir}/info/$f") } }
+        // With the folders above, in the order they had.
+        files.reverse()
+        let keep_: Vec<str> = files.filter { f => has(left, f) || has(shared, f) && has_below(left, f) }
+        let _ = replace_file(t.db.info(i, "list"), if keep_.len() > 0 { "${join(keep_, "\n")}\n" } else { "" }, 420, false)
+        for f in keep_ { t.db.owned(f, i) }
+        t.db.all[i].state = if failed { "half-installed" } else { "config-files" }
+        for f in ["Essential", "Triggers-Pending", "Config-Version"] { t.db.all[i].para.drop(f) }
+        t.db.all[i].para.set("Config-Version", if n.state != "installed" { n.para.get("Config-Version") } else { n.version })
+        t.mark_waiting()
+        let _ = t.db.save()
+        note_step("")
+        if failed { t.bad.push(n.label()); return false }
+    }
+    if n.here() { t.write_watched(n.label(), false) }
+    t.watched_read = false
+    if !purge { return true }
+    if t.db.all[i].state != "config-files" { return true }
+    t.tell("Purging configuration files for ${n.label()} (${n.version}) ...")
+    t.db.all[i].want = "purge"
+    for c in n.confs() {
+        if c.leaves { continue }
+        let p = t.db.placed(c.path, n.name)
+        for e in ["", ".dpkg-new", ".dpkg-old", ".dpkg-dist", ".dpkg-tmp", "~"] { if link_info("$p$e") is .Some(x) && !x.is_dir() { let _ = unlink("$p$e") } }
+    }
+    if t.script(t.db.info(i, "postrm"), "postrm", i, ["purge"]) != 0 { t.bad.push(n.label()); return false }
+    let dirs = t.db.files(i)
+    dirs.reverse()
+    for f in dirs { t.db.disowned(f, i); if (t.db.owners.lookup(f) ?? []).len() == 0 { let _ = Sys.c_rmdir(cstr(t.db.placed(f, n.name)).view_of()) } }
+    t.gone(i)
+    true
+}
+
+priv fn has_below(files: Vec<str>, f: str) -> bool { for x in files { if x.starts_with("$f/") { return true } }; false }
+
+/// Nothing of it is left.
+fn Tools.gone(mut t: Tools, i: u64) needs { Sys, std.os.Libc } {
+    let label = t.db.all[i].label()
+    for f in list("${t.db.dir}/info") { if after(f, "$label.") is .Some(e) && !e.contains(".") { let _ = unlink("${t.db.dir}/info/$f") } }
+    t.db.all[i].state = "not-installed"
+    t.db.all[i].want = "unknown"
+    t.watched_read = false
+    let _ = t.db.save()
+}
+
+// After a power cut
+
+/// Finishes or takes back what was going on when the machine went off. Answers what it did.
+pub fn Tools.recover(mut t: Tools) -> str needs { Sys, std.os.Libc } {
+    let s = (read_text("$JOURNAL/step") ?? "").split("\n")
+    if s.len() < 6 { return "" }
+    let name = s[1].clone()
+    let i = t.db.find_exact(name, s[2]) ?? { note_step(""); return "" }
+    let deb = "$JOURNAL/${name}_${s[2]}.deb"
+    t.db.read_owners()
+    if s[0] == "remove" {
+        // The scripts have to stand being called again.
+        t.db.all[i].state = if t.db.all[i].state == "half-installed" { "half-installed" } else { "half-configured" }
+        let _ = t.remove(i, s[4] == "purge", "")
+        return "finished removing $name"
+    }
+    let version = s[3].clone()
+    let was = t.db.all[i].clone()
+    was.version = if s[4].len() > 0 { s[4].clone() } else { was.version.clone() }
+    was.state = s[5].clone()
+    if s[0] == "begin" {
+        t.take_back(i, was, version, exists("$JOURNAL/new/control"))
+        t.bad.clear()
+        return "took back the start of installing $name $version"
+    }
+    // Committed: everything lies on the disk, and only has to be put in place.
+    let b = read_all_large(deb) ?? return "can't finish installing $name: $deb is gone"
+    let d = read_deb(b.view_of(), false) ?? return "can't finish installing $name: $deb can't be read"
+    let members = tar_members(d.data) ?? return "can't finish installing $name"
+    let ctl = control_files(d)
+    let at: u64 = 0
+    let para = Para.new()
+    let confs: Vec<str> = []
+    let gone_: Vec<str> = []
+    for c in ctl {
+        if c.0 == "control" { para = read_para(c.1.view_of(), mut at) ?? Para.new() }
+        if c.0 == "conffiles" { for l in std.text.from_utf8_lossy(c.1.view_of()).split("\n") { let q = l.trim(); if after(q, "remove-on-upgrade ") is .Some(r) { gone_.push(r.clone()); confs.push(r) } else if q.len() > 0 { confs.push(q) } } }
+    }
+    let fresh = Inst { name: name.clone(), arch: s[2].clone(), version: version.clone(), want: "install", flag: "ok", state: "not-installed", same: para.get("Multi-Arch") == "same", para }
+    let taken: Vec<(u64, str)> = []
+    let skip: Vec<str> = []
+    for m in members { if m.kind != '5' { for o in t.db.owners.lookup(m.name) ?? [] { if o != i && replaces(t.db.all[o], fresh) { skip.push(m.name.clone()) } else if o != i && replaces(fresh, t.db.all[o]) { taken.push((o, m.name.clone())) } } } }
+    if skip.len() > 0 { members.retain { m => !has(skip, m.name) } }
+    let _ = t.settle(i, fresh, members, ctl, confs, gone_, taken, was)
+    "finished installing $name $version"
+}
+
+/// `dpkg -i`, `--unpack`, `--configure`, `-r`, `-P`, `--triggers-only`.
+pub fn dpkg_change(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    let what = ""
+    let rest: Vec<str> = []
+    let all = false
+    let t = Tools.new("/var/lib/dpkg")
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "-i" | "--install" | "--unpack" | "--configure" | "-r" | "--remove" | "-P" | "--purge" | "--triggers-only" | "-A" | "--record-avail" => what = a
+            "-a" | "--pending" => all = true
+            "-E" | "-G" | "-B" | "--auto-deconfigure" | "--skip-same-version" | "--no-triggers" | "--triggers" | "--no-pager" => ()
+            "--no-debsig" => ()
+            _ => if after(a, "--force-") is .Some(f) { for w in f.split(",") { t.force.push(w.clone()) } } else if after(a, "--status-fd") is .Some(_) { i += 1 } else if a.starts_with("--") { if !a.contains("=") { complain("dpkg: error: unknown option $a"); return 2 } } else { rest.push(a) }
+        }
+    }
+    if what.len() == 0 { complain("dpkg: error: need an action option"); return 2 }
+    if Sys.c_getuid() != 0 { complain("dpkg: error: requested operation requires superuser privilege"); return 2 }
+    if !t.db.take_lock(false) { complain("dpkg: error: dpkg frontend lock was locked by another process"); return 2 }
+    let said = t.recover()
+    if said.len() > 0 { complain("bsys: after a power cut or crash it $said") }
+    match what {
+        "-i" | "--install" | "--unpack" | "-A" => {
+            let fresh: Vec<u64> = []
+            for p in rest { if t.unpack(p) { fresh.push(t.last) } else { t.bad.push(p.clone()) } }
+            if what != "--unpack" { for k in fresh { let _ = t.configure(k) } }
+            let _ = t.run_triggers()
+        }
+        "--configure" => {
+            if all { let _ = t.configure_all() }
+            for p in rest { let k = t.db.find(p) ?? { complain("dpkg: error: package $p is not installed"); t.bad.push(p.clone()); continue }; let _ = t.configure(k) }
+            let _ = t.run_triggers()
+        }
+        "--triggers-only" => { let _ = t.run_triggers() }
+        _ => {
+            let purge = what == "-P" || what == "--purge"
+            for p in rest { let k = t.db.find(p) ?? { complain("dpkg: warning: ignoring request to remove $p which isn't installed"); continue }; t.db.all[k].want = if purge { "purge" } else { "deinstall" } }
+            // Those that others need go last.
+            let left = rest.clone()
+            for _ in 0..rest.len() + 1 {
+                let next: Vec<str> = []
+                for p in left { let k = t.db.find(p) ?? continue; if t.needed_by_leaving(k) { next.push(p.clone()); continue }; if !t.remove(k, purge, "") { t.bad.push(p.clone()) } }
+                if next.len() == left.len() { for p in next { let k = t.db.find(p) ?? continue; if !t.remove(k, purge, "") { t.bad.push(p.clone()) } }; break }
+                left = move next
+            }
+            let _ = t.run_triggers()
+        }
+    }
+    t.mark_waiting()
+    let _ = t.db.save()
+    if t.bad.len() > 0 {
+        let names_: Vec<str> = []
+        for b in t.bad { add_new(mut names_, b) }
+        complain("Errors were encountered while processing:\n ${join(names_, "\n ")}")
+        return 1
+    }
+    0
+}
+
+/// Whether something that is about to go too still needs this one.
+fn Tools.needed_by_leaving(t: Tools, i: u64) -> bool {
+    for j in 0..t.db.all.len() {
+        if j == i || !t.db.all[j].here() || t.db.all[j].want != "deinstall" && t.db.all[j].want != "purge" { continue }
+        for g in read_needs("${t.db.all[j].para.get("Pre-Depends")},${t.db.all[j].para.get("Depends")}") { for w in g { if t.db.all[i].offers(w) { return true } } }
+    }
+    false
+}
