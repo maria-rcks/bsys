@@ -13,6 +13,10 @@ t=$(ms in_as true); is "ssh logs in ($t ms)" "$([ "$t" -lt 3000 ] && echo yes)" 
 is "with a session" "$(in_as 'echo ${XDG_SESSION_ID:+has}')" has
 is "in a group of its own" "$(in_as 'cat /proc/self/cgroup' | grep -c 'user-1000.slice/session-.*scope')" 1
 is "and a folder for the user" "$(in_as 'echo $XDG_RUNTIME_DIR; ls -d /run/user/1000' | tr '\n' ' ')" "/run/user/1000 /run/user/1000 "
+is "through a module of our own" "$(readlink -f /usr/lib/x86_64-linux-gnu/security/pam_systemd.so; grep -c 'pam_systemd\|pam_bsys' /etc/pam.d/common-session)" "/usr/lib/x86_64-linux-gnu/security/pam_bsys.so
+1"
+is "and nothing that comes from systemd in sshd" "$(cat /proc/$(pgrep -o -x sshd)/maps | grep -c systemd)" 0
+systemctl stop dbus.socket dbus.service 2>/dev/null; is "a login has its session without D-Bus" "$(in_as 'echo ${XDG_SESSION_ID:+has} $XDG_SESSION_TYPE $XDG_SESSION_CLASS')" "has tty user"; systemctl start dbus.socket dbus.service; sleep 1
 in_as 'sleep 6' & sleep 1.5
 of_dev() { loginctl list-sessions --no-legend --no-pager | grep ' dev ' | grep -vc manager; }
 is "the user's own manager answers" "$(in_as 'systemctl --user is-system-running' | tail -1)" running

@@ -13,7 +13,10 @@ struct Session {
 }
 
 /// Somebody who waits for a login to be ready.
-struct Coming { serial: u32, sender: str, id: str, jobs: Vec<u32>, write_end: i32, by: u64 }
+struct Coming { serial: u32, sender: str, door: i32, id: str, jobs: Vec<u32>, write_end: i32, by: u64 }
+
+/// What PAM says about somebody who comes in.
+struct Guest { uid: u32, pid: u32, service: str, kind: str, class: str, desktop: str, seat: str, vt: u32, tty: str, display: str, remote: bool, remote_user: str, remote_host: str }
 
 /// A lock against turning the machine off or to sleep.
 struct Hold { what: str, who: str, why: str, mode: str, uid: u32, pid: u32, end: i32, name: str }
@@ -134,12 +137,21 @@ fn Bus.create(mut b: Bus, m: Msg) needs { Sys, std.os.Libc } {
     let remote = (s.u32(d) ?? 0) == 1
     let remote_user = s.text(d) ?? ""
     let remote_host = s.text(d) ?? ""
+    let g = Guest { uid, pid, service: t[0].clone(), kind: t[1].clone(), class: t[2].clone(), desktop: t[3].clone(), seat: t[4].clone(), vt, tty, display, remote, remote_user, remote_host }
+    if b.come_in(g, m.serial, m.sender, -1) is .Some(why) { b.refuse(m, why.0, why.1) }
+}
+
+/// Makes the login of a guest. The answer goes out when their services run: to a sender on the bus,
+/// or through our own door. Otherwise the reason why not.
+fn Bus.come_in(mut b: Bus, g: Guest, serial: u32, sender: str, door: i32) -> Option<(str, str)> needs { Sys, std.os.Libc } {
+    let uid = g.uid
+    let pid = g.pid
     let who = find_user("$uid")
-    if pid == 0 || who is .None { b.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs", "There is no such user or process."); return }
-    let class = if t[2].len() > 0 { t[2].clone() } else { "user" }
+    if pid == 0 || who is .None && door < 0 { return .Some(("org.freedesktop.DBus.Error.InvalidArgs", "There is no such user or process.")) }
+    let class = if g.class.len() > 0 { g.class.clone() } else { "user" }
     // A login inside a login is part of the first one.
     let at = read_text("/proc/$pid/cgroup") ?? ""
-    if class != "manager" && class != "manager-early" && (at.contains("/session-") || at.contains("/user@")) { b.refuse(m, "org.freedesktop.login1.SessionBusy", "Already running in a session or user slice"); return }
+    if class != "manager" && class != "manager-early" && (at.contains("/session-") || at.contains("/user@")) { return .Some(("org.freedesktop.login1.SessionBusy", "Already running in a session or user slice")) }
     let audit: u32 = 0
     if number((read_text("/proc/$pid/sessionid") ?? "").trim()) is .Some(n) && n > 0 && n < 0xffff_ffff { audit = n.to_u32() }
     let id = "$audit"
@@ -149,13 +161,13 @@ fn Bus.create(mut b: Bus, m: Msg) needs { Sys, std.os.Libc } {
     let _ = try Sys.c_mkfifo(cstr(ref_).view_of(), 384)
     let end = open(ref_, O_RDONLY | O_NONBLOCK, 0)
     let theirs = open(ref_, O_WRONLY | O_NONBLOCK, 0)
-    if end < 0 || theirs < 0 { b.refuse(m, "org.freedesktop.DBus.Error.Failed", "$ref_ can't be made."); return }
+    if end < 0 || theirs < 0 { return .Some(("org.freedesktop.DBus.Error.Failed", "$ref_ can't be made.")) }
     let name = if who is .Some(w) { w.name.clone() } else { "$uid" }
     let manager_ = class == "manager" || class == "manager-early"
     let new_user = b.l.list.find_index({ q => q.uid == uid }) is .None && !lingers(name)
     let scope = if manager_ { "" } else { "session-$id.scope" }
     b.l.list.push(Session {
-        id: id.clone(), uid, user: name.clone(), leader: pid, kind: if t[1].len() > 0 { t[1].clone() } else { "unspecified" }, class: class.clone(), service: t[0].clone(), desktop: t[3].clone(), seat: if t[4].len() == 0 && vt > 0 { "seat0" } else { t[4].clone() }, vt, tty, display, remote, remote_user, remote_host
+        id: id.clone(), uid, user: name.clone(), leader: pid, kind: if g.kind.len() > 0 { g.kind.clone() } else { "unspecified" }, class: class.clone(), service: g.service.clone(), desktop: g.desktop.clone(), seat: if g.seat.len() == 0 && g.vt > 0 { "seat0" } else { g.seat.clone() }, vt: g.vt, tty: g.tty.clone(), display: g.display.clone(), remote: g.remote, remote_user: g.remote_user.clone(), remote_host: g.remote_host.clone()
         scope: scope.clone(), end, closing: false, wall_: wall(), mono_: mono(), audit, idle: false, locked: false
     })
     let _ = b.l.leaving.remove(uid)
@@ -169,8 +181,28 @@ fn Bus.create(mut b: Bus, m: Msg) needs { Sys, std.os.Libc } {
     o.text(id)
     o.text(session_path(id))
     b.signal("SessionNew", "so", o)
-    b.l.coming.push(Coming { serial: m.serial, sender: m.sender.clone(), id: move id, jobs: move jobs, write_end: theirs, by: mono() + 60 * SEC })
+    b.l.coming.push(Coming { serial, sender: sender.clone(), door, id: move id, jobs: move jobs, write_end: theirs, by: mono() + 60 * SEC })
     b.let_in()
+    .None
+}
+
+/// Somebody at our own door: `pam_bsys.so`, which needs no D-Bus. It says who comes in, in twelve
+/// words that each end with a zero byte. The kernel says which process it is, and that it's root.
+fn Bus.open_door(mut b: Bus) needs { Sys, std.os.Libc } {
+    let fd: i32 = try { Sys.c_accept(b.door, 0, 0, O_CLOEXEC)? } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { return }
+    let who: [i32; 3] = [0, -1, -1]
+    let size_: [u32; 1] = [12]
+    let _ = Sys.c_getsockopt(fd, 1, 17, mut who, mut size_)
+    let set: [u32; 2] = [fd.to_u32(), 1]
+    let part = std.bytes.Bytes.zeroed(4096)
+    // They send it in one piece, right after they connect.
+    let n = if who[1] == 0 && Sys.c_poll(mut set, 1, 1000) > 0 { read(fd, mut part.slice_mut(0, 4096)) } else { 0 }
+    let w = if n > 0 { std.text.from_utf8_lossy(part.view_range(0, n.to_u64())).split("\0") } else { let none: Vec<str> = []; none }
+    let uid: Option<u64> = if w.len() == 13 { number(w[0]) } else { .None }
+    let .Some(u) = uid else { close(fd); return }
+    let g = Guest { uid: u.to_u32(), pid: who[0].to_u32(), service: w[1].clone(), kind: w[2].clone(), class: w[3].clone(), desktop: w[4].clone(), seat: w[5].clone(), vt: (number(w[6]) ?? 0).to_u32(), tty: w[7].clone(), display: w[8].clone(), remote: w[9] == "1", remote_user: w[10].clone(), remote_host: w[11].clone() }
+    if b.come_in(g, 0, "", fd) is .Some(why) { let _ = write(fd, "-${why.1}\0"); close(fd) }
 }
 
 /// Answers those whose login is ready.
@@ -179,8 +211,16 @@ fn Bus.let_in(mut b: Bus) needs { Sys, std.os.Libc } {
     while k < b.l.coming.len() {
         if b.l.coming[k].jobs.len() > 0 && mono() < b.l.coming[k].by { k += 1; continue }
         let c = b.l.coming.remove(k) ?? return
-        let i = b.l.find(c.id) ?? { close(c.write_end); continue }
+        let i = b.l.find(c.id) ?? { close(c.write_end); close(c.door); continue }
         let s = b.l.list[i].clone()
+        if c.door >= 0 {
+            let t = std.bytes.Bytes.new()
+            for w in [s.id.clone(), s.seat.clone(), "${s.vt}"] { t.push_str(w); t.push_byte(0) }
+            let _ = send_file(c.door, t, c.write_end)
+            close(c.door)
+            close(c.write_end)
+            continue
+        }
         let o = Out.new()
         o.text(s.id)
         o.text(session_path(s.id))

@@ -12,6 +12,10 @@ for n in systemctl journalctl loginctl hostnamectl timedatectl localectl systemd
 ln -s ../lib/bsys/bsys "$r/usr/bin/bsys"
 for n in sysctl modules-load binfmt random-seed remount-fs user-sessions fsck user-runtime-dir; do ln -s ../bsys/bsys "$sys/systemd-$n"; done
 ln -s ../bsys/init "$sys/systemd"
+# Logins, in the place of Debian's libpam-systemd. Files in /etc/pam.d may name the module either way.
+pam=$r/usr/lib/x86_64-linux-gnu/security; mkdir -p "$pam" "$r/usr/share/pam-configs"
+install -m 644 out/pam_bsys.so "$pam/"; ln -s pam_bsys.so "$pam/pam_systemd.so"
+printf 'Name: Tell bsys who logs in\nDefault: yes\nPriority: 0\nSession-Interactive-Only: yes\nSession-Type: Additional\nSession:\n\toptional\tpam_bsys.so\n' > "$r/usr/share/pam-configs/bsys"
 # These take the place of files of Debian's package udev, whose rules stay in use.
 ln -s ../bsys/bsys "$sys/systemd-udevd"; ln -s ../lib/bsys/bsys "$r/usr/bin/udevadm"
 udev="/usr/lib/systemd/systemd-udevd /usr/bin/udevadm $(for n in systemd-udevd.service systemd-udev-trigger.service systemd-udev-settle.service udev.service sysinit.target.wants/systemd-udevd.service; do printf '/usr/lib/systemd/system/%s ' $n; done)"
@@ -51,10 +55,10 @@ Priority: important
 Section: admin
 Multi-Arch: foreign
 Installed-Size: $(du -sk "$r" | cut -f1)
-Depends: mount, util-linux
-Provides: systemd (= $as), systemd-sysv (= $as), systemd-sysusers (= $as), systemd-tmpfiles (= $as)
-Conflicts: systemd, systemd-sysv, sysvinit-core, runit-init
-Replaces: systemd, systemd-sysv
+Depends: mount, util-linux, libpam0g, libpam-runtime
+Provides: systemd (= $as), systemd-sysv (= $as), systemd-sysusers (= $as), systemd-tmpfiles (= $as), libpam-systemd (= $as), default-logind, logind
+Conflicts: systemd, systemd-sysv, libpam-systemd, sysvinit-core, runit-init
+Replaces: systemd, systemd-sysv, libpam-systemd
 Description: starts, supervises and logs everything on a machine
  Process 1 and system manager in Blood. It reads the unit files of systemd and
  answers its commands, and takes the place of Debian's systemd package.
@@ -66,6 +70,7 @@ if [ "$1" = configure ]; then
     systemd-machine-id-setup || true
     systemd-sysusers bsys.conf || true
     systemd-tmpfiles --create bsys.conf >/dev/null 2>&1 || true
+    pam-auth-update --package || true
     if [ -d /run/bsys ]; then systemctl daemon-reload || true; fi
 fi
 X
@@ -75,6 +80,11 @@ set -e
 if [ "\$1" = install ] || [ "\$1" = upgrade ]; then
     for f in $udev; do dpkg-divert --quiet --package bsys --divert "\$f.udev" --rename --add "\$f"; done
 fi
+X
+cat > "$w/c/prerm" <<'X'
+#!/bin/sh
+set -e
+if [ "$1" = remove ]; then pam-auth-update --package --remove bsys || true; fi
 X
 cat > "$w/c/postrm" <<X
 #!/bin/sh

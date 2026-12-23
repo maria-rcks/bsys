@@ -10,11 +10,12 @@ const REPORT: u32 = 5
 const NOTIFY: u32 = 6
 const CALLER: u32 = 7
 const GROUPS: u32 = 8
+const LOGIN_DOOR: u32 = 9
 
 /// Somebody who asked for something and waits for the answer.
 pub struct Caller { fd: i32, text: std.bytes.Bytes, open: Vec<u64>, out: str, bad: bool, asked: bool }
 
-pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, listener: i32, held: str, held_until: u64, told: bool, settle_at: u64 }
+pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, login: i32, listener: i32, held: str, held_until: u64, told: bool, settle_at: u64 }
 
 pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.Env } {
     let uid = Sys.c_getuid()
@@ -82,7 +83,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
     let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, news: [], vars: [], spared: number((read_text("/proc/self/oom_score_adj") ?? "0").trim()) is .None, one_bin: link_info("/bin") is .Some(b) && b.is_link(), page: std.bytes.Bytes.with_capacity(2048) }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
-    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC }
+    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, login: -1, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC }
 
     watch(ep, s.e.ino, GROUPS, 0)
     let _ = Sys.c_fcntl(3, 2, 1)
@@ -117,7 +118,7 @@ pub fn Engine.log_line(mut e: Engine, prio: u64, text: str) needs { Sys, std.os.
     let _ = write(e.log, line)
 }
 
-priv fn door(path: str, kind: i32, mode: u32) -> i32 needs { Sys, std.os.Libc } {
+fn door(path: str, kind: i32, mode: u32) -> i32 needs { Sys, std.os.Libc } {
     let _ = unlink(path)
     let a = unix_address(path)
     if a.len() > 110 { return -1 }
@@ -158,14 +159,30 @@ fn Server.start_logger(mut s: Server) needs { Sys, std.os.Libc } {
     let _ = replace_file("${s.e.run}/logger", "${s.logger}", 420, false)
 }
 
-/// Starts the part that speaks D-Bus, or finds the one that runs already.
-fn Server.start_bus(mut s: Server) needs { Sys, std.os.Libc } {
-    let old = number((read_text("${s.e.run}/bus") ?? "").trim()) ?? 0
-    if old > 1 && old < 1 << 30 && (read_text("/proc/$old/cmdline") ?? "").starts_with("bsys-bus") { s.bus = old.to_i32() } else {
-        s.bus = neighbour(["bsys-bus", "bus", s.e.run.clone()], [])
-        let _ = replace_file("${s.e.run}/bus", "${s.bus}", 420, false)
+/// Finds the part for logins and D-Bus that runs already. Otherwise somebody has to watch its door.
+fn Server.look_for_bus(mut s: Server) needs { Sys, std.os.Libc } {
+    if s.login < 0 {
+        let old = number((read_text("${s.e.run}/bus") ?? "").trim()) ?? 0
+        if old > 1 && old < 1 << 30 && (read_text("/proc/$old/cmdline") ?? "").starts_with("bsys-bus") { s.bus = old.to_i32(); s.e.on_bus = true; return }
+        s.login = door("${s.e.run}/login", 1, 384)
+        if s.login < 0 { return }
+        watch(s.e.ep, s.login, LOGIN_DOOR, 0)
     }
-    s.e.on_bus = s.bus > 0
+    if mono() < s.bus_at { return }
+    s.bus_at = 0
+    if s.e.ids.lookup("dbus.service") is .Some(i) && s.e.active(i) == .Active { s.start_bus() }
+}
+
+/// Starts it: when D-Bus is up, or when the first one logs in. The door is its own from then on.
+fn Server.start_bus(mut s: Server) needs { Sys, std.os.Libc } {
+    if s.login < 0 || s.e.stopping { return }
+    s.bus = neighbour(["bsys-bus", "bus", s.e.run.clone(), "${s.login}"], [s.login])
+    if s.bus < 0 { return }
+    let _ = replace_file("${s.e.run}/bus", "${s.bus}", 420, false)
+    unwatch(s.e.ep, s.login)
+    close(s.login)
+    s.login = -1
+    s.e.on_bus = true
 }
 
 /// Copies of all listening sockets stay open in a process that only sleeps. If the manager
@@ -309,7 +326,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             let _ = replace_file("${s.e.run}/disk", "", 420, false)
             if s.logger > 0 { let _ = send(s.logger, 12) }
         }
-        if s.boot && s.bus < 0 && !s.e.stopping && mono() >= s.bus_at && s.e.ids.lookup("dbus.service") is .Some(i) && s.e.active(i) == .Active { s.start_bus() }
+        if s.boot && s.bus < 0 && !s.e.stopping { s.look_for_bus() }
         if s.held.len() > 0 && s.ending.len() == 0 && (mono() >= s.held_until || s.waited_for() == 0) { let h = s.held.clone(); s.end_all(h) }
         if !s.told && s.e.idle() {
             // A user's manager says so when everything that was asked for at first is up.
@@ -363,6 +380,7 @@ fn Server.event(mut s: Server, kind: u32, id: u64) needs { Sys, std.os.Libc, std
         EXITS => s.read_exits()
         SIGNALS => s.read_signals()
         DOOR => s.greet()
+        LOGIN_DOOR => s.start_bus()
         KNOCK => if id < s.e.u.len() { s.e.knock(id, -1) }
         REPORT => if id < s.e.u.len() { s.e.reported(id) }
         NOTIFY => s.read_notes()
@@ -701,7 +719,7 @@ fn Server.finished(mut s: Server) -> bool needs { Sys, std.os.Libc } {
     if s.keeper > 0 { let _ = send(s.keeper, 9) }
     if s.bus > 0 { let _ = send(s.bus, 9) }
     if s.boot { last_steps(s.ending) }
-    for n in ["state", "keeper", "logger", "bus", "control", "notify"] { let _ = unlink("${s.e.run}/$n") }
+    for n in ["state", "keeper", "logger", "bus", "login", "control", "notify"] { let _ = unlink("${s.e.run}/$n") }
     true
 }
 

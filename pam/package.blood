@@ -1,0 +1,9 @@
+/// The module for PAM that tells bsys who logs in.
+Package {
+    name: "pam_bsys"
+    entry: "pam_bsys.open"
+    ffi: Ffi {
+        symbols: ["pam_sm_open_session", "pam_sm_close_session", "pam_get_item", "pam_getenv", "pam_putenv", "pam_set_data", "pam_get_data", "pam_modutil_getpwnam", "socket", "connect", "send", "recvmsg", "poll", "close", "access", "stat", "nanosleep", "strlen", "memmove", "__errno_location"]
+        linux: Link { libs: ["pam"] }
+    }
+}

@@ -199,7 +199,7 @@ fn Engine.set(mut e: Engine, i: u64, sub: Sub) needs { Sys, std.os.Libc } {
         if is_ == .Active && was != .Reloading { e.r[i].active_at = now }
         if was == .Active && is_ != .Reloading || was == .Reloading && is_ != .Active { e.r[i].active_end = now }
         // logind follows its scopes and the users' own managers.
-        if e.on_bus && (e.u[i].kind == .Scope || e.u[i].name.starts_with("user@")) { e.news.push("${is_.word()} ${e.u[i].name}\n") }
+        if e.on_bus && (e.u[i].kind == .Scope || e.u[i].name.starts_with("user@") || e.u[i].name == "dbus.service") { e.news.push("${is_.word()} ${e.u[i].name}\n") }
         if is_ == .Inactive || is_ == .Failed { e.r[i].inactive_at = now }
         if was == .Inactive || was == .Failed { e.r[i].inactive_end = now }
     }

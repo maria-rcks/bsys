@@ -9,20 +9,52 @@ const TOP: str = "/org/freedesktop/systemd1"
 /// A request to the manager that isn't answered yet.
 pub struct Waiting { fd: i32, job: u32, unit: str, got: std.bytes.Bytes }
 
-pub struct Bus { fd: i32, run: str, serial: u32, job: u32, waits: Vec<Waiting>, file: i32, input: std.bytes.Bytes, later: Vec<Msg>, events: i32, heard: std.bytes.Bytes, l: Logins }
+pub struct Bus { fd: i32, run: str, serial: u32, job: u32, waits: Vec<Waiting>, file: i32, input: std.bytes.Bytes, later: Vec<Msg>, events: i32, heard: std.bytes.Bytes, l: Logins, door: i32 }
 
 pub fn bus(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let run = if args.len() > 0 { args[0].clone() } else { "/run/bsys" }
+    let b = Bus { fd: -1, run: run.clone(), serial: 0, job: 1000, waits: [], file: -1, input: std.bytes.Bytes.new(), later: [], events: -1, heard: std.bytes.Bytes.new(), l: Logins {}, door: if args.len() > 1 { (number(args[1]) ?? 0).to_i32() } else { -1 } }
+    b.load_logins()
+    b.events = b.reach(["events"])
+    b.join()
+    loop {
+        if b.door < 0 { return 1 }
+        // What came while an earlier message was being answered.
+        while b.later.len() > 0 { let next = std.mem.replace(mut b.later, []); for m in next { b.hear(m) } }
+        // struct pollfd: the file, and what to wait for in the low half.
+        let set: Vec<u32> = [b.fd.to_u32(), 1]
+        set.push(b.events.to_u32())
+        set.push(1)
+        set.push(b.door.to_u32())
+        set.push(1)
+        for w in b.waits { set.push(w.fd.to_u32()); set.push(1) }
+        // Each session holds the other end of a pipe, and each lock against a shutdown one more.
+        for f in b.l.ends() { set.push(f.to_u32()); set.push(0) }
+        let count = set.len() / 2
+        let _ = Sys.c_poll(mut set.view_of_mut(), count, b.l.wait_ms())
+        if set[1] >> 16 != 0 {
+            if !b.fetch() { b.leave() }
+        }
+        if b.events < 0 || set[3] >> 16 != 0 { b.changes() }
+        if set[5] >> 16 != 0 { b.open_door() }
+        b.look_at_waits()
+        b.look_at_logins()
+        continue()
+    }
+}
+
+/// Goes on the bus, if there is one. Logins work without it too.
+fn Bus.join(mut b: Bus) needs { Sys, std.os.Libc } {
+    if b.fd >= 0 { return }
     let fd: i32 = try { Sys.c_socket(1, 1 | O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => -1 }
     let a = unix_address("/run/dbus/system_bus_socket")
-    if fd < 0 || !try { Sys.c_connect(fd, a.view_of(), a.len().to_u32())? == 0 } catch { std.os.Errno { .. } => false } { return 1 }
+    let ok = fd >= 0 && try { Sys.c_connect(fd, a.view_of(), a.len().to_u32())? == 0 } catch { std.os.Errno { .. } => false }
     let digits = std.bytes.Bytes.new()
     for c in std.bytes.of_str("${Sys.c_getuid()}") { digits.push_hex(c.to_u64(), 2, std.enc.Case.Lower) }
-    if write(fd, "\0AUTH EXTERNAL ${std.text.from_utf8_lossy(digits)}\r\n") != 0 || !bus_line(fd).starts_with("OK") { return 1 }
-    if write(fd, "NEGOTIATE_UNIX_FD\r\n") != 0 || bus_line(fd).len() == 0 || write(fd, "BEGIN\r\n") != 0 { return 1 }
-    let b = Bus { fd, run, serial: 0, job: 1000, waits: [], file: -1, input: std.bytes.Bytes.new(), later: [], events: -1, heard: std.bytes.Bytes.new(), l: Logins {} }
+    if !ok || write(fd, "\0AUTH EXTERNAL ${std.text.from_utf8_lossy(digits)}\r\n") != 0 || !bus_line(fd).starts_with("OK") { close(fd); return }
+    if write(fd, "NEGOTIATE_UNIX_FD\r\n") != 0 || bus_line(fd).len() == 0 || write(fd, "BEGIN\r\n") != 0 { close(fd); return }
+    b.fd = fd
     b.call("Hello", "", [])
-    b.load_logins()
     for n in [NAME, "org.freedesktop.login1", "org.freedesktop.hostname1", "org.freedesktop.timedate1", "org.freedesktop.locale1"] {
         let o = Out.new()
         o.text(n)
@@ -32,27 +64,16 @@ pub fn bus(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let m = Out.new()
     m.text("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged'")
     b.call("AddMatch", "s", m.b)
-    b.events = b.reach(["events"])
-    loop {
-        // What came while an earlier message was being answered.
-        while b.later.len() > 0 { let next = std.mem.replace(mut b.later, []); for m in next { b.hear(m) } }
-        // struct pollfd: the file, and what to wait for in the low half.
-        let set: Vec<u32> = [fd.to_u32(), 1]
-        set.push(b.events.to_u32())
-        set.push(1)
-        for w in b.waits { set.push(w.fd.to_u32()); set.push(1) }
-        // Each session holds the other end of a pipe, and each lock against a shutdown one more.
-        for f in b.l.ends() { set.push(f.to_u32()); set.push(0) }
-        let count = set.len() / 2
-        let _ = Sys.c_poll(mut set.view_of_mut(), count, b.l.wait_ms())
-        if set[1] >> 16 != 0 {
-            if !b.fetch() { return 1 }
-        }
-        if b.events < 0 || set[3] >> 16 != 0 { b.changes() }
-        b.look_at_waits()
-        b.look_at_logins()
-        continue()
-    }
+}
+
+/// The bus is gone. The manager says when there is another one.
+fn Bus.leave(mut b: Bus) needs { Sys, std.os.Libc } {
+    close(b.fd)
+    close(b.file)
+    b.fd = -1
+    b.file = -1
+    b.input = std.bytes.Bytes.new()
+    b.later = []
 }
 
 pub fn bus_line(fd: i32) -> str needs { Sys, std.os.Libc } {
@@ -131,6 +152,7 @@ fn Bus.changes(mut b: Bus) needs { Sys, std.os.Libc } {
         b.heard.consume(e + 1)
         if f.len() != 2 { continue }
         if f[0] == "stopping" { b.tell_shutdown(true); continue }
+        if f[0] == "active" && f[1] == "dbus.service" { b.join() }
         b.unit_changed(f[1], f[0])
         let path = path_of_unit(f[1])
         let o = Out.new()
