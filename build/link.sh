@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build one small static Linux program: Blood emits LLVM IR, clang and lld link it against musl.
 # usage: build/link.sh OUT FOLDER ENTRY
-# Needs blood 0.0.19, clang, lld and musl-dev.
+# Needs blood 0.0.20, clang, lld and musl-dev.
 set -eu
 out=$(realpath -m "$1"); dir=$(realpath "$2"); entry=$3
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
