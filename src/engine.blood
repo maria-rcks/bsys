@@ -26,7 +26,7 @@ pub struct Run {
     end_kind: i32 = 0, end_code: i32 = 0, last_main: i32 = 0
     /// It serves one connection of an `Accept=yes` socket.
     from_link: bool = false
-    dirty: bool = false, deadline: u64 = 0, watch_at: u64 = 0, ready: bool = false
+    dirty: bool = false, made: bool = false, deadline: u64 = 0, watch_at: u64 = 0, ready: bool = false
     changed: u64 = 0, active_at: u64 = 0, active_end: u64 = 0, inactive_at: u64 = 0, inactive_end: u64 = 0
     restarts: u64 = 0, starts: Vec<u64> = [], text: str = "", group: str = "", report: i32 = -1, slot: u64 = 18446744073709551615
     // Sockets, timers and paths
@@ -47,6 +47,13 @@ pub fn JobEnd.word(s: JobEnd) -> str {
 }
 
 pub struct Engine {
+    /// How far `prepare` got.
+    ahead: u64 = 0
+    one_bin: bool = true
+    /// The kernel is told to spare this process when memory runs out. That is not for services.
+    spared: bool = false
+    /// A block of memory that stays, so that writing states takes none from the kernel each time.
+    page: std.bytes.Bytes
     f: Facts, x: Index, g: Groups, run: str
     ids: Map<str, u64>, u: Vec<Unit>, r: Vec<Run>
     /// Process number to unit * 2, plus 1 for a control process.
@@ -217,7 +224,8 @@ fn Engine.write_state(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
     }
     let r: view Run = e.r[i]
     let sub = if r.sub == .Triggered { "triggered" } else { r.sub.word() }
-    let b = std.bytes.Bytes.with_capacity(1024)
+    let b = std.mem.replace(mut e.page, std.bytes.Bytes.new())
+    b.clear()
     b.push_str("${e.u[i].name}\n$sub\n${r.result.word()}\n${r.main} ${r.control} ${r.at} ${r.restarts} ${r.end_kind} ${r.end_code} ${r.last_main}\n")
     b.push_str("${r.changed} ${r.active_at} ${r.active_end} ${r.inactive_at} ${r.inactive_end} ${r.deadline} ${r.due} ${r.fired}\n${r.job.word()} ${r.began} ${r.asked_stop}\n")
     for fd in r.fds { b.push_str("$fd ") }
@@ -229,6 +237,7 @@ fn Engine.write_state(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
     b.push_str("\n${r.text}\n")
     b.resize(1024, 0)
     let _ = try Sys.c_pwrite(e.state, b.view_of(), (r.slot * 1024).to_i64())
+    e.page = move b
 }
 
 // Requests: from a name to a set of jobs.
@@ -486,12 +495,31 @@ pub fn Engine.finish(mut e: Engine, i: u64, how: JobEnd) needs { Sys, std.os.Lib
 
 // Starting
 
+/// While a start waits for something, the groups and pipes of services that come next are made.
+/// Nothing in them depends on what is waited for. One at a time, so that news is never kept waiting.
+/// Answers whether there was one to do.
+pub fn Engine.prepare(mut e: Engine) -> bool needs { Sys, std.os.Libc } {
+    while e.ahead < e.u.len() {
+        let i = e.ahead
+        e.ahead += 1
+        if e.r[i].job != .Start || e.r[i].began || e.u[i].kind != .Service || e.u[i].load != .Loaded || e.r[i].group.len() > 0 || e.u[i].unsafe_.len() > 0 || e.u[i].locks.ip_deny.len() + e.u[i].locks.allow.len() + e.u[i].locks.policy.len() > 0 { continue }
+        e.r[i].group = e.g.make(e.u[i])
+        // Something is left of an earlier life. That is for the start itself to look at.
+        if e.g.old { e.r[i].group = ""; continue }
+        e.r[i].made = e.r[i].group.len() > 0
+        let _ = try Sys.c_mkfifo(cstr("${e.run}/log/${e.u[i].name}").view_of(), 384)
+        return true
+    }
+    false
+}
+
 fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
     e.r[i].asked_stop = false
     e.r[i].skipped = ""
     if e.failed_check(i) is .Some(c) {
         let text = "${if c.hard { "Assert" } else { "Condition" }}${c.what}=${if c.not { "!" } else { "" }}${c.value}"
         e.r[i].skipped = text.clone()
+        if e.r[i].made { e.r[i].made = false; group_remove(e.r[i].group); e.r[i].group = "" }
         if c.hard {
             e.note(i, 4, "Starting of ${e.u[i].description} failed: $text was not met.")
             if e.r[i].sub == .AutoRestart { e.set(i, .Dead) }
@@ -543,7 +571,7 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
                 e.fail(i)
                 return
             }
-            e.r[i].group = e.g.make(e.u[i])
+            if e.r[i].made { e.r[i].made = false; e.g.old = false } else { e.r[i].group = e.g.make(e.u[i]) }
             // A group with processes in it already: an earlier life of this unit, or a start that a
             // crash of the manager cut off. Two of them must never run at once.
             if e.g.old && group_busy(e.r[i].group) {
@@ -703,7 +731,7 @@ fn Engine.start_facts(e: Engine, i: u64, sub: Sub) -> Start needs { Sys, std.os.
     Start {
         group: e.r[i].group.clone(), fifo: "${e.run}/log/${e.u[i].name}", run: e.run.clone(), notify: "${e.run}/notify", sockets: move fds, socket_names: move names, vars: move vars
         facts_run: e.f.run_dir.clone(), facts_state: e.f.state_dir.clone(), facts_cache: e.f.cache_dir.clone(), facts_log: e.f.log_dir.clone(), facts_conf: e.f.conf_dir.clone(), creds: { let c = "${e.f.run_dir}/credentials/${e.u[i].name}"; if e.u[i].creds_load.len() + e.u[i].creds_set.len() + e.u[i].creds_import.len() > 0 && exists(c) { c } else { "" } }
-        report: -1, link: -1, boot: e.f.boot.clone()
+        report: -1, link: -1, boot: e.f.boot.clone(), one_bin: e.one_bin, spared: e.spared
     }
 }
 

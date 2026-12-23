@@ -18,6 +18,7 @@ of_dev() { loginctl list-sessions --no-legend --no-pager | grep ' dev ' | grep -
 is "the user's own manager answers" "$(in_as 'systemctl --user is-system-running' | tail -1)" running
 in_as 'mkdir -p ~/.config/systemd/user; printf "[Service]\nExecStart=/bin/sh -c \"echo mine; exec sleep 1000\"\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/mine.service; systemctl --user daemon-reload; systemctl --user enable --now mine.service' 2>/dev/null
 is "and runs a service of the user" "$(in_as 'systemctl --user is-active mine.service')" active
+sleep 0.3 # the login just before closes its session a few ms after it ends
 is "loginctl sees it" "$(of_dev)" 1
 is "the user's own services run" "$(systemctl is-active user@1000.service)" active
 wait; sleep 1; is "the session's unit ends with it" "$(systemctl list-units 'session-*' --plain --no-legend | grep -c running)" 0

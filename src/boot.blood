@@ -19,7 +19,6 @@ pub fn early() needs { Sys, std.os.Libc } {
     put_mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "mode=0620,gid=5")
     put_mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV | MS_STRICTATIME, "mode=0755,size=20%,nr_inodes=800k")
     put_mount("cgroup2", "/sys/fs/cgroup", "cgroup2", MS_NOSUID | MS_NOEXEC | MS_NODEV, "nsdelegate,memory_recursiveprot")
-    put_mount("bpf", "/sys/fs/bpf", "bpf", MS_NOSUID | MS_NOEXEC | MS_NODEV, "mode=0700")
     if exists("/sys/firmware/efi") { put_mount("efivarfs", "/sys/firmware/efi/efivars", "efivarfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, "") }
     // What is mounted here later shows up in containers and services too. Programs count on that.
     let _ = bind("none", "/", MS_REC | 1 << 20)
@@ -31,8 +30,6 @@ pub fn early() needs { Sys, std.os.Libc } {
     machine_id()
     loopback()
     for l in [("/dev/fd", "/proc/self/fd"), ("/dev/stdin", "/proc/self/fd/0"), ("/dev/stdout", "/proc/self/fd/1"), ("/dev/stderr", "/proc/self/fd/2")] { let _ = symlink(l.1, l.0) }
-    // Out of memory in one group must not become out of everything.
-    let _ = poke("/proc/self/oom_score_adj", "-900")
 }
 
 /// A machine keeps one random name of 32 digits. An empty file or none means it has none yet.
@@ -65,7 +62,9 @@ priv fn loopback() needs { Sys, std.os.Libc } {
 pub fn run_generators() needs { Sys, std.os.Libc, std.sys.Env } {
     let seen: Vec<str> = []
     let pids: Vec<i32> = []
-    for d in ["/run/systemd/system-generators", "/etc/systemd/system-generators", "/usr/local/lib/systemd/system-generators", "/usr/lib/systemd/system-generators"] {
+    let from: Vec<str> = ["/run/systemd/system-generators", "/etc/systemd/system-generators", "/usr/local/lib/systemd/system-generators", "/usr/lib/systemd/system-generators"]
+    if env("SYSTEMD_GENERATOR_PATH") is .Some(p) { from = p.split(":") }
+    for d in from {
         for n in list(d) {
             if has(seen, n) { continue }
             seen.push(n.clone())

@@ -43,6 +43,8 @@ pub shareable extern service Sys {
     fn c_exit(code: i32) = "_exit";
     fn c_execve(@ptr path: [u8], @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve";
     fn c_waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
+    fn c_open_raw(nr: i64, @ptr path: [u8], flags: i32, mode: u32) -> i64 fails { std.os.Errno } = "syscall";
+    fn c_syscall6(nr: i64, ...a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 fails { std.os.Errno } = "syscall";
     fn c_syscall(nr: i64, ...a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 fails { std.os.Errno } = "syscall";
     fn c_prctl(op: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
     fn c_setgroups(n: u64, @ptr list: [u32]) -> i32 fails { std.os.Errno } = "setgroups";
@@ -116,7 +118,8 @@ pub fn cstr(s: [u8]) -> std.bytes.Bytes {
 pub fn close(fd: i32) needs { Sys } { if fd >= 0 { let _ = Sys.c_close(fd) } }
 
 pub fn open(path: str, flags: i32, mode: u32) -> i32 needs { Sys, std.os.Libc } {
-    try { Sys.c_open(cstr(path).view_of(), flags | O_CLOEXEC, mode)? } catch { std.os.Errno { code } => 0 - code }
+    // Not through musl's `open`, which sets close-on-exec a second time with a call of its own.
+    try { Sys.c_open_raw(2, cstr(path).view_of(), flags | O_CLOEXEC, mode)?.to_i32() } catch { std.os.Errno { code } => 0 - code }
 }
 
 /// One read into `b`, replacing what it held. 0 is the end, below 0 the error.
@@ -262,7 +265,7 @@ pub fn list(path: str) -> Vec<str> needs { Sys, std.os.Libc } {
 
 /// What somebody asks about a file: kind and permissions, size, change time, owner, inode.
 @derive(Copy)
-pub struct Info { mode: u32, size: u64, mtime_ns: u64, uid: u32, gid: u32, ino: u64, dev: u64, links: u64 }
+pub struct Info { mode: u32, size: u64, mtime_ns: u64, uid: u32, gid: u32, ino: u64, dev: u64, links: u64, changed_ns: u64 }
 
 pub fn Info.is_dir(i: Info) -> bool { i.mode & 0xf000 == 0x4000 }
 pub fn Info.is_file(i: Info) -> bool { i.mode & 0xf000 == 0x8000 }
@@ -271,7 +274,7 @@ pub fn Info.is_link(i: Info) -> bool { i.mode & 0xf000 == 0xa000 }
 priv fn info_of(st: std.sys.CStat) -> Info {
     let own = st.words[3].to_u64()
     let mt = st.words[11].to_u64().wrapping_mul(NSEC).wrapping_add(st.words[12].to_u64())
-    Info { mode: (own & 0xffff_ffff).to_u32(), uid: (own >> 32).to_u32(), gid: (st.words[4].to_u64() & 0xffff_ffff).to_u32(), size: st.words[6].to_u64(), mtime_ns: mt, ino: st.words[1].to_u64(), dev: st.words[0].to_u64(), links: st.words[2].to_u64() }
+    Info { mode: (own & 0xffff_ffff).to_u32(), uid: (own >> 32).to_u32(), gid: (st.words[4].to_u64() & 0xffff_ffff).to_u32(), size: st.words[6].to_u64(), mtime_ns: mt, ino: st.words[1].to_u64(), dev: st.words[0].to_u64(), links: st.words[2].to_u64(), changed_ns: st.words[13].to_u64().wrapping_mul(NSEC).wrapping_add(st.words[14].to_u64()) }
 }
 
 pub fn info(path: str) -> Option<Info> needs { Sys } {

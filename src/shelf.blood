@@ -1,0 +1,141 @@
+/// What makes the next start of the machine quicker: the unit files that this start needed, in one
+/// file, and the list of what the disk had to give for programs.
+///
+/// Nothing depends on either. A unit file counts as the same only while its size, its times and its
+/// inode are, and a file that was read ahead for nothing costs a little memory for a while.
+namespace bsys
+
+const SHELF: str = "/var/lib/bsys"
+
+pub struct Saved { size: u64, mtime: u64, changed: u64, ino: u64, text: str }
+
+priv fn Saved.fits(s: Saved, i: Info) -> bool { s.size == i.size && s.mtime == i.mtime_ns && s.changed == i.changed_ns && s.ino == i.ino }
+
+/// Each entry is a line with the path and four numbers, then as many bytes as the first number says.
+pub fn read_shelf() -> Map<str, Saved> needs { Sys, std.os.Libc } {
+    let out: Map<str, Saved> = Map.new()
+    let b = read_all_large("$SHELF/units") ?? return out
+    let d = b.view_of()
+    let at: u64 = 0
+    while at < d.len() {
+        let e = std.bytes.find_byte(d, at, d.len(), '\n')
+        let f = std.text.from_utf8_lossy(d[at..e]).split("\t")
+        if f.len() != 5 { return Map.new() }
+        let size = number(f[1]) ?? return Map.new()
+        if e + 1 + size > d.len() { return Map.new() }
+        out.insert(f[0].clone(), Saved { size, mtime: number(f[2]) ?? 0, changed: number(f[3]) ?? 0, ino: number(f[4]) ?? 0, text: std.text.from_utf8_lossy(d[e + 1..e + 1 + size]) })
+        at = e + 1 + size
+    }
+    out
+}
+
+/// A unit file, from the shelf if it is still the same.
+pub fn Index.text(x: Index, path: str) -> Option<str> needs { Sys, std.os.Libc } {
+    if x.shelf.get_view(path) is .Some(s) && info(path) is .Some(i) && s.fits(i) { return .Some(s.text.clone()) }
+    read_text(path)
+}
+
+/// Writes the unit files down for the next start. Runs in a process of its own.
+pub fn fill_shelf(units: Vec<str>, old: Map<str, Saved>) needs { Sys, std.os.Libc } {
+    if mkdirs(SHELF, 448) != 0 { return }
+    let same = old.len() == units.len()
+    let b = std.bytes.Bytes.new()
+    for p in units {
+        let i = info(p) ?? continue
+        if !i.is_file() { continue }
+        if same && !(old.get_view(p) is .Some(s) && s.fits(i)) { same = false }
+        let t = read_all(p) ?? continue
+        if t.len() != i.size || p.contains("\t") || p.contains("\n") { continue }
+        b.push_str("$p\t${i.size}\t${i.mtime_ns}\t${i.changed_ns}\t${i.ino}\n")
+        b.push_bytes(t)
+    }
+    if !same { let _ = replace_file("$SHELF/units", b, 384, false) }
+}
+
+/// The list of files is made anew when there is none, when packages changed, and after a week.
+pub fn must_learn() -> bool needs { Sys } {
+    let .Some(i) = info("$SHELF/files") else { return true }
+    let now = wall() * 1000
+    if now > i.mtime_ns && now - i.mtime_ns > 7 * 86400 * NSEC { return true }
+    info("/var/lib/dpkg/status") is .Some(d) && d.mtime_ns > i.mtime_ns
+}
+
+/// Watches which files are opened until the start is over, and writes down what of them is in
+/// memory then, in the order in which they were needed.
+pub fn learn(run: str) needs { Sys, std.os.Libc } {
+    let fd: i64 = try { Sys.c_syscall(300, 0x13, 0x40000 | 0x80000, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
+    if fd < 0 { return }
+    let top = cstr("/")
+    let len = top.len()
+    // Every file that is opened anywhere in the root file system.
+    let ok = try { Sys.c_syscall(301, fd.to_u64(), 0x101, 0x20, (-100i64).to_u64(), Sys.c_addr(mut top.slice_mut(0, len), b"\0", 0))? == 0 } catch { std.os.Errno { .. } => false }
+    if !ok || top.byte(0).black_box() != '/' { return }
+    let seen: Set<str> = Set.new()
+    let order: Vec<str> = []
+    let b = std.bytes.Bytes.zeroed(4096)
+    let me = Sys.c_getpid()
+    let end = mono() + 60 * SEC
+    while mono() < end && !exists("$run/settled") {
+        let n = read(fd.to_i32(), mut b.slice_mut(0, 4096))
+        if n <= 0 { sleep_ms(5); continue }
+        for k in 0..n.to_u64() / 24 {
+            let f = std.bytes.load_u32_le(b, k * 24 + 16).to_i32()
+            if f < 0 { continue }
+            if std.bytes.load_u32_le(b, k * 24 + 20).to_i32() != me && readlink("/proc/self/fd/$f") is .Some(p) && p.starts_with("/") && !p.ends_with(" (deleted)") && !p.starts_with(SHELF) && order.len() < 4000 && seen.insert(p.clone()) { order.push(p) }
+            close(f)
+        }
+        continue()
+    }
+    close(fd.to_i32())
+    let out = std.bytes.Bytes.new()
+    let total: u64 = 0
+    for p in order {
+        // Unit files are on the shelf already, and logs are only written.
+        if kind_of(base_of(p)) != .Other || p.starts_with("/var/log/") { continue }
+        if p.contains("\t") || p.contains("\n") || !(info(p) is .Some(i) && i.is_file()) { continue }
+        for r in in_memory(p) { total += r.1; if total < 512 << 20 { out.push_str("$p\t${r.0}\t${r.1}\n") } }
+    }
+    let _ = replace_file("$SHELF/files", out, 384, false)
+}
+
+/// The parts of a file that are in memory now. Small gaps count as part of it.
+priv fn in_memory(path: str) -> Vec<(u64, u64)> needs { Sys, std.os.Libc } {
+    let out: Vec<(u64, u64)> = []
+    let fd = open(path, O_RDONLY, 0)
+    if fd < 0 { return out }
+    let size: u64 = if fd_info(fd) is .Some(i) && i.is_file() { i.size } else { 0 }
+    let pages = (size + 4095) / 4096
+    if pages > 0 && pages <= 65536 {
+        let at: i64 = try { Sys.c_syscall6(9, 0, pages * 4096, 1, 1, fd.to_u64(), 0)? } catch { std.os.Errno { .. } => -1 }
+        if at > 0 {
+            let v = std.bytes.Bytes.zeroed(pages)
+            let to = Sys.c_addr(mut v.slice_mut(0, pages), b"\0", 0)
+            let ok = try { Sys.c_syscall(27, at.to_u64(), pages * 4096, to, 0, 0)? == 0 } catch { std.os.Errno { .. } => false }
+            let _ = try Sys.c_syscall(11, at.to_u64(), pages * 4096, 0, 0, 0)
+            let k: u64 = 0
+            while ok && k < pages {
+                if v.byte(k).black_box() & 1 == 0 { k += 1; continue }
+                let from = k
+                let last = k
+                while k < pages && k - last < 16 { if v.byte(k) & 1 == 1 { last = k }; k += 1 }
+                out.push((from * 4096, (last + 1 - from) * 4096))
+            }
+        }
+    }
+    close(fd)
+    out
+}
+
+/// Asks the disk for everything that the last start used, before anybody waits for it.
+pub fn read_ahead() needs { Sys, std.os.Libc } {
+    let t = read_text("$SHELF/files") ?? return
+    let last = ""
+    let fd: i32 = -1
+    for l in t.split("\n") {
+        let f = l.split("\t")
+        if f.len() != 3 { continue }
+        if f[0] != last { close(fd); fd = open(f[0], O_RDONLY, 0); last = f[0].clone() }
+        if fd >= 0 { let _ = try Sys.c_syscall(187, fd.to_u64(), number(f[1]) ?? 0, number(f[2]) ?? 0, 0, 0) }
+    }
+    close(fd)
+}

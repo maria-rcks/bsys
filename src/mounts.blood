@@ -1,0 +1,55 @@
+/// Mounting without the program `mount`. The kernel does most of it in one call. What needs more,
+/// such as a helper for one kind of file system or a name to look up, is left to `mount`.
+namespace bsys
+
+/// The answer when `mount` has to do it.
+const NOT_HERE: i32 = -9999
+
+/// Words that become a bit for the kernel. The second number is taken away.
+priv fn flag_of(w: str) -> Option<(u64, u64)> {
+    match w {
+        "ro" => .Some((1, 0)), "rw" => .Some((0, 1))
+        "nosuid" => .Some((2, 0)), "suid" => .Some((0, 2))
+        "nodev" => .Some((4, 0)), "dev" => .Some((0, 4))
+        "noexec" => .Some((8, 0)), "exec" => .Some((0, 8))
+        "sync" => .Some((16, 0)), "async" => .Some((0, 16))
+        "remount" => .Some((32, 0)), "dirsync" => .Some((128, 0)), "nosymfollow" => .Some((256, 0))
+        "noatime" => .Some((1024, 0)), "atime" => .Some((0, 1024))
+        "nodiratime" => .Some((2048, 0)), "diratime" => .Some((0, 2048))
+        "bind" => .Some((4096, 0)), "rbind" => .Some((4096 | 16384, 0))
+        "silent" => .Some((32768, 0)), "relatime" => .Some((1 << 21, 0)), "norelatime" => .Some((0, 1 << 21))
+        "strictatime" => .Some((1 << 24, 0)), "nostrictatime" => .Some((0, 1 << 24))
+        "lazytime" => .Some((1 << 25, 0)), "nolazytime" => .Some((0, 1 << 25))
+        "defaults" | "auto" | "noauto" | "nofail" | "_netdev" | "" => .Some((0, 0))
+        _ => if w.starts_with("x-") || w.starts_with("X-") || w.starts_with("comment=") { .Some((0, 0)) } else { .None }
+    }
+}
+
+/// Answers 0, the kernel's error, or `NOT_HERE`.
+pub fn mount_here(what: str, at: str, fs: str, options: str) -> i32 needs { Sys, std.os.Libc } {
+    let flags: u64 = 0
+    let rest: Vec<str> = []
+    for w in options.split(",") {
+        if flag_of(w) is .Some(f) { flags = flags & ~f.1 | f.0; continue }
+        // These are written down for `umount`, or need a loop device, or belong to a user.
+        let name = w[0..at_byte(w, '=')].clone()
+        if has(["user", "users", "owner", "group", "loop", "offset", "sizelimit", "encryption", "uhelper", "helper", "subvol", "subvolid", "shared", "private", "slave", "unbindable", "rshared", "rprivate", "rslave", "runbindable", "mand", "nomand"], name) || w.contains("\"") { return NOT_HERE }
+        rest.push(w.clone())
+    }
+    let again = flags & 32 != 0
+    if !again && flags & 4096 == 0 {
+        if fs.len() == 0 || fs == "auto" || fs.contains(",") || what.contains("=") { return NOT_HERE }
+        for d in ["/usr/sbin", "/usr/bin", "/sbin"] { if exists("$d/mount.$fs") { return NOT_HERE } }
+    }
+    // A bind mount takes other options only in a second step.
+    if flags & 4096 != 0 && (flags & ~(4096 | 16384 | 32768) != 0 || rest.len() > 0) { return NOT_HERE }
+    try { Sys.c_mount(cstr(what).view_of(), cstr(at).view_of(), cstr(fs).view_of(), flags, cstr(join(rest, ",")).view_of())?; 0 } catch { std.os.Errno { code } => code }
+}
+
+/// Programs that are this one under another name, and that take nothing from their surroundings.
+/// They run in the process that was made for them, without being loaded once more.
+pub fn is_own_program(path: str) -> bool needs { Sys } {
+    let n = base_of(path)
+    if !has(["systemd-remount-fs", "systemd-tmpfiles", "systemd-sysusers", "systemd-sysctl", "systemd-modules-load", "systemd-binfmt", "systemd-random-seed", "systemd-user-sessions", "systemd-machine-id-setup"], n) { return false }
+    (readlink(path) ?? "").ends_with("bsys/bsys")
+}

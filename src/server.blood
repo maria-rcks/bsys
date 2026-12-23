@@ -14,7 +14,7 @@ const GROUPS: u32 = 8
 /// Somebody who asked for something and waits for the answer.
 pub struct Caller { fd: i32, text: std.bytes.Bytes, open: Vec<u64>, out: str, bad: bool, asked: bool }
 
-pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, listener: i32, held: str, held_until: u64, told: bool }
+pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, listener: i32, held: str, held_until: u64, told: bool, settle_at: u64 }
 
 pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.Env } {
     let uid = Sys.c_getuid()
@@ -60,22 +60,29 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     // As the manager of a whole machine, not beside another one.
     let boot = system && Sys.c_getppid() == 1 && env("BSYS_RUN") is .None
     let fresh = boot && !exists("$run/state")
-    if fresh { early() }
+    if fresh {
+        early()
+        let _ = neighbour(["bsys-ahead", "ahead"], [])
+        if must_learn() { let _ = neighbour(["bsys-learn", "learn", run.clone()], []) }
+    }
     if mkdirs("$run/log", 493) != 0 { complain("bsys: can't use $run"); return 1 }
     // Nothing this process opens may leak into services, and a closed connection is no reason to end.
     let _ = Sys.c_signal(13, 1)
+    // Services inherit what each other signal does, so it has to be the usual.
+    for sig in 1i32..32 { if sig != 13 && sig != 9 && sig != 19 { let _ = Sys.c_signal(sig, 0) } }
     let _ = Sys.c_umask(0)
     let ep = Sys.c_epoll_create(O_CLOEXEC)
     let f = facts(system, run)
     let paths = unit_paths(system, f)
     if fresh { run_generators(); units_from_scripts("/run/systemd/generator.late", read_index(paths)) }
     let x = read_index(paths)
+    if fresh { x.shelf = read_shelf() }
     let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
     let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
-    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, news: [], vars: [] }
+    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, news: [], vars: [], spared: number((read_text("/proc/self/oom_score_adj") ?? "0").trim()) is .None, one_bin: link_info("/bin") is .Some(b) && b.is_link(), page: std.bytes.Bytes.with_capacity(2048) }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
-    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, listener: -1, held: "", held_until: 0, told: false }
+    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC }
 
     watch(ep, s.e.ino, GROUPS, 0)
     let _ = Sys.c_fcntl(3, 2, 1)
@@ -95,6 +102,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     watch(ep, s.notify, NOTIFY, 0)
     s.start_logger()
     s.e.sockets_changed = true
+    if back && boot { let _ = poke("/proc/self/oom_score_adj", "-900"); s.e.spared = true }
     if back { s.e.log_line(5, "The manager is back, with ${s.e.u.len()} units") } else {
         let i = s.e.id(first)
         let why = s.e.want_start(i)
@@ -124,7 +132,7 @@ priv fn door(path: str, kind: i32, mode: u32) -> i32 needs { Sys, std.os.Libc } 
 }
 
 /// Starts another part of this program as a neighbour, not as a child: it outlives the manager.
-fn Server.neighbour(s: Server, args: Vec<str>, keep: Vec<i32>) -> i32 needs { Sys, std.os.Libc } {
+fn neighbour(args: Vec<str>, keep: Vec<i32>) -> i32 needs { Sys, std.os.Libc } {
     let a: [u64; 11] = [CLONE_PARENT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     let at = Sys.c_addr64(mut a, b"\0", 0)
     let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { code } => 0 - code.to_i64() }
@@ -146,7 +154,7 @@ fn Server.start_logger(mut s: Server) needs { Sys, std.os.Libc } {
     if s.logger < 0 && old > 1 && old < 1 << 30 && (read_text("/proc/$old/cmdline") ?? "").starts_with("bsys-log") { s.logger = old.to_i32(); return }
     let args: Vec<str> = ["bsys-log", "log", "${s.e.run}/log", s.log_dir.clone(), s.e.f.boot.clone()]
     if s.boot { args.push("--machine") }
-    s.logger = s.neighbour(args, [])
+    s.logger = neighbour(args, [])
     let _ = replace_file("${s.e.run}/logger", "${s.logger}", 420, false)
 }
 
@@ -154,7 +162,7 @@ fn Server.start_logger(mut s: Server) needs { Sys, std.os.Libc } {
 fn Server.start_bus(mut s: Server) needs { Sys, std.os.Libc } {
     let old = number((read_text("${s.e.run}/bus") ?? "").trim()) ?? 0
     if old > 1 && old < 1 << 30 && (read_text("/proc/$old/cmdline") ?? "").starts_with("bsys-bus") { s.bus = old.to_i32() } else {
-        s.bus = s.neighbour(["bsys-bus", "bus", s.e.run.clone()], [])
+        s.bus = neighbour(["bsys-bus", "bus", s.e.run.clone()], [])
         let _ = replace_file("${s.e.run}/bus", "${s.bus}", 420, false)
     }
     s.e.on_bus = s.bus > 0
@@ -168,7 +176,7 @@ fn Server.keep_sockets(mut s: Server) needs { Sys, std.os.Libc } {
     let fds: Vec<i32> = [s.door, s.notify]
     let list = ""
     for i in 0..s.e.r.len() { for fd in s.e.r[i].fds { fds.push(fd); list.push("$fd ${s.e.u[i].name}\n") } }
-    let next = s.neighbour(["bsys-keep", "keep"], fds)
+    let next = neighbour(["bsys-keep", "keep"], fds)
     if next <= 0 { return }
     // This file alone says which socket is whose, and it changes in one step. Until it does, the
     // keeper before this one and its numbers hold.
@@ -313,8 +321,24 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         let now = mono()
         if s.e.sockets_changed && s.keep_at == 0 { s.keep_at = now + 50_000 }
         if s.keep_at > 0 && s.keep_at <= now { s.keep_sockets() }
+        if s.e.g.unsettled && now >= s.settle_at && (s.e.idle() || now >= s.settle_at + 30 * SEC) {
+            // The start is over. What is left to do is for later, and for the next start.
+            s.e.g.settle()
+            let _ = replace_file("${s.e.run}/settled", "", 420, false)
+            if s.boot {
+                // Out of memory in one group must not become out of everything. Services take this
+                // from the manager, so from now on each puts it back.
+                let _ = poke("/proc/self/oom_score_adj", "-900")
+                if s.logger > 0 { let _ = poke("/proc/${s.logger}/oom_score_adj", "-900") }
+                s.e.spared = true
+                let units: Vec<str> = []
+                for u in s.e.u { if u.fragment.starts_with("/") && !u.fragment.starts_with("/run/") { add_new(mut units, u.fragment) }; for p in u.dropins { if !p.starts_with("/run/") { add_new(mut units, p) } } }
+                if replace_file("${s.e.run}/units", "${join(units, "\n")}\n", 384, false) == 0 { let _ = neighbour(["bsys-shelf", "shelf", "${s.e.run}/units"], []) }
+            }
+            s.e.x.shelf.clear()
+        }
         let next = s.e.next_deadline()
-        for t in [s.keep_at, s.end_by, if s.bus < 0 { s.bus_at } else { 0 }, if s.held.len() > 0 && s.ending.len() == 0 { now + 50_000 } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
+        for t in [s.keep_at, s.end_by, if s.e.g.unsettled { if now < s.settle_at { s.settle_at } else { now + SEC } } else { 0 }, if s.bus < 0 { s.bus_at } else { 0 }, if s.held.len() > 0 && s.ending.len() == 0 { now + 50_000 } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
         // A stop is over when a group is empty. Its last process may belong to somebody else.
         if s.e.killing.len() > 0 && (next == 0 || next > now + 20_000) { next = now + 20_000 }
         let ms: i32 = if next == 0 { -1 } else if next <= now { 0 } else { (std.num.min(next - now, 3600 * SEC) / 1000 + 1).to_i32() }
@@ -322,6 +346,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         if s.e.news.len() > 0 {
             for l in std.mem.replace(mut s.e.news, []) { if s.listener >= 0 && write(s.listener, l) != 0 { close(s.listener); s.listener = -1 } }
         }
+        if !s.told && s.boot && s.e.prepare() { ms = 0 }
         let n = Sys.c_epoll_wait(s.e.ep, mut ev, 64, ms)
         for k in 0..std.num.max(n, 0).to_u64() {
             if k >= 64 { break }

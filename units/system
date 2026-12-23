@@ -657,6 +657,19 @@ Where=/sys/kernel/tracing
 Type=tracefs
 Options=nosuid,nodev,noexec
 +++ sysinit.target.wants/sys-kernel-tracing.mount -> ../sys-kernel-tracing.mount
+=== sys-fs-bpf.mount
+[Unit]
+Description=BPF File System
+DefaultDependencies=no
+Before=sysinit.target
+ConditionPathExists=/sys/fs/bpf
+ConditionCapability=CAP_SYS_ADMIN
+[Mount]
+What=bpf
+Where=/sys/fs/bpf
+Type=bpf
+Options=nosuid,nodev,noexec,mode=0700
++++ sysinit.target.wants/sys-fs-bpf.mount -> ../sys-fs-bpf.mount
 === sys-kernel-config.mount
 [Unit]
 Description=Kernel Configuration File System

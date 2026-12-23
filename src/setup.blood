@@ -203,10 +203,12 @@ pub fn remount_fs() -> u8 needs { Sys, std.os.Libc } {
         if e.at != "/" && e.at != "/usr" && !has(["/proc", "/sys", "/dev", "/dev/shm", "/dev/pts", "/run", "/run/lock"], e.at) { continue }
         if e.at == "/" { seen = true }
         if !is_mount(e.at) { continue }
+        // The kernel gets all options anew. `mount` is only asked about those that it alone knows.
+        if mount_here(e.what, e.at, "", "remount,${join(e.options, ",")}") == 0 { continue }
         if run_program(["mount", "-o", "remount", e.at.clone()]) != 0 { complain("${e.at} could not get the options from /etc/fstab"); code = 1 }
     }
     // Without a line for it, the root becomes writable when the kernel was told so.
-    if !seen && on_command_line("rw") { if run_program(["mount", "-o", "remount,rw", "/"]) != 0 { code = 1 } }
+    if !seen && on_command_line("rw") { if mount_here("none", "/", "", "remount,rw") != 0 { code = 1 } }
     code
 }
 

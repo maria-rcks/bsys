@@ -9,6 +9,8 @@ pub struct Groups {
     ready: Vec<str>
     /// Whether the last group that was made was there before.
     old: bool = false
+    /// Process 1 and its helpers are still in the group of everything.
+    unsettled: bool = false
 }
 
 /// Takes the group this process is in, moves the process one level down, and hands the
@@ -18,6 +20,14 @@ pub fn Groups.open() -> Groups needs { Sys, std.os.Libc } {
     let .Some(own) = own_group() else { return none }
     let base = before(own, "/init.scope") ?? own
     let root = if base == "/" || base == "" { CG_TOP } else { "$CG_TOP$base" }
+    if root == CG_TOP && own == "/" {
+        // Moving a process makes the kernel wait for all processors, about 17 ms, and nobody else
+        // can make a group meanwhile. The top group may keep its processes, so that can wait.
+        let g = Groups { root: root.clone(), ready: [], unsettled: true }
+        if !exists("$root/cgroup.subtree_control") { return none }
+        g.divide(root)
+        return g
+    }
     let leaf = "$root/init.scope"
     if mkdirs(leaf, 493) != 0 { return none }
     // Every process that is here already, such as process 1, moves along.
@@ -29,6 +39,17 @@ pub fn Groups.open() -> Groups needs { Sys, std.os.Libc } {
     g
 }
 
+/// Gives process 1 and its helpers the group `init.scope`, once the machine has nothing else to do.
+pub fn Groups.settle(mut g: Groups) needs { Sys, std.os.Libc } {
+    g.unsettled = false
+    let leaf = "${g.root}/init.scope"
+    if mkdirs(leaf, 493) != 0 { return }
+    for p in (read_text("${g.root}/cgroup.procs") ?? "").split("\n") {
+        // The kernel's own have no words, and stay.
+        if p.len() > 0 && (read_text("/proc/$p/cmdline") ?? "").len() > 0 { let _ = poke("$leaf/cgroup.procs", p) }
+    }
+}
+
 pub fn own_group() -> Option<str> needs { Sys, std.os.Libc } {
     for l in (read_text("/proc/self/cgroup") ?? "").split("\n") { if after(l, "0::") is .Some(p) { return .Some(p.trim()) } }
     .None
@@ -38,7 +59,19 @@ pub fn own_group() -> Option<str> needs { Sys, std.os.Libc } {
 fn Groups.divide(mut g: Groups, path: str) needs { Sys, std.os.Libc } {
     if has(g.ready, path) { return }
     g.ready.push(path.clone())
-    for c in ["cpu", "memory", "pids", "io"] { let _ = poke("$path/cgroup.subtree_control", "+$c") }
+    // All in one step. A kernel without one of them refuses the whole line. The other two make every
+    // group dearer, so they come with the first unit that says something about them.
+    if poke("$path/cgroup.subtree_control", "+memory +pids") == 0 { return }
+    for c in ["memory", "pids"] { let _ = poke("$path/cgroup.subtree_control", "+$c") }
+}
+
+/// Hands one more controller down to `path`.
+fn Groups.add(mut g: Groups, path: str, what: str) needs { Sys, std.os.Libc } {
+    if has(g.ready, "$path $what") { return }
+    g.ready.push("$path $what")
+    let at = g.root.clone()
+    let _ = poke("$at/cgroup.subtree_control", "+$what")
+    for part in (after(path, g.root) ?? "").split("/") { if part.len() > 0 { at = "$at/$part"; let _ = poke("$at/cgroup.subtree_control", "+$what") } }
 }
 
 /// `a-b.slice` lies in `a.slice`.
@@ -70,6 +103,9 @@ pub fn Groups.make(mut g: Groups, u: Unit) -> str needs { Sys, std.os.Libc } {
             g.divide(at)
         }
     }
+    // Only from the top to here: others beside it don't need them.
+    if u.cpu_weight > 0 || u.cpu_quota > 0 || u.delegate { g.add(at, "cpu") }
+    if u.io_weight > 0 || u.delegate { g.add(at, "io") }
     let path = "$at/${u.name}"
     let r = mkdir(path, 493)
     if r != 0 && r != 0 - EEXIST { return "" }

@@ -14,6 +14,9 @@ pub struct Start {
     /// The connection for `Accept=yes`, else -1.
     link: i32
     boot: str
+    /// `/bin` and `/usr/bin` are the same folder.
+    one_bin: bool
+    spared: bool
 }
 
 const CLONE_PARENT: u64 = 0x8000
@@ -45,7 +48,8 @@ pub fn stop_with(status: i32, what: str, code: i32) -> i32 needs { Sys, std.os.L
 priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = Sys.c_setsid()
     let none: [u64; 16] = [0; 16]
-    for sig in 1..32 { let _ = Sys.c_signal(sig.to_i32(), if sig == 13 && !u.hear_sigpipe { 1 } else { 0 }) }
+    // All others mean the usual since the manager began. This one it ignores for itself.
+    if u.hear_sigpipe { let _ = Sys.c_signal(13, 0) }
     let _ = Sys.c_sigprocmask(2, none, 0)
     // Who it runs as. Read while the usual files are still in reach.
     let root = User { name: "root", uid: 0, gid: 0, home: "/root", shell: "/bin/sh" }
@@ -80,12 +84,12 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
     if u.delegate && who.uid != 0 && s.group.len() > 0 {
         for f in ["", "/cgroup.procs", "/cgroup.subtree_control", "/cgroup.threads"] { let _ = Sys.c_chown(cstr("${s.group}$f").view_of(), who.uid, gid) }
     }
-    if u.oom_adjust is .Some(n) { let _ = poke("/proc/self/oom_score_adj", "$n") }
+    if u.oom_adjust is .Some(n) { let _ = poke("/proc/self/oom_score_adj", "$n") } else if s.spared { let _ = poke("/proc/self/oom_score_adj", "0") }
     if u.nice != 0 { let _ = try Sys.c_syscall(141, 0, 0, u.nice.to_i64().to_u64(), 0, 0) }
 
     let vars: Vec<str> = []
     let system = Sys.c_getuid() == 0
-    put(mut vars, "PATH=${if system { if link_info("/bin") is .Some(b) && b.is_link() { "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin" } else { "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" } } else { env("PATH") ?? "/usr/local/bin:/usr/bin:/bin" }}")
+    put(mut vars, "PATH=${if system { if s.one_bin { "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin" } else { "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" } } else { env("PATH") ?? "/usr/local/bin:/usr/bin:/bin" }}")
     if env("LANG") is .Some(l) { put(mut vars, "LANG=$l") }
     if !system { for k in ["HOME", "USER", "LOGNAME", "SHELL", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] { if env(k) is .Some(v) { put(mut vars, "$k=$v") } } }
     if changes || u.user.len() > 0 {
@@ -168,6 +172,23 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
     let dir = if u.work_dir == "~" { who.home.clone() } else if u.work_dir.len() > 0 { u.work_dir.clone() } else { if system { "/" } else { env("HOME") ?? "/" } }
     let went: i32 = try { Sys.c_chdir(cstr(dir).view_of())? } catch { std.os.Errno { code } => code }
     if went != 0 && !u.work_dir_may_miss { return stop_with(200, "can't enter the folder $dir", went) }
+
+    // Simple mounts and own parts need no other program. Nothing that a new program would drop, such
+    // as rights, may be left over, so units with limits of that kind go the long way.
+    let bare = s.report < 0 && u.filters.len() == 0 && u.caps_bound is .None && u.locks.apparmor.len() == 0 && u.creds_load.len() == 0
+    if bare && u.kind == .Mount && c.path == "/usr/bin/mount" {
+        let r = mount_here(u.what, u.where_, u.fs, u.options)
+        if r == 0 { return 0 }
+        if r != NOT_HERE { return stop_with(32, "can't mount ${u.what} on ${u.where_}", r) }
+    }
+    if bare && u.kind == .Service && !changes && u.env.len() + u.env_files.len() == 0 && is_own_program(c.path) {
+        // The manager's files are not for this one.
+        let _ = try Sys.c_syscall(436, 3, 0xffff_ffff, 0, 0, 0)
+        let name = cstr(base_of(c.path))
+        let len = name.len()
+        let _ = Sys.c_prctl(15, Sys.c_addr(mut name.slice_mut(0, len), b"\0", 0), 0, 0, 0)
+        return run(Call { verb: base_of(c.path), args: c.args.slice(1, c.args.len()) }).to_i32()
+    }
 
     let words = if c.raw_env { c.args.clone() } else { fill_vars(c.args, vars) }
     let args = CWords.new(words)
@@ -300,15 +321,14 @@ priv fn open_outputs(u: Unit, s: Start, who: User, gid: u32) -> i32 needs { Sys,
     let fault = if u.stderr == "inherit" { out } else { one_output(u, s, u.stderr, input) }
     if fault < 0 { return stop_with(222, "can't open the error output ${u.stderr}", 0 - fault) }
     // The files may have taken 0 to 2 themselves, so they move out of the way first.
-    let a = Sys.c_fcntl(input, 0, 3)
-    let b = Sys.c_fcntl(out, 0, 3)
-    let c = Sys.c_fcntl(fault, 0, 3)
+    let away = input < 3 || out < 3 || fault < 3
+    let a = if away { Sys.c_fcntl(input, 0, 3) } else { input }
+    let b = if away { Sys.c_fcntl(out, 0, 3) } else { out }
+    let c = if away { Sys.c_fcntl(fault, 0, 3) } else { fault }
     let _ = Sys.c_dup2(a, 0)
     let _ = Sys.c_dup2(b, 1)
     let _ = Sys.c_dup2(c, 2)
-    close(a)
-    close(b)
-    close(c)
+    if away { close(a); close(b); close(c) }
     // `/dev/stdout` opens the pipe again, as the user the program runs as.
     if s.fifo.len() > 0 && who.uid != 0 && Sys.c_getuid() == 0 { let _ = Sys.c_chown(cstr(s.fifo).view_of(), who.uid, gid) }
     0

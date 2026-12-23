@@ -27,6 +27,7 @@ is "the rest still runs" "$(state ssh.service)" active
 # The manager is killed while services run. Same processes after it, and it knows them.
 pid=$(systemctl show -P MainPID nginx.service); m=$(manager); kill -9 "$m"; sleep 0.3
 is "nginx survives a crash of the manager" "$(systemctl show -P MainPID nginx.service)" "$pid"
+is "the kernel spares it, but no service" "$(cat /proc/$(manager)/oom_score_adj) $(systemctl restart cron.service; cat /proc/$(systemctl show -P MainPID cron.service)/oom_score_adj)" "-900 0"
 is "another manager took over" "$([ -n "$(manager)" ] && [ "$(manager)" != "$m" ] && echo yes)" yes
 kill -9 "$pid"; sleep 0.3
 is "the new manager sees nginx die" "$(state nginx.service)" failed

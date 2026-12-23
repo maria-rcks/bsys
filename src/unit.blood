@@ -98,6 +98,8 @@ pub struct Index {
     files: Map<str, str>
     /// `x.service.d`, `x.target.wants` and the like, with every folder of that name.
     folders: Map<str, Vec<str>>
+    /// Unit files as the last start of the machine read them.
+    shelf: Map<str, Saved>
 }
 
 pub fn unit_paths(system: bool, f: Facts) -> Vec<str> needs { std.sys.Env } {
@@ -119,7 +121,7 @@ pub fn unit_paths(system: bool, f: Facts) -> Vec<str> needs { std.sys.Env } {
 }
 
 pub fn read_index(paths: Vec<str>) -> Index needs { Sys, std.os.Libc } {
-    let x = Index { paths: paths.clone(), stamps: [], files: Map.new(), folders: Map.new() }
+    let x = Index { paths: paths.clone(), stamps: [], files: Map.new(), folders: Map.new(), shelf: Map.new() }
     for p in paths {
         let .Some(i) = info(p) else { x.stamps.push(0); continue }
         x.stamps.push(i.mtime_ns)
@@ -200,7 +202,7 @@ pub fn load_unit(x: Index, f: Facts, name: str) -> Unit needs { Sys, std.os.Libc
     if path.len() == 0 && template_of(name) is .Some(t) { path = x.files.lookup(t) ?? "" }
     if path.len() > 0 {
         u.fragment = path.clone()
-        let text = read_text(path)
+        let text = x.text(path)
         if text is .Some(t) {
             // An empty file or a link to /dev/null forbids the unit.
             if t.len() == 0 { u.load = .Masked } else {
@@ -214,7 +216,7 @@ pub fn load_unit(x: Index, f: Facts, name: str) -> Unit needs { Sys, std.os.Libc
     }
     if u.load != .Masked {
         for p in drop_ins(x, name) {
-            if read_text(p) is .Some(t) {
+            if x.text(p) is .Some(t) {
                 parse_settings(t, mut sets, mut odd)
                 // Only from a folder that names this unit, never from one for many units.
                 let folder = base_of(dir_of(p))
