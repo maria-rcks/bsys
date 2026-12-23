@@ -39,6 +39,7 @@ Median of 3 boots, ms from the kernel's start, before any change:
 | slow disk | less code has to come from the disk | the same | last service 136 to 107, better in 11 of 12 rounds. SSH 510 to 493, in 12 of 12. 20 and 200 services on a fast disk: no difference in 12 rounds |
 | SSH beside a service that hangs in its start | a start counted as over only when every service was up, or after 33 s. Until then nothing was learned for the next start, so that one had no read-ahead | it is over too when no service waits for its turn anymore, 5 s after the start at the earliest | SSH 166 to 66 and 57 in two series of 6 rounds, better in 12 of 12 (busybox 109). The last service 84 and 73 to 50 and 42, in 10 of 12. One round of each series was slow, with SSH after 180 and 196 |
 | stop all of 200 | after a service's last process, its group's state and list of processes were read, and its folder looked at, before it was removed | the kernel removes a group only when it's empty, so one call does it all, unless `ExecStopPost=` still has to run in it | 16.2 to 13.4 ms, faster in 14 of 14 rounds. Starting, and stopping one: no difference |
+| 200 services at once | the manager was ready to go on but stood in line for a processor, for longer than it worked: its own new processes pushed it aside | it runs with precedence (nice -20), and the kernel gives each process that it starts the usual priority again | start all 110 to 82 ms, faster in 16 of 16 rounds, restart all 165 to 125 in 15 of 16, stop all 24 to 19 in 13 of 16. The first start of a new disk: SSH sooner in 12 of 16. With one processor the last service sooner in 12 of 16. 20 services, and a slow disk in 84 rounds: no difference |
 
 ## Tried and undone, or not worth it
 
@@ -46,6 +47,10 @@ Median of 3 boots, ms from the kernel's start, before any change:
 - **Giving code pages back after the start:** the number would fall, but the memory isn't really gone: the kernel can take such pages back anyway.
 
 - **Making processes without copying memory** (`vfork`): the manager would stand still until each program is loaded, about 0.3 ms, longer than the copy takes. It also needs assembly for `clone3`.
+
+- **Keeping a service's control group during a restart:** making and removing 200 groups takes 5 ms together, of about 50. Too little for what it would complicate, such as old counters.
+- **Real-time priority for the manager** instead of nice -20: starting 200 services would take another 10% less. On a machine with one processor a long task of the manager would then hold up everybody.
+- **A piece of memory of each size, kept so that musl doesn't fetch and return 64 KB:** 10 us less in each new process, for 96 KB of memory.
 
 ## What limits the rows now
 

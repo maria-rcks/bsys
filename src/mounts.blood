@@ -50,6 +50,7 @@ pub fn mount_here(what: str, at: str, fs: str, options: str) -> i32 needs { Sys,
 /// They run in the process that was made for them, without being loaded once more.
 pub fn is_own_program(path: str) -> bool needs { Sys } {
     let n = base_of(path)
-    if !has(["systemd-remount-fs", "systemd-tmpfiles", "systemd-sysusers", "systemd-sysctl", "systemd-modules-load", "systemd-binfmt", "systemd-random-seed", "systemd-user-sessions", "systemd-machine-id-setup"], n) { return false }
+    let known = match n { "systemd-remount-fs" | "systemd-tmpfiles" | "systemd-sysusers" | "systemd-sysctl" | "systemd-modules-load" | "systemd-binfmt" | "systemd-random-seed" | "systemd-user-sessions" | "systemd-machine-id-setup" => true, _ => false }
+    if !known { return false }
     (readlink(path) ?? "").ends_with("bsys/bsys")
 }

@@ -95,6 +95,12 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         let _ = neighbour(["bsys-ahead", "ahead"], [])
         if must_learn() { let _ = neighbour(["bsys-learn", "learn", run.clone()], []) }
     }
+    // Many new processes at once would push their own manager aside. It goes first, and what it starts
+    // begins with the usual priority again, because the kernel resets it for each new process.
+    if boot {
+        let usual: [u64; 1] = [0]
+        if (try Sys.c_syscall(144, 0, 0x4000_0000, Sys.c_addr64(mut usual, b"\0", 0), 0, 0)).is_ok() { let _ = try Sys.c_syscall(141, 0, 0, 0u64.wrapping_sub(20), 0, 0) }
+    }
     if mkdirs("$run/log", 493) != 0 { complain("bsys: can't use $run"); return 1 }
     // Nothing this process opens may leak into services, and a closed connection is no reason to end.
     let _ = Sys.c_signal(13, 1)

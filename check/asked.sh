@@ -39,6 +39,8 @@ is "answers come in the order asked for" "$(systemctl is-active nobody.service c
 codes() { for l in "nobody" "nobody nothing.mount" "nobody l4" "l4 nobody" "cron nobody"; do systemctl $1 $l > /dev/null 2>&1; printf '%s ' $?; done; }; systemctl stop l4
 is "and the exit code tells unknown from stopped" "$(codes is-active)$(codes is-failed)$(codes status)" "4 4 3 3 0 4 4 1 1 1 4 4 4 3 4 "
 
+is "the manager goes first, its services as usual" "$(ps -o ni= -p "$(pgrep -xf '/usr/lib/bsys/bsys manager')" | tr -d ' ') $(ps -o ni= -p "$(systemctl show -P MainPID l1)" | tr -d ' ') $(ps -o ni= -p "$(pgrep -of ^bsys-log)" | tr -d ' ')" "-20 0 0"
+
 # Options.
 up() { [ ! -e /run/bsys/ending ] && echo up; }
 systemctl --dry-run poweroff; is "--dry-run ends nothing" "$? $(sleep 1; up)" "0 up"

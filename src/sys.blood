@@ -352,17 +352,20 @@ pub fn env(name: str) -> Option<str> needs { std.sys.Env } {
 pub struct CWords { text: std.bytes.Bytes, at: Vec<u64> }
 
 pub fn CWords.new(list: Vec<str>) -> CWords needs { Sys } {
-    let text = std.bytes.Bytes.new()
-    let starts: Vec<u64> = []
+    // The size is known, so nothing is copied twice.
+    let size: u64 = 1
+    for w in list { size += w.len() + 1 }
+    let text = std.bytes.Bytes.with_capacity(size)
+    let at: Vec<u64> = Vec.with_capacity(list.len() + 1)
     for w in list {
-        starts.push(text.len())
+        at.push(text.len())
         text.push_str(w)
         text.push_byte(0)
     }
     text.push_byte(0)
     let len = text.len()
     let base = Sys.c_addr(mut text.slice_mut(0, len), b"\0", 0)
-    let at: Vec<u64> = [base + s for s in starts]
+    for i in 0..at.len() { at[i] += base }
     at.push(0)
     CWords { text: move text, at: move at }
 }

@@ -1,6 +1,7 @@
 # How dinit, runit, s6, OpenRC and busybox start Debian's servers: the commands of Debian's unit files,
 # with their helper scripts and tests before the start, in the foreground and as the same users. The
 # folders in /run are made here, where the unit files or tmpfiles.d make them for the others.
+# rustysd says LISTEN_FDS=0 to every service. MariaDB takes that for a socket and ends, so it is unset.
 === ssh
 mkdir -p /run/sshd
 [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A
@@ -33,6 +34,7 @@ exec /usr/sbin/haproxy -W -db -f /etc/haproxy/haproxy.cfg -p /run/haproxy.pid -S
 install -d -m 2775 -o postgres -g postgres /run/postgresql
 exec /usr/bin/pg_ctlcluster --skip-systemctl-redirect --foreground @PG@ main start
 === mariadb
+unset LISTEN_FDS LISTEN_PID LISTEN_FDNAMES
 install -d -m 755 -o mysql -g root /run/mysqld
 ulimit -n 32768
 VAR=$(/usr/bin/galera_recovery) || exit 1
