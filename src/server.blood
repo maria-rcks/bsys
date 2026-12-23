@@ -18,6 +18,8 @@ pub struct Caller { fd: i32, text: std.bytes.Bytes, open: Vec<u64>, out: str, ba
 pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, login: i32, listener: i32, held: str, held_until: u64, told: bool, settle_at: u64
     /// A planned end of the machine: by the wall clock, and how.
     later_at: u64, later: str
+    /// The start of the machine is over, and the next one is prepared. Users' managers prepare nothing.
+    over: bool
 }
 
 pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.Env } {
@@ -101,7 +103,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
     let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, voice: -1, unsaid: [], told: Map.new(), sliced: Set.new(), news: [], vars: [], spared: number((read_text("/proc/self/oom_score_adj") ?? "0").trim()) is .None, one_bin: link_info("/bin") is .Some(b) && b.is_link(), page: std.bytes.Bytes.with_capacity(2048) }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
-    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, login: -1, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC, later_at: 0, later: "" }
+    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, login: -1, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC, later_at: 0, later: "", over: !boot || exists("$run/settled") }
 
     watch(ep, s.e.ino, GROUPS, 0)
     let _ = Sys.c_fcntl(3, 2, 1)
@@ -372,9 +374,10 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         let now = mono()
         if s.e.sockets_changed && s.keep_at == 0 { s.keep_at = now + 50_000 }
         if s.keep_at > 0 && s.keep_at <= now { s.keep_sockets() }
-        if s.e.g.unsettled && now >= s.settle_at && (s.e.idle() || now >= s.settle_at + 2 * SEC && s.e.all_began() || now >= s.settle_at + 30 * SEC) {
+        if !s.over && now >= s.settle_at && (s.e.idle() || now >= s.settle_at + 2 * SEC && s.e.all_began() || now >= s.settle_at + 30 * SEC) {
             // The start is over. What is left to do is for later, and for the next start.
-            s.e.g.settle()
+            s.over = true
+            if s.e.g.unsettled { s.e.g.settle() }
             let _ = replace_file("${s.e.run}/settled", "", 420, false)
             if s.boot {
                 // Out of memory in one group must not become out of everything. Services take this
@@ -389,7 +392,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             s.e.x.shelf.clear()
         }
         let next = s.e.next_deadline()
-        for t in [s.keep_at, s.end_by, if s.e.g.unsettled { if now < s.settle_at { s.settle_at } else { now + SEC } } else { 0 }, if s.bus < 0 { s.bus_at } else { 0 }, if s.held.len() > 0 && s.ending.len() == 0 { now + 50_000 } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
+        for t in [s.keep_at, s.end_by, if !s.over { if now < s.settle_at { s.settle_at } else { now + SEC } } else { 0 }, if s.bus < 0 { s.bus_at } else { 0 }, if s.held.len() > 0 && s.ending.len() == 0 { now + 50_000 } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
         if s.e.unsaid.len() > 0 { s.e.pass_on(); if s.e.unsaid.len() > 0 && (next == 0 || next > now + 500_000) { next = now + 500_000 } }
         if s.later_at > 0 { let w = wall(); let t = now + (if s.later_at > w { s.later_at - w } else { 0 }) + 1000; if next == 0 || t < next { next = t } }
         // A stop is over when a group is empty. Its last process may belong to somebody else.

@@ -31,6 +31,7 @@ ctl() { local r=$1; shift; inside "$r" /usr/lib/bsys/bsys systemctl "$@"; }
 
 look() { # NAME : what must be the same everywhere
   local r=$w/$1
+  is "$1: the start is over, and the next one is prepared" "$(inside "$r" /bin/busybox ls /run/bsys/settled /var/lib/bsys/units | grep -vc 'No such')" 2
   is "$1: a service runs" "$(ctl "$r" is-active long.service)" active
   is "$1: and one that ends by itself did its work" "$(cat "$r/tmp/once" 2>&1)" "was here"
   is "$1: nobody waits for a full pipe" "$(ctl "$r" is-active much.service)" active
@@ -48,7 +49,7 @@ start() { # NAME WORDS... : runs WORDS as process 1 of new namespaces, in a grou
   mkdir "$g"; mount --bind "$r" "$r"
   (echo $BASHPID > "$g/cgroup.procs"; exec unshare --mount --pid --cgroup --uts --net --ipc --fork --mount-proc="$r/proc" "$@" > "$r/console" 2>&1 < /dev/null) &
   for _ in $(seq 40); do sleep 0.05; pgrep -P $! > "$r/pid" && break; done
-  sleep 3.5
+  sleep 6
 }
 end() { # NAME
   kill -KILL "$(cat "$w/$1/pid")" 2>/dev/null || true; sleep 0.3
