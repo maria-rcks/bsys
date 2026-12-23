@@ -53,9 +53,11 @@ Median of 3 boots, ms from the kernel's start, before any change:
 - **200 services:** half of what bsys does for each is the kernel making a control group and a process. busybox makes no group.
 - **Back after a crash:** the 100 ms are the default of `RestartSec=` in unit files.
 
+- **Memory with 20 plain services:** 1.5 of the 2.2 MB are code. Only 0.9 MB of that was ever used. The rest is there because the kernel maps up to 64 KB around each page that is needed, if they are in its cache already. At rest no code is used at all. `bsys keep`, which only holds files open and sleeps, counts for 0.35 MB of it.
+
 ## Next
 
-1. Memory with few services: 2.2 MB, of which 1.7 are code, against 1.5 of busybox and 0.9 of runit.
+1. Memory with few services: 2.2 MB against 1.5 of busybox and 0.9 of runit. First `bsys keep`: process 1's small program could do that job.
 2. The last service on a slow disk: 107 to 140 ms after the kernel against 54 of busybox.
 3. Starting and stopping all of 200 services: 72 and 13 ms against 41 and 9 of dinit.
 4. Stopping one: 3.4 to 4.4 ms against 2.3 to 2.9 of runit.
