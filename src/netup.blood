@@ -172,6 +172,7 @@ priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
     let clients: Vec<Client> = []
     let code: u8 = 0
     let end = mono() + 60 * SEC
+    let said = false
     // The scripts also run once for all together, before the first and after the last.
     let whole = Stanza { name: "--all", family: "meta", method: "none", keys: [], values: [] }
     let _ = hooks(whole, [], "start", "pre-up", "if-pre-up.d")
@@ -188,7 +189,11 @@ priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
         }
         left = move wait
         for i in 0..clients.len() { if clients[i].turn(mut l) { settled(n, clients, i) } }
-        if left.len() > 0 { sleep_ms(1) }
+        if left.len() > 0 {
+            // Somebody who looks at a start that hangs should see why.
+            if !said && mono() > end - 58 * SEC { said = true; complain("bsys-net: still waits for ${join(left, ", ")}, for a minute at most") }
+            sleep_ms(1)
+        }
     }
     for x in left { complain("bsys-net: there is no $x"); code = 1 }
     if clients.len() == 0 { let _ = hooks(whole, [], "start", "post-up", "if-up.d"); return code }

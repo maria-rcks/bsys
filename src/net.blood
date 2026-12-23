@@ -171,7 +171,42 @@ priv fn if_up(name: str, on: bool) -> i32 needs { Sys, std.os.Libc } {
     b.push_u16_le((want & 0xffff).to_u16())
     if_set(name, 0x8914, b)
 }
-priv fn sys_of(name: str, file: str) -> str needs { Sys, std.os.Libc } { (read_text("/sys/class/net/$name/$file") ?? "").trim() }
+/// What the kernel says about an interface: its `ifindex`, `address`, `mtu`, `flags` or `carrier`.
+priv fn sys_of(name: str, file: str) -> str needs { Sys, std.os.Libc } {
+    if read_text("/sys/class/net/$name/$file") is .Some(t) { return t.trim() }
+    if exists("/sys/class/net") { return "" }
+    // A system without /sys can still be asked for a list.
+    let l = Link.open(0)
+    let body = std.bytes.Bytes.zeroed(16)
+    let all = l.list(18, body)
+    close(l.fd)
+    for x in all {
+        if x.len() < 16 { continue }
+        let its = ""
+        let mac = ""
+        let mtu = ""
+        let carrier = ""
+        let at: u64 = 16
+        while at + 4 <= x.len() {
+            let len = std.bytes.load_u16_le(x, at).to_u64()
+            if len < 4 || at + len > x.len() { break }
+            match std.bytes.load_u16_le(x, at + 2) {
+                1 => for k in at + 4..at + len { let h = std.bytes.Bytes.new(); h.push_hex(x.byte(k).to_u64(), 2, std.enc.Case.Lower); if mac.len() > 0 { mac.push(":") }; mac.push(std.text.from_utf8_lossy(h)) }
+                3 => its = std.text.from_utf8_lossy(x.view_range(at + 4, std.bytes.find_byte(x, at + 4, at + len, 0)))
+                4 => if len >= 8 { mtu = "${std.bytes.load_u32_le(x, at + 4)}" }
+                33 => carrier = "${x.byte(at + 4)}"
+                _ => ()
+            }
+            at += (len + 3) / 4 * 4
+        }
+        if its != name { continue }
+        let flags = std.bytes.load_u32_le(x, 8).to_u64()
+        if file == "flags" { let h = std.bytes.Bytes.new(); h.push_hex(flags, 8, std.enc.Case.Lower); return "0x${std.text.from_utf8_lossy(h)}" }
+        // Without a word about the wire, the flag for "running" says the same.
+        return match file { "ifindex" => "${std.bytes.load_u32_le(x, 4)}", "address" => mac, "mtu" => mtu, "carrier" => if carrier.len() > 0 { carrier } else if flags & 0x40 != 0 { "1" } else { "0" }, _ => "" }
+    }
+    ""
+}
 
 /// All answers to a question about many: the parts after the header of each message.
 pub fn Link.list(mut l: Link, kind: u16, body: std.bytes.Bytes) -> Vec<std.bytes.Bytes> needs { Sys, std.os.Libc } {

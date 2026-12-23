@@ -76,6 +76,22 @@ three() { # as on a young kernel: no /sys, control groups, inotify or named pipe
   look little
   is "little: it says once what is missing" "$(grep -c 'goes without /sys .*control groups .*inotify .*named pipes ' "$r/console")" 1
   is "little: and nothing on the console but that and one line for each unit in trouble" "$(grep -vcE 'goes without|lost.service: Not started' "$r/console") $(grep -c 'bad.service: ' "$r/console")" "1 1"
+  # The network too: a card with an address by hand, and one that never comes.
+  put "$r/etc/network/interfaces" 'auto lo dummy0\niface lo inet loopback\niface dummy0 inet static\n address 10.9.8.7/24\n mtu 1400\n'
+  local n; n="nsenter -t $(cat "$r/pid") -n ip"; $n link add dummy0 type dummy
+  inside "$r" /usr/lib/bsys/bsys network start
+  is "little: a card gets its address without /sys" "$($n -o -4 addr show dummy0 | grep -c 'inet 10.9.8.7/24') $($n link show dummy0 | grep -c 'mtu 1400.*UP\|UP.*mtu 1400')" "1 1"
+  if command -v dnsmasq >/dev/null; then # an address from a server, over a cable to a second network
+    local srv=bsys-without-srv; ip netns add $srv; ip link add w-srv netns $srv type veth peer name eth0 netns "$(cat "$r/pid")"
+    ip -n $srv addr add 10.7.0.1/24 dev w-srv; ip -n $srv link set w-srv up; ip -n $srv link set lo up
+    ip netns exec $srv dnsmasq --no-daemon --port=0 --interface=w-srv --bind-interfaces --dhcp-range=10.7.0.50,10.7.0.60,2m --dhcp-option=3,10.7.0.1 --dhcp-option=6,10.7.0.1 --dhcp-leasefile="$w/leases" > "$w/dnsmasq" 2>&1 & local dns=$!
+    sleep 0.5; : > "$r/etc/resolv.conf"; put "$r/etc/network/interfaces" 'auto eth0\niface eth0 inet dhcp\n'
+    timeout 10 nsenter -t "$(cat "$r/pid")" -a chroot "$r" /usr/lib/bsys/bsys network start < /dev/null > "$w/dhcp" 2>&1 || true
+    is "little: an address, a way out and a name server from DHCP" "$($n -o -4 addr show eth0 | grep -c 'inet 10.7.0.[56]') $($n route | grep -c 'default via 10.7.0.1') $(grep -c 'nameserver 10.7.0.1' "$r/etc/resolv.conf")" "1 1 1"
+    kill $dns; ip netns del $srv
+  else echo "no dnsmasq here, so DHCP isn't checked"; fi
+  put "$r/etc/network/interfaces" 'auto never0\niface never0 inet dhcp\n'
+  is "little: and it says what it waits for" "$(timeout 4 nsenter -t "$(cat "$r/pid")" -a chroot "$r" /usr/lib/bsys/bsys network start 2>&1 | grep -c 'still waits for never0')" 1
   quiet little
   end little
 }
