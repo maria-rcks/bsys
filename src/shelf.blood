@@ -70,6 +70,13 @@ pub fn learn(run: str) needs { Sys, std.os.Libc } {
     // Every file that is opened anywhere in the root file system.
     let ok = try { Sys.c_syscall(301, fd.to_u64(), 0x101, 0x20, (-100i64).to_u64(), Sys.c_addr(mut top.slice_mut(0, len), b"\0", 0))? == 0 } catch { std.os.Errno { .. } => false }
     if !ok || top.byte(0).black_box() != '/' { return }
+    // The kernel reads more than it is asked for, and then nobody can tell what was needed. It
+    // reads little ahead during this one start.
+    let dev = if info("/") is .Some(i) { "${i.dev >> 8 & 0xfff}:${i.dev & 0xff | i.dev >> 12 & 0xfff00}" } else { "" }
+    let queue = "/sys/dev/block/$dev/queue/read_ahead_kb"
+    if !exists(queue) { queue = "/sys/dev/block/$dev/../queue/read_ahead_kb" }
+    let usual = (read_text(queue) ?? "").trim()
+    let _ = poke(queue, "16")
     let seen: Set<str> = Set.new()
     let order: Vec<str> = []
     let b = std.bytes.Bytes.zeroed(4096)
@@ -87,6 +94,7 @@ pub fn learn(run: str) needs { Sys, std.os.Libc } {
         continue()
     }
     close(fd.to_i32())
+    if usual.len() > 0 { let _ = poke(queue, usual) }
     let out = std.bytes.Bytes.new()
     let total: u64 = 0
     for p in order {
@@ -117,7 +125,7 @@ priv fn in_memory(path: str) -> Vec<(u64, u64)> needs { Sys, std.os.Libc } {
                 if v.byte(k).black_box() & 1 == 0 { k += 1; continue }
                 let from = k
                 let last = k
-                while k < pages && k - last < 16 { if v.byte(k) & 1 == 1 { last = k }; k += 1 }
+                while k < pages && k - last < 8 { if v.byte(k) & 1 == 1 { last = k }; k += 1 }
                 out.push((from * 4096, (last + 1 - from) * 4096))
             }
         }
@@ -126,16 +134,27 @@ priv fn in_memory(path: str) -> Vec<(u64, u64)> needs { Sys, std.os.Libc } {
     out
 }
 
-/// Asks the disk for everything that the last start used, before anybody waits for it.
+/// Asks the disk for everything that the last start used, before anybody waits for it. One piece
+/// after the other: on a slow disk, what somebody waits for now must not stand behind all of it.
 pub fn read_ahead() needs { Sys, std.os.Libc } {
     let t = read_text("$SHELF/files") ?? return
     let last = ""
+    let one = std.bytes.Bytes.zeroed(1)
     let fd: i32 = -1
     for l in t.split("\n") {
         let f = l.split("\t")
         if f.len() != 3 { continue }
         if f[0] != last { close(fd); fd = open(f[0], O_RDONLY, 0); last = f[0].clone() }
-        if fd >= 0 { let _ = try Sys.c_syscall(187, fd.to_u64(), number(f[1]) ?? 0, number(f[2]) ?? 0, 0, 0) }
+        let at = number(f[1]) ?? continue
+        let left = number(f[2]) ?? continue
+        while fd >= 0 && left > 0 {
+            let n = std.num.min(left, 262144)
+            let _ = try Sys.c_syscall(187, fd.to_u64(), at, n, 0, 0)
+            // Reading its last byte waits for the piece.
+            let _ = try Sys.c_pread(fd, mut one.slice_mut(0, 1), (at + n - 1).to_i64())
+            at += n
+            left -= n
+        }
     }
     close(fd)
 }

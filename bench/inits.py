@@ -131,6 +131,46 @@ def table(res):
             print(line)
 
 
+WORDS = {"bare": "SSH and nothing else", "20": "20 services", "200": "200 services", "20-plain": "20 services, output not kept", "200-plain": "200 services, output not kept", "slow-disk": "20 services, slow disk (25 MB/s, 400 requests/s)", "1-cpu": "20 services, 1 processor", "2-cpu": "20 services, 2 processors", "16-cpu": "20 services, 16 processors", "512-mb": "20 services, 512 MB of memory", "first": "20 services, very first start", "power-cut": "20 services, after a power cut", "hang": "20 services and one that hangs in its start"}
+
+
+def markdown(res):
+    """The same as tables for docs/inits.md. The best of each row is bold, and so is what lies within its spread."""
+    by = collections.defaultdict(lambda: collections.defaultdict(list))
+    for r in res:
+        for k, v in r.items():
+            if isinstance(v, (int, float)):
+                by[(r["case"], k)][r["init"]].append(v)
+
+    def rows(title, picks):
+        print(f"\n| {title} | " + " | ".join(INITS) + " |\n|---|" + "---|" * len(INITS))
+        for name, case, k in picks:
+            v = by.get((case, k))
+            if not v:
+                continue
+            med = {i: statistics.median(x) for i, x in v.items()}
+            ok = {i: m for i, m in med.items() if m >= 0}
+            best = min(ok, key=ok.get)
+            q = sorted(v[best])
+            edge = max(med[best] * 1.02, q[-1] if len(q) < 4 else q[3 * len(q) // 4])
+            cells = []
+            for i in INITS:
+                m = med.get(i)
+                t = "-" if m is None else "never" if m < 0 else f"{m:.0f}" if m >= 20 or m == int(m) else f"{m:.1f}"
+                cells.append(f"**{t}**" if m is not None and 0 <= m <= edge else t)
+            print(f"| {name} | " + " | ".join(cells) + " |")
+
+    order = [c for c in CASES if c in WORDS]
+    rows("Until SSH answers, ms from the kernel's start", [(WORDS[c], c, "boot_ssh") for c in order])
+    rows("Until SSH answers, ms after the kernel", [(WORDS[c], c, "own_ssh") for c in order])
+    rows("Until the last service runs, ms from the kernel's start", [(WORDS[c], c, "boot_last") for c in order if c != "bare"])
+    rows("Until the last service runs, ms after the kernel", [(WORDS[c], c, "own_last") for c in order if c != "bare"])
+    rows("Until the machine is off, ms", [(WORDS[c], c, "off") for c in order])
+    rows("What a start with 20 services takes", [("processes started", "20", "boot_forks"), ("system calls, with those of the services", "trace", "boot_calls"), ("processor time, ms", "20", "boot_cpu")])
+    for c, n in (("full-20", "20 services"), ("full-200", "200 services"), ("full-200-plain", "200 services, output not kept")):
+        rows(f"While running, {n}", [("memory of its processes, KB", c, "rest_pss"), ("its processes", c, "rest_procs"), ("processor time in 8 idle seconds, ms", c, "idle_cpu"), ("wakeups in 8 idle seconds", c, "idle_wakes"), ("a killed service runs again after, ms", c, "crash_mean"), ("stop one, ms", c, "one_stop"), ("start one, ms", c, "one_start"), ("stop all, ms", c, "all_stop"), ("start all, ms", c, "all_start")])
+
+
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
     a.add_argument("images")
@@ -138,9 +178,13 @@ if __name__ == "__main__":
     a.add_argument("--init", nargs="*", default=INITS)
     a.add_argument("--rounds", type=int, default=3)
     a.add_argument("--raw")
+    a.add_argument("--markdown", nargs="*", metavar="RAW", help="only print the tables of these files of results")
     a.add_argument("--show", action="store_true")
     a.add_argument("--seconds", type=float, default=1e9, help="start no more boots after this long")
     o = a.parse_args()
+    if o.markdown:
+        markdown([json.loads(l) for f in o.markdown for l in open(f)])
+        raise SystemExit
     # Side by side, because nobody measures these.
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         list(pool.map(lambda x: before(o.images, *x), sorted({(i, *CASES[c][:2]) for c in o.case for i in o.init if CASES[c][6] != "new"})))

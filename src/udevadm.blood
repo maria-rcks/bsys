@@ -286,7 +286,16 @@ priv fn udev_control(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     for a in args {
         match a {
             "-R" | "--reload" | "--reload-rules" | "--ping" | "-l" | "--log-level" | "--log-priority" | "-p" | "--property" | "-m" | "--children-max" | "-s" | "--stop-exec-queue" | "-S" | "--start-exec-queue" => ()
-            "-e" | "--exit" => { for p in list("/proc") { if number(p) is .Some(n) && (read_text("/proc/$p/cmdline") ?? "").starts_with("bsys-dev") { let _ = send(n.to_i32(), 15) } } }
+            "-e" | "--exit" => {
+                for p in list("/proc") {
+                    let n = number(p) ?? continue
+                    let who = base_of((read_text("/proc/$p/cmdline") ?? "").split("\0")[0])
+                    if who != "bsys-dev" && who != "systemd-udevd" { continue }
+                    let _ = send(n.to_i32(), 15)
+                    // The next one, on the real disk, must not meet it.
+                    for _ in 0..500 { if (read_text("/proc/$p/cmdline") ?? "").len() == 0 { break }; sleep_ms(2) }
+                }
+            }
             _ => if a.starts_with("--") && !a.contains("=") { complain("udevadm: unrecognized option '$a'"); return 1 }
         }
     }

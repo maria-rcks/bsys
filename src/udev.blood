@@ -36,7 +36,7 @@ pub fn devices(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         if a[0].black_box() == 0 && pid > 0 { return 0 }
         let _ = Sys.c_setsid()
     }
-    let _ = notify(["--ready"])
+    if value_of((read_text("/proc/self/environ") ?? "").split("\0"), "NOTIFY_SOCKET").len() > 0 { let _ = notify(["--ready"]) }
     // First what is there already. The socket is open, so nothing that comes meanwhile is missed.
     let _ = replace_file("/run/udev/queue", "", 420, false)
     // Again after the start disk gave way to the real one, which has all rules, but not after a crash.
@@ -50,12 +50,13 @@ pub fn devices(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let busy = true
     loop {
         if k.kernel < 0 { return 1 }
-        // Nobody waits for the children, so they are collected here.
+        // Drivers that still load belong to what is not done yet, and so do the devices they bring.
         let st: i32 = 0
-        while Sys.c_waitpid(-1, mut st, 1) > 0 {}
+        let child = Sys.c_waitpid(-1, mut st, 1)
+        while child > 0 { child = Sys.c_waitpid(-1, mut st, 1) }
         let p: [u32; 2] = [k.kernel.to_u32(), 1]
-        let n = Sys.c_poll(mut p, 1, if busy { 0 } else { -1 })
-        if n <= 0 { if busy { busy = false; let _ = unlink("/run/udev/queue") }; continue() }
+        let n = Sys.c_poll(mut p, 1, if child == 0 { 2 } else if busy { 0 } else { -1 })
+        if n <= 0 { if busy && child != 0 { busy = false; let _ = unlink("/run/udev/queue") }; continue() }
         if !busy { busy = true; let _ = replace_file("/run/udev/queue", "", 420, false) }
         let got = read(k.kernel, mut b.slice_mut(0, 65536))
         if got <= 0 { continue() }
@@ -155,6 +156,8 @@ priv fn Keeper.handle(mut k: Keeper, mut d: Dev) needs { Sys, std.os.Libc } {
         d.write_db(old)
     }
     let steps: Vec<str> = []
+    // Settings for network interfaces wait in sysctl.d until there is one.
+    if d.subsystem == "net" && d.action == "add" && d.kernel != "lo" { let n = d.get("INTERFACE"); steps.push("/usr/lib/systemd/systemd-sysctl --prefix=/net/ipv4/conf/$n --prefix=/net/ipv4/neigh/$n --prefix=/net/ipv6/conf/$n --prefix=/net/ipv6/neigh/$n") }
     for r in d.runs {
         let line = d.subst(r.1)
         if r.0 {

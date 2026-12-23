@@ -195,6 +195,46 @@ pub fn Dev.subst(d: Dev, s: str) -> str needs { Sys, std.os.Libc } {
     out
 }
 
+/// Which devices units can wait for, and which targets they ask for: systemd.device(5) and
+/// systemd.special(7). Rules can say more, or that one isn't ready yet.
+pub fn Dev.mark_for_units(mut d: Dev) needs { Sys, std.os.Libc } {
+    if d.action == "remove" { return }
+    let sys = "/sys${d.path}"
+    let wants: Vec<str> = []
+    match d.subsystem {
+        "block" => {
+            // One that holds nothing yet is there, but nobody can use it.
+            let empty = d.kernel.starts_with("loop") && d.kind == "disk" && !exists("$sys/loop/backing_file")
+                || d.kernel.starts_with("dm-") && d.action == "add" && d.get("DM_NAME").len() == 0
+                || d.kernel.starts_with("md") && d.kind == "disk" && { let s = (read_text("$sys/md/array_state") ?? "").trim(); s == "" || s == "clear" || s == "inactive" }
+                || d.kernel.starts_with("nbd") && d.kind == "disk" && !exists("$sys/pid")
+            if empty { d.put("SYSTEMD_READY", "0") }
+        }
+        "net" => {
+            if d.kernel == "lo" { return }
+            let name = if d.name.len() > 0 { d.name.clone() } else { d.get("INTERFACE") }
+            let old = d.get("SYSTEMD_ALIAS")
+            if !has(fields(old), "/sys/subsystem/net/devices/$name") { d.put("SYSTEMD_ALIAS", "${if old.len() > 0 { "$old " } else { "" }}/sys/subsystem/net/devices/$name") }
+        }
+        // Terminals that are a device, not the kernel's own screens.
+        "tty" => { if !exists("$sys/device") && !d.kernel.starts_with("hvc") { return }; if (read_text("$sys/port") ?? "1").trim() == "0x0" && (read_text("$sys/iomem_base") ?? "1").trim() == "0x0" { d.put("SYSTEMD_READY", "0") } }
+        "sound" => { if !d.kernel.starts_with("controlC") { return }; wants.push("sound.target") }
+        "bluetooth" => wants.push("bluetooth.target")
+        "printer" => wants.push("printer.target")
+        "usb" => { if d.kind != "usb_device" || !d.get("ID_USB_INTERFACES").contains(":0701") { return }; wants.push("printer.target") }
+        "udc" => wants.push("usb-gadget.target")
+        "tpmrm" => wants.push("tpm2.target")
+        "ptp" | "mtd" | "ubi" => ()
+        "virtio-ports" => if !d.kernel.starts_with("vport") { return }
+        "backlight" => wants.push("systemd-backlight@backlight:${d.kernel}.service")
+        _ => { if d.get("ID_SMARTCARD_READER").len() == 0 { return }; wants.push("smartcard.target") }
+    }
+    add_new(mut d.tags, "systemd")
+    let have = command_words(d.get("SYSTEMD_WANTS"))
+    for w in wants { add_new(mut have, w) }
+    if have.len() > 0 { d.put("SYSTEMD_WANTS", join(have, " ")) }
+}
+
 // Programs and imports
 
 /// Splits a command. Single quotes keep blanks together.

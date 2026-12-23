@@ -22,3 +22,25 @@ Median of 3 boots, ms from the kernel's start, before any change:
 | last of 20 | the mount of `/sys/fs/bpf` makes the kernel start `modprobe`, and everything waited 11 ms for it | it is a unit of its own that runs beside the others | together with the next two: about 130 to 45 |
 | last of 20 | moving all processes, even the kernel's own, into `init.scope` made the kernel wait 17 ms for all processors | process 1 moves once the start is over | |
 | last of 20 | the root became writable through a new program that started `mount`, 30 ms | the kernel is asked directly, in the process made for it | |
+| last of 200 | unit files were read one by one from a cold disk, 400 requests | they lie in one file for the next start, and count only while size, times and inode of the real ones are the same | 105 to 91 (200 services), with the next two |
+| SSH | programs and libraries came from the disk when they were first touched | the second start learns what was read, and from then on the disk is asked for it at once | SSH 85 to 67 |
+| last of 200 | groups and pipes were made only when a service's turn came | they are made while the start waits for something else | |
+| last of 200 | after each new process the manager copied its memory pages again, one by one, as it wrote its notes | all processes of a wave are made first, the notes follow | 95 to 80 (200 services), better in 10 of 12 rounds |
+| memory | every new process touched the program in 20 places far apart | functions that run together lie side by side, from a trace of a real start (`build/order.sh`) | 20 page faults to 3. Memory with 200 services 4.2 to 3.3 MB, with 20 3.3 to 2.2 |
+| slow disk | the read-ahead asked for 14 MB at once, and everything else stood in line behind it | piece by piece, and only what was really touched | last service 451 to 130, SSH 663 to 514 |
+
+## Tried and undone, or not worth it
+
+- **Making processes without copying memory** (`vfork`): the manager would stand still until each program is loaded, about 0.3 ms, longer than the copy takes. It also needs assembly for `clone3`.
+
+## What limits the rows now
+
+- **The last service, 20 services:** about 35 of the 45 ms go by until the kernel has tested its own checksum code, which a writable ext4 needs. All seven wait for that.
+- **200 services:** half of what bsys does for each is the kernel making a control group and a process. busybox makes no group.
+- **Back after a crash:** the 100 ms are the default of `RestartSec=` in unit files.
+
+## Next
+
+1. Memory with few services: 2.2 MB, against 1.5 of busybox and 0.9 of runit.
+2. The last service on a slow disk: 130 ms after the kernel against 59 of busybox.
+3. The second set of inputs that is never looked at while tuning: Debian's own services with their real unit files.

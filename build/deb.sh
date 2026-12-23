@@ -82,6 +82,8 @@ if [ "\$1" = remove ] || [ "\$1" = abort-install ]; then
 fi
 X
 chmod 755 "$w"/c/p*
+# The start disk has a copy of the part for devices.
+echo "activate-noawait update-initramfs" > "$w/c/triggers"
 (cd "$r" && find . -type f -printf '%P\0' | sort -z | xargs -0 md5sum) > "$w/c/md5sums"
 echo 2.0 > "$w/debian-binary"
 tar -C "$w/c" --owner=0 --group=0 --sort=name -cJf "$w/control.tar.xz" .; tar -C "$r" --owner=0 --group=0 --sort=name -cJf "$w/data.tar.xz" .

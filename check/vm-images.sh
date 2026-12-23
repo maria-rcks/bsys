@@ -63,4 +63,5 @@ m=$(mktemp -d); mount -o loop "$out/bsys.img" "$m"; trap 'umount "$m"; rmdir "$m
 "$here/build/deb.sh" "$m/root/bsys.deb" "0.1.$(date +%s)" >/dev/null
 mount -t proc proc "$m/proc"; trap 'umount "$m/proc" "$m"; rmdir "$m"' EXIT
 if ! DEBIAN_FRONTEND=noninteractive chroot "$m" apt-get install -y --allow-downgrades --allow-remove-essential /root/bsys.deb systemd- systemd-sysv- >"$out/install.log" 2>&1; then tail -30 "$out/install.log"; exit 1; fi
+cp "$(ls "$m"/boot/initrd.img-* | tail -1)" "$out/initrd.bsys"
 chroot "$m" dpkg-query -W -f '${Package} ${Version} ${db:Status-Abbrev}\n' bsys systemd systemd-sysv libpam-systemd udev 2>/dev/null || true
