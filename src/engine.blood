@@ -70,6 +70,8 @@ pub struct Engine {
     spares: Vec<u64>, gone_scopes: Vec<u64>, ino: i32
     /// Whether the part that listens on D-Bus runs, and can tell when a name appears.
     on_bus: bool, news: Vec<str>
+    /// Without named pipes: the way to the log, what is still to be said there, and when a unit was last on the console.
+    voice: i32, unsaid: Vec<str>, told: Map<str, u64>
     /// What every new process gets into its environment, by `set-environment`.
     vars: Vec<str>
 }
@@ -184,9 +186,37 @@ pub fn Engine.reload(mut e: Engine) needs { Sys, std.os.Libc } {
 
 /// A line in the log about a unit, from the manager itself.
 pub fn Engine.note(mut e: Engine, i: u64, prio: u64, text: str) needs { Sys, std.os.Libc } {
-    if e.log < 0 { if prio <= 4 && e.f.system { complain("bsys: ${e.u[i].name}: $text") }; return }
+    if e.log < 0 { let n = e.u[i].name.clone(); e.speak(prio, n, text); return }
     let line = "\u{1}${prio}bsys 1\u{1f}${e.u[i].name}\u{1f}$text\n"
     let _ = write(e.log, line)
+}
+
+/// Says something where no pipe leads to the log: through the journal's door, and warnings on the
+/// console too. A unit that fails again and again gets one line there in ten minutes.
+pub fn Engine.speak(mut e: Engine, prio: u64, unit: str, text: str) needs { Sys, std.os.Libc } {
+    if e.unsaid.len() < 500 { e.unsaid.push("MESSAGE=${text.replace("\n", " ")}\nPRIORITY=$prio\nSYSLOG_IDENTIFIER=bsys\nUNIT=$unit\n") }
+    e.pass_on()
+    if prio > 4 || !e.f.system { return }
+    let now = mono()
+    if unit != "-" && (e.told.lookup(unit) ?? 0) + 600 * SEC > now && e.told.contains(unit) { return }
+    e.told.insert(unit.clone(), now)
+    complain(if unit == "-" { "bsys: $text" } else { "bsys: $unit: $text" })
+}
+
+pub fn Engine.pass_on(mut e: Engine) needs { Sys, std.os.Libc } {
+    if e.voice < 0 {
+        let fd: i32 = try { Sys.c_socket(1, 2 | O_CLOEXEC | O_NONBLOCK, 0)? } catch { std.os.Errno { .. } => -1 }
+        let a = unix_address("/run/systemd/journal/socket")
+        if fd >= 0 && try { Sys.c_connect(fd, a.view_of(), a.len().to_u32())? == 0 } catch { std.os.Errno { .. } => false } { e.voice = fd } else { close(fd) }
+    }
+    // What the log can't take yet, because it still starts or starts again, waits for the next time.
+    let k: u64 = 0
+    while e.voice >= 0 && k < e.unsaid.len() {
+        if write(e.voice, e.unsaid[k]) != 0 { close(e.voice); e.voice = -1; break }
+        k += 1
+    }
+    let rest: Vec<str> = e.unsaid.slice(k, e.unsaid.len())
+    e.unsaid = move rest
 }
 
 fn Engine.set(mut e: Engine, i: u64, sub: Sub) needs { Sys, std.os.Libc } {

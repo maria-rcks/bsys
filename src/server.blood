@@ -81,7 +81,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
     let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
-    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, news: [], vars: [], spared: number((read_text("/proc/self/oom_score_adj") ?? "0").trim()) is .None, one_bin: link_info("/bin") is .Some(b) && b.is_link(), page: std.bytes.Bytes.with_capacity(2048) }
+    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, voice: -1, unsaid: [], told: Map.new(), news: [], vars: [], spared: number((read_text("/proc/self/oom_score_adj") ?? "0").trim()) is .None, one_bin: link_info("/bin") is .Some(b) && b.is_link(), page: std.bytes.Bytes.with_capacity(2048) }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
     let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, login: -1, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC }
 
@@ -126,7 +126,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
 
 pub fn Engine.log_line(mut e: Engine, prio: u64, text: str) needs { Sys, std.os.Libc } {
     // Where no pipe leads to the log, the console is the only place left.
-    if e.log < 0 { if prio <= 4 && e.f.system { complain("bsys: $text") }; return }
+    if e.log < 0 { e.speak(prio, "-", text); return }
     let line = "\u{1}${prio}bsys 1\u{1f}-\u{1f}$text\n"
     let _ = write(e.log, line)
 }
@@ -367,6 +367,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         }
         let next = s.e.next_deadline()
         for t in [s.keep_at, s.end_by, if s.e.g.unsettled { if now < s.settle_at { s.settle_at } else { now + SEC } } else { 0 }, if s.bus < 0 { s.bus_at } else { 0 }, if s.held.len() > 0 && s.ending.len() == 0 { now + 50_000 } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
+        if s.e.unsaid.len() > 0 { s.e.pass_on(); if s.e.unsaid.len() > 0 && (next == 0 || next > now + 500_000) { next = now + 500_000 } }
         // A stop is over when a group is empty. Its last process may belong to somebody else.
         if s.e.killing.len() > 0 && (next == 0 || next > now + 20_000) { next = now + 20_000 }
         let ms: i32 = if next == 0 { -1 } else if next <= now { 0 } else { (std.num.min(next - now, 3600 * SEC) / 1000 + 1).to_i32() }

@@ -197,10 +197,11 @@ priv fn syslog(d: [u8], pid: u64, unit: str, when: str, mut out: std.bytes.Bytes
 }
 
 /// The journal's own format: `NAME=value` lines, or a name, eight bytes of length, and the value.
-priv fn journal(d: [u8], pid: u64, unit: str, when: str, mut out: std.bytes.Bytes, mut units: [u64]) {
+priv fn journal(d: [u8], pid: u64, unit: str, when: str, mut out: std.bytes.Bytes, mut units: [u64]) needs { Sys } {
     let at: u64 = 0
     let text = ""
     let ident = ""
+    let about = unit.clone()
     let prio: u64 = 6
     while at < d.len() {
         let e = std.bytes.find_byte(d, at, d.len(), '\n')
@@ -217,11 +218,14 @@ priv fn journal(d: [u8], pid: u64, unit: str, when: str, mut out: std.bytes.Byte
             value = std.text.from_utf8_lossy(d[e + 9..e + 9 + n])
             at = e + 10 + n
         }
-        match key { "MESSAGE" => text = move value, "SYSLOG_IDENTIFIER" => ident = move value, "PRIORITY" => prio = number(value) ?? 6, _ => () }
+        match key { "MESSAGE" => text = move value, "SYSLOG_IDENTIFIER" => ident = move value, "PRIORITY" => prio = number(value) ?? 6
+            // Only root may speak for another unit, as the manager does where it has no pipe.
+            "UNIT" => if info("/proc/$pid") is .Some(i) && i.uid == 0 { about = move value }
+            _ => () }
     }
     if text.len() == 0 { return }
     if ident.len() == 0 { ident = "unknown" }
-    for l in text.split("\n") { record(mut out, mut units, when, (prio & 7).to_u8(), unit, "$ident[$pid]", l) }
+    for l in text.split("\n") { record(mut out, mut units, when, (prio & 7).to_u8(), about, "$ident[$pid]", l) }
 }
 
 /// `6,1234,5678,-;text`. Answers the number of the record, so that none is written twice.

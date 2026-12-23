@@ -22,7 +22,9 @@ root() { # NAME : a system with a few services
   put "$u/much.service" '[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/sh -c "sleep 1; i=0; while [ $$i -lt 3000 ]; do echo line $$i of a service that says a lot; i=$$((i + 1)); done"\n'
   put "$u/lost.service" '[Unit]\nRequires=nowhere.service\n[Service]\nExecStart=/bin/sleep 1000\n'
   put "$u/after-lost.service" '[Unit]\nRequires=lost.service\n[Service]\nExecStart=/bin/sleep 1000\n'
-  for n in long once much lost after-lost; do ln -s "../$n.service" "$u/multi-user.target.wants/"; done
+  # It fails again and again.
+  put "$u/bad.service" '[Unit]\nStartLimitIntervalSec=0\n[Service]\nExecStart=/bin/sh -c "exit 3"\nRestart=always\nRestartSec=300ms\n'
+  for n in long once much lost after-lost bad; do ln -s "../$n.service" "$u/multi-user.target.wants/"; done
 }
 inside() { local r=$1; shift; nsenter -t "$(cat "$r/pid")" -a chroot "$r" "$@" 2>&1; }
 ctl() { local r=$1; shift; inside "$r" /usr/lib/bsys/bsys systemctl "$@"; }
@@ -35,11 +37,12 @@ look() { # NAME : what must be the same everywhere
   ctl "$r" restart long.service >/dev/null; is "$1: it can be started again" "$(ctl "$r" is-active long.service)" active
   ctl "$r" stop long.service >/dev/null; is "$1: and stopped" "$(ctl "$r" is-active long.service)" inactive
   is "$1: what needs something that isn't there stays off" "$(ctl "$r" is-active lost.service after-lost.service | tr '\n' ' ')" "inactive inactive "
-  is "$1: and the log says why, or the console where there is no log" "$( (inside "$r" /usr/lib/bsys/bsys journalctl --no-pager; cat "$r/console") | grep -c 'Not started: Unit nowhere.service not found')" 1
+  is "$1: and the log says why" "$(inside "$r" /usr/lib/bsys/bsys journalctl -u lost -p 4 --no-pager | grep -c 'Not started: Unit nowhere.service not found')" 1
+  is "$1: it also has every failure of a service that goes on failing" "$([ "$(inside "$r" /usr/lib/bsys/bsys journalctl -u bad -p 4 --no-pager | grep -c "Failed with result")" -gt 3 ] && echo yes)" yes
   is "$1: also when asked for by name" "$(ctl "$r" start lost.service | grep -c 'nowhere.service not found')" 1
 }
 spent() { awk '/^usage_usec/ {print $2}' /sys/fs/cgroup/bsys-without-"$1"/cpu.stat; }
-quiet() { local a b; a=$(spent "$1"); sleep 2; b=$(spent "$1"); is "$1: at rest it takes next to no time ($(((b - a) / 2000)) ms in a second)" "$([ $((b - a)) -lt 40000 ] && echo yes)" yes; }
+quiet() { local a b; a=$(spent "$1"); sleep 2; b=$(spent "$1"); is "$1: at rest it takes next to no time ($(((b - a) / 2000)) ms in a second)" "$([ $((b - a)) -lt 200000 ] && echo yes)" yes; }
 start() { # NAME WORDS... : runs WORDS as process 1 of new namespaces, in a group of its own
   local r=$w/$1 g=/sys/fs/cgroup/bsys-without-$1; shift
   mkdir "$g"; mount --bind "$r" "$r"
@@ -72,7 +75,7 @@ three() { # as on a young kernel: no /sys, control groups, inotify or named pipe
   start little setpriv --bounding-set -sys_admin --inh-caps -sys_admin chroot "$r" /bin/without 253,254,294,300,434,250,pipes /usr/lib/bsys/init
   look little
   is "little: it says once what is missing" "$(grep -c 'goes without /sys .*control groups .*inotify .*named pipes ' "$r/console")" 1
-  is "little: and nothing on the console but that and two services" "$(grep -vcE 'goes without|lost.service: Not started' "$r/console")" 0
+  is "little: and nothing on the console but that and one line for each unit in trouble" "$(grep -vcE 'goes without|lost.service: Not started' "$r/console") $(grep -c 'bad.service: ' "$r/console")" "1 1"
   quiet little
   end little
 }

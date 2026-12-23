@@ -398,6 +398,7 @@ ExecStop=/usr/lib/systemd/systemd-binfmt --unregister
 Description=Other Kinds of Programs File System
 DefaultDependencies=no
 ConditionPathIsReadWrite=/proc/sys/
+ConditionPathExists=/proc/sys/fs/binfmt_misc
 [Mount]
 What=binfmt_misc
 Where=/proc/sys/fs/binfmt_misc
@@ -721,6 +722,7 @@ Conflicts=shutdown.target
 After=systemd-sysusers.service
 Before=sysinit.target shutdown.target
 ConditionPathIsReadWrite=/sys
+ConditionPathExists=/sys/devices
 [Service]
 Type=notify
 ExecStart=@/usr/lib/bsys/bsys bsys-dev devices

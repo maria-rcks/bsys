@@ -27,7 +27,7 @@ A Blood program ends when an index is out of range. Here that ends one part for 
 
 ## Choices
 
-- **What the kernel lacks is said once**, on the console and in the log, and bsys goes on: without `/sys`, control groups, inotify, signalfd, `rt_sigtimedwait` or named pipes. Where `clone3` is refused, `clone` makes the process, and it moves into its group by itself before anything else runs. Only epoll it can't do without: then process 1 says so and starts nothing. No call that waits is repeated without a pause after an error. Without pipes, warnings go to the console, since there is no log.
+- **What the kernel lacks is said once**, on the console and in the log, and bsys goes on: without `/sys`, control groups, inotify, signalfd, `rt_sigtimedwait` or named pipes. Where `clone3` is refused, `clone` makes the process, and it moves into its group by itself before anything else runs. Only epoll it can't do without: then process 1 says so and starts nothing. No call that waits is repeated without a pause after an error. Without pipes the manager's own words reach the log through the journal's socket, and warnings go to the console too, one line for each unit in ten minutes.
 - **The log is plain text**, one line for each record, with a small index that tells which services and times are in each 256 KB. A search skips what can't match and uses all processors. `grep` works too, when nothing else does.
 - **Control groups for each unit**, as in systemd, because limits on memory and processors are the point on a machine for agents. dinit, runit, s6 and busybox don't make them unless told to, which saves them about 0.1 ms for each service.
 - **Timeouts and timers use the clock that nobody can set.** Only `OnCalendar=` looks at the date.
