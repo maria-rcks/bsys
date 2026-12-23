@@ -3,11 +3,11 @@
   <img src="logo/wordmark-light.svg" alt="bsys" height="56">
 </picture>
 
-One program that starts, supervises, installs, syncs and undoes everything on a machine.
+One program that starts, supervises and logs everything on a machine. Installing packages, keeping machines in sync and undoing changes are to follow.
 
 Written in [Blood](https://blood-lang.org), an experiment in building a Linux system from the bottom up. Early work: do not rely on it.
 
-Today it boots a Debian 13 as process 1, reads systemd's unit files, and answers `systemctl`, `journalctl` and the D-Bus calls that logins need. Packages, sync and undo are not built yet. [DESIGN.md](DESIGN.md) says how it works, [STATUS.md](STATUS.md) what is done, measured and missing.
+Today it boots a Debian 13 without systemd's packages, reads systemd's unit files, and answers `systemctl`, `journalctl` and the D-Bus calls that logins need. udev and systemd's client libraries are still there. [DESIGN.md](DESIGN.md) says how it works, [STATUS.md](STATUS.md) what is done, measured and missing.
 
 ## Against systemd
 
