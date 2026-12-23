@@ -19,7 +19,7 @@ def value(cell):
     return float(m[1].replace(",", "")) if m else None
 
 
-NAMES = {"openrc": "OpenRC", "busybox": "BusyBox"}
+NAMES = {"openrc": "OpenRC", "busybox": "BusyBox", "horust": "Horust"}
 
 
 def test(title, unit, table, row):

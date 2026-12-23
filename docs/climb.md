@@ -49,7 +49,7 @@ Median of 3 boots, ms from the kernel's start, before any change:
 
 ## What limits the rows now
 
-- **The last service, 20 services:** about 35 of the 45 ms go by until the kernel has tested its own checksum code, which a writable ext4 needs. All seven wait for that.
+- **The last service, 20 services:** about 35 of the 45 ms go by until the kernel has tested its own checksum code, which a writable ext4 needs. All of them wait for that.
 - **200 services:** half of what bsys does for each is the kernel making a control group and a process. busybox makes no group.
 - **Back after a crash:** the 100 ms are the default of `RestartSec=` in unit files.
 
@@ -57,10 +57,10 @@ Median of 3 boots, ms from the kernel's start, before any change:
 
 ## Next
 
-The rows that bsys lost in the round of all seven, the furthest behind first. Before the next tuning step comes the second set of inputs, which is never looked at while tuning: Debian's own services with their real unit files. It is overdue.
+The rows that bsys lost in the round of all nine, the furthest behind first. The second set of inputs, real servers with Debian's own unit files, is only looked at after a round of changes and never while tuning.
 
 1. Size on disk: 2.9 MB against 0.33 of runit.
 2. Memory: 2.1 MB with 20 services against 0.9 of runit, 3.1 with 200 against 1.5 of busybox. First `bsys keep`: process 1's small program could do that job.
-3. The last service on a slow disk: 107 ms after the kernel against 48 of busybox. On the very first start 74 against 43, with one processor 56 against 39.
-4. Stopping all of 200 services: 17 ms against 11 of dinit. The change that won 14 of 14 rounds by itself doesn't show in this round, where it was 13 ms before. That has to be understood first.
-5. SSH on the very first start: a tie by the spread, but the median is 367 ms after the kernel against 269 of busybox.
+3. The last service, after the kernel, against busybox: 121 ms and 68 on a slow disk, 89 and 48 on the very first start, 75 and 42 with one processor.
+4. All of 200 services at once, against dinit: stop 17.9 ms and 10.2, start 82 and 63, restart 111 and 72. Without control groups and kept output bsys needs 11.5, 62 and 70, so nearly all of the distance is what those two cost. The change that won 14 of 14 rounds for stopping by itself still doesn't show in the full round, where it was 13 ms before. That has to be understood first.
+5. SSH on the very first start: 324 ms after the kernel against 226 of dinit.

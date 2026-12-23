@@ -143,13 +143,14 @@ static void witness(double born, int n, const char *what) {
         snprintf(w, sizeof w, "start-%s", k[j]); t = now(); p = order(w); r = until_there(to, 20000);
         out("%s stop=%.2f start=%.2f\n", j ? "ALL" : "ONE", gone, r < 0 ? -1 : r - t); waitpid(p, 0, 0); usleep(500000);
       }
-      double again[2] = {-1, -1};
-      for (int j = 0; j < 2; j++) {
+      double again[2] = {-1, -1}; int can = 0; /* without such a command there is nothing to tell */
+      for (; can < 2; can++) {
         while (hear(&h, 0)) {}
-        double t = now(); int p = order(j ? "restart-all" : "restart-one"); if (!p) break;
-        double r = until_there(j ? n : 1, 40000); again[j] = r < 0 ? -1 : r - t; waitpid(p, 0, 0); usleep(500000);
+        double t = now(); int p = order(can ? "restart-all" : "restart-one"); if (!p) break;
+        double r = until_there(can ? n : 1, 40000); again[can] = r < 0 ? -1 : r - t; waitpid(p, 0, 0); usleep(500000);
       }
-      out("AGAIN one=%.2f all=%.2f\n", again[0], again[1]);
+      if (can == 2) out("AGAIN one=%.2f all=%.2f\n", again[0], again[1]);
+      else if (can) out("AGAIN one=%.2f\n", again[0]);
     }
   }
   sleep(atoi(word("stay", "0"))); /* some systems prepare the next start when this one is over */
