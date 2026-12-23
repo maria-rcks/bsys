@@ -15,8 +15,10 @@ pub struct Groups {
 
 /// Takes the group this process is in, moves the process one level down, and hands the
 /// controllers to what comes beside it. As process 1 that is the whole machine.
-pub fn Groups.open() -> Groups needs { Sys, std.os.Libc } {
+pub fn Groups.open() -> Groups needs { Sys, std.os.Libc, std.sys.Env } {
     let none = Groups { root: "", ready: [] }
+    // Only to measure what the groups cost (bench/inits.py, the cases with "bare" in their name).
+    if env("BSYS_GROUPS") == .Some("no") { return none }
     let .Some(own) = own_group() else { return none }
     let base = before(own, "/init.scope") ?? own
     let root = if base == "/" || base == "" { CG_TOP } else { "$CG_TOP$base" }

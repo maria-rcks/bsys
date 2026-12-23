@@ -20,7 +20,7 @@ here = pathlib.Path(__file__).resolve().parent.parent.parent
 base, inits, out = map(pathlib.Path, sys.argv[1:4])
 root = out / "root"
 REAL = "ssh cron rsyslog atd chrony nginx redis-server memcached haproxy postgresql mariadb".split() if sys.argv[4:] == ["real"] else []
-COUNTS = [(6, "-real")] if REAL else [(0, ""), (20, ""), (200, ""), (20, "-plain"), (200, "-plain"), (20, "-hang")]
+COUNTS = [(6, "-real")] if REAL else [(0, ""), (20, ""), (200, ""), (20, "-plain"), (200, "-plain"), (20, "-hang"), (20, "-plain-bare"), (200, "-plain-bare")]
 
 
 def sh(*a, **k):
@@ -123,7 +123,8 @@ for l in (here / "units/system").read_text().splitlines():  # bsys's own units, 
         own[name] += l + "\n"
 
 for n, kind in COUNTS:
-    plain, hang = kind == "-plain", kind == "-hang"
+    plain, hang = kind.startswith("-plain"), kind == "-hang"
+    bare = kind.endswith("-bare")  # bsys without control groups: what the others do, and no more
     ids = range(0 if REAL else n)
     all_ = [f"bb-{i}" for i in ids]
     # Name and command of everything besides SSH, for those that don't read unit files.
@@ -132,11 +133,11 @@ for n, kind in COUNTS:
         all_ = [x for x, _ in runs]
 
     # systemd and bsys read the same units. Only the parts of an early start that the others do too.
-    for init in ("systemd", "bsys"):
+    for init in ("bsys",) if bare else ("systemd", "bsys"):
         ctl = "/usr/bin/systemctl" if init == "systemd" else "/usr/lib/bsys/bsys systemctl"
-        env = "SYSTEMD_UNIT_PATH=/bench/cur/units\nSYSTEMD_GENERATOR_PATH=/bench/none\n"
+        env = "SYSTEMD_UNIT_PATH=/bench/cur/units\nSYSTEMD_GENERATOR_PATH=/bench/none\n" + ("BSYS_GROUPS=no\n" if bare else "")
         d = case(init, n, kind, env + ("/usr/lib/systemd/systemd" if init == "systemd" else "/usr/lib/bsys/init"), off=f"{ctl} poweroff", stop_one=f"{ctl} stop bb-0.service", start_one=f"{ctl} start bb-0.service",
-                 stop_all=f"{ctl} stop " + " ".join(f"{x}.service" for x in all_), start_all=f"{ctl} start " + " ".join(f"{x}.service" for x in all_)) + "/units"
+                 stop_all=f"{ctl} stop " + " ".join(f"{x}.service" for x in all_), start_all=f"{ctl} start " + " ".join(f"{x}.service" for x in all_), restart_one=f"{ctl} restart bb-0.service", restart_all=f"{ctl} restart " + " ".join(f"{x}.service" for x in all_)) + "/units"
         units = "basic sysinit local-fs sockets timers paths slices shutdown umount final poweroff reboot multi-user network emergency rescue".split()
         extra = ["systemd-remount-fs.service", "-.slice", "system.slice"]
         if init == "systemd":
@@ -178,7 +179,9 @@ for n, kind in COUNTS:
             put(f"{d}/hang.service", f"[Service]\nType=oneshot\nExecStart={WAIT}\nTimeoutStartSec=infinity\n")
             link(f"{d}/multi-user.target.wants/hang.service", "../hang.service")
 
-    d = case("dinit", n, kind, "/usr/bin/dinit\n-q\n-d\n/bench/cur/d", off="/usr/bin/poweroff", stop_one="/usr/bin/dinitctl stop bb-0", start_one="/usr/bin/dinitctl wake bb-0", stop_all="/usr/bin/dinitctl stop all", start_all="/usr/bin/dinitctl start all") + "/d"
+    if bare:
+        continue
+    d = case("dinit", n, kind, "/usr/bin/dinit\n-q\n-d\n/bench/cur/d", off="/usr/bin/poweroff", stop_one="/usr/bin/dinitctl stop bb-0", start_one="/usr/bin/dinitctl wake bb-0", stop_all="/usr/bin/dinitctl stop all", start_all="/usr/bin/dinitctl start all", restart_one="/usr/bin/dinitctl restart bb-0", restart_all="/usr/bin/dinitctl stop all\n/usr/bin/dinitctl start all") + "/d"
     put(f"{d}/boot", "type = internal\nwaits-for = ssh\nwaits-for = all\n" + ("waits-for = hang\n" if hang else ""))
     put(f"{d}/all", "type = internal\n" + "".join(f"waits-for = {x}\n" for x in all_))
     put(f"{d}/early", "type = scripted\ncommand = /bench/early.sh\nrestart = false\noptions = starts-rwfs\n")
@@ -191,7 +194,7 @@ for n, kind in COUNTS:
         put(f"{d}/hang", f"type = scripted\ncommand = {WAIT}\ndepends-on = early\nstart-timeout = 0\n")
 
     sv = [f"/bench/cur/sv/{x}" for x in all_]
-    d = case("runit", n, kind, "/bench/runit-bin/runit", binds="/bench/cur/etc /etc/runit", off="/usr/bin/runit-init 0", stop_one="/usr/bin/sv down /bench/cur/sv/bb-0", start_one="/usr/bin/sv up /bench/cur/sv/bb-0", stop_all="/usr/bin/sv down " + " ".join(sv), start_all="/usr/bin/sv up " + " ".join(sv))
+    d = case("runit", n, kind, "/bench/runit-bin/runit", binds="/bench/cur/etc /etc/runit", off="/usr/bin/runit-init 0", stop_one="/usr/bin/sv down /bench/cur/sv/bb-0", start_one="/usr/bin/sv up /bench/cur/sv/bb-0", stop_all="/usr/bin/sv down " + " ".join(sv), start_all="/usr/bin/sv up " + " ".join(sv), restart_one="/usr/bin/sv restart /bench/cur/sv/bb-0", restart_all="/usr/bin/sv restart " + " ".join(sv))
     (root / "etc/runit").mkdir(exist_ok=True)
     put(f"{d}/etc/1", "#!/bin/sh\nexec /bench/early.sh\n", 0o755)
     put(f"{d}/etc/2", "#!/bin/sh\nexec env - PATH=$PATH runsvdir -P /bench/cur/sv\n", 0o755)
@@ -204,7 +207,7 @@ for n, kind in COUNTS:
             put(f"{d}/sv/{x}/log/run", "#!/bin/sh\nexec svlogd -tt .\n", 0o755)
             link(f"{d}/sv/{x}/log/supervise", f"/run/runit/{x}.log")
 
-    d = case("s6", n, kind, "/bench/cur/s6-init/bin/init", binds="/bench/cur/s6-init /etc/s6-linux-init/current", off="/bench/cur/s6-init/bin/poweroff", stop_one="/usr/bin/s6-rc -d change bb-0", start_one="/usr/bin/s6-rc -u change bb-0", stop_all="/usr/bin/s6-rc -d change all", start_all="/usr/bin/s6-rc -u change all")
+    d = case("s6", n, kind, "/bench/cur/s6-init/bin/init", binds="/bench/cur/s6-init /etc/s6-linux-init/current", off="/bench/cur/s6-init/bin/poweroff", stop_one="/usr/bin/s6-rc -d change bb-0", start_one="/usr/bin/s6-rc -u change bb-0", stop_all="/usr/bin/s6-rc -d change all", start_all="/usr/bin/s6-rc -u change all", restart_one="/usr/bin/s6-svc -r /run/service/bb-0", restart_all="/usr/bin/s6-rc -d change all\n/usr/bin/s6-rc -u change all")
     src = f"{d}/src"
     def s6(x, cmd, log):
         put(f"{src}/{x}/type", "longrun\n")
@@ -238,7 +241,7 @@ for n, kind in COUNTS:
     put(f"{d}/s6-init/scripts/rc.init", "#!/bin/sh -e\ns6-rc-init -c /bench/cur/compiled /run/service\nexec s6-rc -v0 -u change default\n", 0o755)
     put(f"{d}/s6-init/scripts/rc.shutdown", "#!/bin/sh\nexec s6-rc -v0 -bDa change\n", 0o755)
 
-    d = case("openrc", n, kind, "EINFO_QUIET=YES\n/usr/sbin/openrc-init", binds="/bench/cur/init.d /etc/init.d\n/bench/cur/runlevels /etc/runlevels", off="/usr/sbin/openrc-shutdown -p now", stop_one="/usr/sbin/rc-service bb-0 stop", start_one="/usr/sbin/rc-service bb-0 start", stop_all="/usr/sbin/openrc idle", start_all="/usr/sbin/openrc default")
+    d = case("openrc", n, kind, "EINFO_QUIET=YES\n/usr/sbin/openrc-init", binds="/bench/cur/init.d /etc/init.d\n/bench/cur/runlevels /etc/runlevels", off="/usr/sbin/openrc-shutdown -p now", stop_one="/usr/sbin/rc-service bb-0 stop", start_one="/usr/sbin/rc-service bb-0 start", stop_all="/usr/sbin/openrc idle", start_all="/usr/sbin/openrc default", restart_one="/usr/sbin/rc-service bb-0 restart", restart_all="/usr/sbin/openrc idle\n/usr/sbin/openrc default")
     if (n, kind) == COUNTS[0]:
         shutil.rmtree(root / "etc/openrc-init.d", ignore_errors=True)
         sh("cp", "-a", "--no-preserve=ownership", inits / "root-openrc/etc/init.d", root / "etc/openrc-init.d")

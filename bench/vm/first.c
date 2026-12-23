@@ -80,12 +80,18 @@ static struct cost weigh(int names) {
   }
   closedir(d); return c;
 }
-/* Runs a command of /bench/cur in the machine that the init system runs. */
+/* Runs a command of /bench/cur in the machine that the init system runs. Of several lines each waits
+   for the one before. */
 static int order(const char *what) {
   char p[100], b[20000], *v[300]; int n = 0; snprintf(p, sizeof p, "/proc/1/root/bench/cur/%s", what);
   if (read_file(p, b, sizeof b) <= 0) return 0;
+  char *more = strchr(b, '\n'); if (more && more[1]) *more++ = 0; else more = 0;
   for (char *w = strtok(b, " \n"); w && n < 299; w = strtok(0, " \n")) v[n++] = w;
   v[n] = 0; int pid = fork();
+  if (!pid && more) { /* the first line, then this process becomes the second */
+    int one = fork(), m = 0; char *u[300];
+    if (one) { waitpid(one, 0, 0); for (char *w = strtok(more, " \n"); w && m < 299; w = strtok(0, " \n")) u[m++] = w; u[m] = 0; memcpy(v, u, sizeof u); }
+  }
   if (!pid) { signal(SIGCHLD, SIG_DFL); if (chroot("/proc/1/root") || chdir("/")) _exit(1); int z = open("/dev/null", O_RDWR); dup2(z, 0); dup2(z, 1); dup2(z, 2); setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1); execv(v[0], v); _exit(127); }
   return pid;
 }
@@ -137,6 +143,13 @@ static void witness(double born, int n, const char *what) {
         snprintf(w, sizeof w, "start-%s", k[j]); t = now(); p = order(w); r = until_there(to, 20000);
         out("%s stop=%.2f start=%.2f\n", j ? "ALL" : "ONE", gone, r < 0 ? -1 : r - t); waitpid(p, 0, 0); usleep(500000);
       }
+      double again[2] = {-1, -1};
+      for (int j = 0; j < 2; j++) {
+        while (hear(&h, 0)) {}
+        double t = now(); int p = order(j ? "restart-all" : "restart-one"); if (!p) break;
+        double r = until_there(j ? n : 1, 40000); again[j] = r < 0 ? -1 : r - t; waitpid(p, 0, 0); usleep(500000);
+      }
+      out("AGAIN one=%.2f all=%.2f\n", again[0], again[1]);
     }
   }
   sleep(atoi(word("stay", "0"))); /* some systems prepare the next start when this one is over */

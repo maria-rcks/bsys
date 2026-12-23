@@ -14,6 +14,8 @@ CASES = {
     "200": (200, "", 4, 2048, "do=boot", [], ""),
     "20-plain": (20, "-plain", 4, 2048, "do=boot", [], ""),
     "200-plain": (200, "-plain", 4, 2048, "do=boot", [], ""),
+    "20-bare": (20, "-plain-bare", 4, 2048, "do=boot", [], ""),
+    "200-bare": (200, "-plain-bare", 4, 2048, "do=boot", [], ""),
     "slow-disk": (20, "", 4, 2048, "do=boot", ["throttle"], ""),
     "1-cpu": (20, "", 1, 2048, "do=boot", [], ""),
     "2-cpu": (20, "", 2, 2048, "do=boot", [], ""),
@@ -30,6 +32,9 @@ CASES = {
     "full-20": (20, "", 4, 2048, "do=full", [], ""),
     "full-200": (200, "", 4, 2048, "do=full", [], ""),
     "full-200-plain": (200, "-plain", 4, 2048, "do=full", [], ""),
+    "full-20-plain": (20, "-plain", 4, 2048, "do=full", [], ""),
+    "full-20-bare": (20, "-plain-bare", 4, 2048, "do=full", [], ""),
+    "full-200-bare": (200, "-plain-bare", 4, 2048, "do=full", [], ""),
 }
 
 
@@ -57,7 +62,7 @@ def boot(images, disk, init, case, limit=90, cut=False, words=""):
     p.wait()
     text = (text + (p.stdout.read() or b"")).decode(errors="replace")
     r = {}
-    for tag in ("BOOT", "REST", "IDLE", "CRASH", "ONE", "ALL"):
+    for tag in ("BOOT", "REST", "IDLE", "CRASH", "ONE", "ALL", "AGAIN"):
         if m := re.search(rf"^{tag} (.*)", text, re.M):
             r.update({f"{tag.lower()}_{k}": float(v) for k, v in re.findall(r"(\w+)=(-?[\d.]+)", m[1].split(" names=")[0])})
             if tag == "REST":
@@ -69,6 +74,11 @@ def boot(images, disk, init, case, limit=90, cut=False, words=""):
 
 def disk(new, under, kind):
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", kind, "-b", str(under), str(new)], check=True)
+
+
+def there(init, case):
+    """Only bsys can leave out what the others don't do."""
+    return init == "bsys" or not CASES[case][1].endswith("-bare")
 
 
 def before(images, init, n, kind):
@@ -110,7 +120,7 @@ def one(images, init, case, show):
 
 
 ROWS = [("last service ready", "boot_last"), ("  of that after the kernel", "own_last"), ("SSH answers", "boot_ssh"), ("  of that after the kernel", "own_ssh"), ("turned off after", "off"), ("processor time", "boot_cpu"), ("processes started", "boot_forks"), ("system calls", "boot_calls"), ("memory of its processes, KB", "rest_pss"), ("its processes", "rest_procs"), ("memory used by the machine, KB", "rest_used"),
-        ("idle processor time in 8 s", "idle_cpu"), ("idle wakeups in 8 s", "idle_wakes"), ("back after a crash", "crash_mean"), ("one stopped", "one_stop"), ("one started", "one_start"), ("all stopped", "all_stop"), ("all started", "all_start")]
+        ("idle processor time in 8 s", "idle_cpu"), ("idle wakeups in 8 s", "idle_wakes"), ("back after a crash", "crash_mean"), ("one stopped", "one_stop"), ("one started", "one_start"), ("all stopped", "all_stop"), ("all started", "all_start"), ("one restarted", "again_one"), ("all restarted", "again_all")]
 
 
 def table(res):
@@ -179,7 +189,7 @@ def markdown(res):
     rows("Until the machine is off, ms", [(WORDS[c], c, "off") for c in order])
     rows("What a start with 20 services takes", [("processes started", "20", "boot_forks"), ("system calls, with those of the services", "trace", "boot_calls"), ("processor time, ms", "20", "boot_cpu")])
     for c, n in (("full-20", "20 services"), ("full-200", "200 services"), ("full-200-plain", "200 services, output not kept")):
-        rows(f"While running, {n}", [("memory of its processes, KB", c, "rest_pss"), ("its processes", c, "rest_procs"), ("processor time in 8 idle seconds, ms", c, "idle_cpu"), ("wakeups in 8 idle seconds", c, "idle_wakes"), ("a killed service runs again after, ms", c, "crash_mean"), ("stop one, ms", c, "one_stop"), ("start one, ms", c, "one_start"), ("stop all, ms", c, "all_stop"), ("start all, ms", c, "all_start")])
+        rows(f"While running, {n}", [("memory of its processes, KB", c, "rest_pss"), ("its processes", c, "rest_procs"), ("processor time in 8 idle seconds, ms", c, "idle_cpu"), ("wakeups in 8 idle seconds", c, "idle_wakes"), ("a killed service runs again after, ms", c, "crash_mean"), ("stop one, ms", c, "one_stop"), ("start one, ms", c, "one_start"), ("stop all, ms", c, "all_stop"), ("start all, ms", c, "all_start"), ("restart one, ms", c, "again_one"), ("restart all, ms", c, "again_all")])
 
 
 if __name__ == "__main__":
@@ -198,7 +208,7 @@ if __name__ == "__main__":
         raise SystemExit
     # Side by side, because nobody measures these.
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        list(pool.map(lambda x: before(o.images, *x), sorted({(i, *CASES[c][:2]) for c in o.case for i in o.init if CASES[c][6] != "new"})))
+        list(pool.map(lambda x: before(o.images, *x), sorted({(i, *CASES[c][:2]) for c in o.case for i in o.init if CASES[c][6] != "new" and there(i, c)})))
     begin, res = time.time(), []
     for r in range(o.rounds):
         for c in o.case:
@@ -206,6 +216,8 @@ if __name__ == "__main__":
             for i in order:
                 if time.time() - begin > o.seconds:
                     break
+                if not there(i, c):
+                    continue
                 res.append(one(o.images, i, c, o.show))
                 if o.raw:
                     with open(o.raw, "a") as f:
