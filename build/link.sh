@@ -17,5 +17,24 @@ sed -i '/^@__blood_rt_tls = /s/{ i64 4294967296, /{ i64 6979321856, /' "$w"/ir/*
 mkdir "$w/o"
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
 m=${MUSL:-/usr/lib/x86_64-linux-musl}
-clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 ${STRIP--Wl,-s} -Wl,--build-id=none \
-  -Wl,-z,norelro -Wl,-z,noseparate-code "$m/crt1.o" "$m/crti.o" "$w"/o/*.o "$m/libc.a" "$(clang --print-libgcc-file-name)" "$m/crtn.o" -o "$out"
+join() { # OUT OBJECTS AND WORDS...
+  local to=$1; shift
+  clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,--build-id=none \
+    -Wl,-z,norelro -Wl,-z,noseparate-code "$m/crt1.o" "$m/crti.o" "$@" "$m/libc.a" "$(clang --print-libgcc-file-name)" "$m/crtn.o" -o "$to"
+}
+join "$w/plain" "$w"/o/*.o -Wl,--lto-obj-path="$w/all.o"
+# Once more, without compiling, with the functions that a running machine needs side by side.
+# build/order.txt has their names, and build/order.py finds them out.
+order=()
+if [ "$(basename "$dir")" = src ]; then
+  nm "$w/plain" | awk 'NF == 3 {print $3}' | python3 -c '
+import re, sys
+real = {}
+for n in sys.stdin.read().split():
+    real.setdefault(re.sub(r"_[0-9a-f]{24,}$", "", re.sub(r"\$[0-9a-f]{32}(?=\$|$)", "", n)), []).append(n)
+for l in open(sys.argv[1]):
+    for n in real.get(l.strip(), []): print(n)
+' "$(dirname "$0")/order.txt" > "$w/order"
+  order=(-Wl,--symbol-ordering-file="$w/order" -Wl,--no-warn-symbol-ordering)
+fi
+join "$out" "$w/all.o" "${order[@]}" ${STRIP--Wl,-s}
