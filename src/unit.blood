@@ -533,7 +533,8 @@ priv fn program_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool
         "PAMName" => { u.pam = v.clone(); u.not_applied.push("PAMName") }
         "Group" => u.group = expand(v, n, fr, f)
         "SupplementaryGroups" => words(mut u.groups, v, n, f)
-        "DynamicUser" => flag(mut u.dynamic_user, v)
+        // Until bsys can make such users, the unit runs as root, and `status` has to say so.
+        "DynamicUser" => { flag(mut u.dynamic_user, v); if u.dynamic_user { u.not_applied.push("DynamicUser") } }
         "WorkingDirectory" => {
             u.work_dir_may_miss = v.starts_with("-")
             u.work_dir = expand(if u.work_dir_may_miss { v[1..].clone() } else { v.clone() }, n, fr, f)

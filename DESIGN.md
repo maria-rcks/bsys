@@ -19,7 +19,7 @@ One program in Blood that is process 1 and the only manager of a Linux machine t
 - **Services are children of process 1, not of the manager.** The manager starts them with `CLONE_PARENT`. Process 1 passes on who ended through a pipe that it holds itself, so no news is lost while the manager is away.
 - **State is written down** after each round of events, one small record for each unit, in memory. A new manager reads it and goes on in the middle of a start or stop.
 - **Listening sockets** stay open in `keep`. The new manager takes them back, so no connection is refused. One that was accepted in the very moment of the crash is cut.
-- **Output goes into a named pipe** for each service, opened for reading and writing by the service. Writing never fails, also when nobody reads. `/dev/stdout` works, which it doesn't under systemd.
+- **Output goes into a named pipe** for each service, opened for reading and writing by the service. Writing never fails while the log is away. Once the pipe is full, it waits. `/dev/stdout` works, which it doesn't under systemd.
 
 A Blood program ends when an index is out of range. Here that ends one part for a moment, not the machine.
 
@@ -28,7 +28,7 @@ A Blood program ends when an index is out of range. Here that ends one part for 
 - **The log is plain text**, one line for each record, with a small index that tells which services and times are in each 256 KB. A search skips what can't match and uses all processors. `grep` works too, when nothing else does.
 - **Control groups for each unit**, as in systemd, because limits on memory and processors are the point on a machine for agents. dinit, runit and s6 start faster because they don't do this.
 - **Timeouts and timers use the clock that nobody can set.** Only `OnCalendar=` looks at the date.
-- **Nothing is ignored in silence.** Settings that bsys reads but does not apply are listed by `systemctl status`.
+- **What is missing is said.** Security settings that bsys reads but does not apply are listed by `systemctl status`.
 - **Debian's helper programs are borrowed at first** (udev, logind, tmpfiles, sysusers, the generators) and replaced one by one. The order is in [STATUS.md](STATUS.md).
 
 ## The boundary to bloodos
