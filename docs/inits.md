@@ -25,134 +25,133 @@ Each one is process 1 of the same virtual machine and starts the same services: 
 - **busybox does less.** It has no control groups, keeps no output, and can't stop or start a single service.
 - **Waiting is a choice.** After a crash bsys and systemd wait 100 ms before they start a service again, because unit files say so by default. dinit and runit don't. s6 and busybox wait a second. At the end of a machine s6 waits 3 s, busybox 2 s, dinit and runit 1 s for processes that may be left. bsys waits until none is left.
 - **bsys learns.** From the second start on it asks the disk early for what the last start read. The very first start does without that.
-- **The rows for the slow disk** are from a later version of bsys than the others, measured again with all seven in turn.
+- The size on disk is today's. All other numbers are from the version before it, whose program was 1,060 KB larger and needed 600 KB more memory in a whole Debian.
 - "never" means that the machine was still on after 90 s.
 
 ## Results
 
-
 | Until SSH answers, ms from the kernel's start | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| SSH and nothing else | **432** | 1290 | **437** | **481** | **460** | 1528 | **403** |
-| 20 services | **393** | 1335 | 458 | 522 | 514 | 1557 | 441 |
-| 200 services | **420** | 1843 | 458 | 600 | 755 | 2161 | 434 |
-| 20 services, output not kept | **393** | 1355 | 497 | 453 | 524 | 1586 | 459 |
-| 200 services, output not kept | **420** | 1791 | 475 | 566 | 568 | 2089 | 454 |
-| 20 services, slow disk (25 MB/s, 400 requests/s) | **853** | 2129 | 994 | 1103 | 1555 | 1864 | 908 |
-| 20 services, 1 processor | **404** | 1527 | **450** | 544 | 594 | 1554 | **444** |
-| 20 services, 2 processors | **398** | 1385 | 425 | 513 | 558 | 1530 | 452 |
-| 20 services, 16 processors | **507** | 1489 | 547 | 575 | 664 | 1742 | 582 |
-| 20 services, 512 MB of memory | **447** | 1298 | **442** | **439** | 565 | 1551 | **434** |
-| 20 services, very first start | **545** | 1608 | **611** | **547** | **630** | 1679 | **589** |
-| 20 services, after a power cut | **402** | 1335 | 455 | 459 | 561 | 1617 | **406** |
-| 20 services and one that hangs in its start | **419** | 1378 | 459 | **422** | 510 | 1757 | 445 |
+| SSH and nothing else | 420 | 1291 | 427 | 453 | 485 | 1585 | **403** |
+| 20 services | **370** | 1348 | 407 | 466 | 541 | 1532 | 399 |
+| 200 services | **398** | 1802 | 491 | 611 | 794 | 2162 | 454 |
+| 20 services, output not kept | **385** | 1350 | 470 | 435 | 430 | 1587 | 420 |
+| 200 services, output not kept | **426** | 1770 | **463** | 479 | 639 | 2094 | **449** |
+| 20 services, slow disk (25 MB/s, 400 requests/s) | **837** | 2184 | 963 | 1124 | 1557 | 1871 | 888 |
+| 20 services, 1 processor | **437** | 1474 | 501 | 525 | 619 | 1306 | **476** |
+| 20 services, 2 processors | **421** | 1362 | **417** | 533 | 517 | 1483 | **437** |
+| 20 services, 16 processors | **506** | 1722 | **598** | **658** | **723** | 1688 | **566** |
+| 20 services, 512 MB of memory | **385** | 1332 | **431** | **504** | 527 | 1595 | **403** |
+| 20 services, very first start | **629** | 1583 | **564** | **670** | 768 | 1713 | **558** |
+| 20 services, after a power cut | **401** | 1359 | **406** | **424** | 488 | 1598 | **416** |
+| 20 services and one that hangs in its start | 486 | 1363 | **430** | **435** | 524 | 1711 | **430** |
 
 | Until SSH answers, ms after the kernel | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| SSH and nothing else | **75** | 977 | 98 | 138 | 107 | 1225 | **80** |
-| 20 services | **64** | 1023 | 98 | 132 | 170 | 1235 | 82 |
-| 200 services | **89** | 1513 | 156 | 266 | 436 | 1801 | 124 |
-| 20 services, output not kept | **68** | 1007 | 120 | 100 | 159 | 1254 | 80 |
-| 200 services, output not kept | **103** | 1477 | 137 | 191 | 248 | 1770 | 116 |
-| 20 services, slow disk (25 MB/s, 400 requests/s) | **514** | 1801 | 649 | 767 | 1215 | 1528 | 569 |
-| 20 services, 1 processor | **96** | 1174 | 123 | 186 | 252 | 1230 | **110** |
-| 20 services, 2 processors | **73** | 1037 | 98 | 145 | 187 | 1198 | 107 |
-| 20 services, 16 processors | **85** | 1090 | 114 | 132 | 209 | 1310 | 124 |
-| 20 services, 512 MB of memory | **82** | 968 | 109 | 122 | 166 | 1227 | 88 |
-| 20 services, very first start | **236** | 1297 | **244** | **221** | **306** | 1368 | **245** |
-| 20 services, after a power cut | **67** | 1005 | **81** | 121 | 199 | 1268 | 99 |
-| 20 services and one that hangs in its start | **92** | 1046 | 105 | 109 | 168 | 1398 | **82** |
+| SSH and nothing else | 83 | 970 | 85 | 107 | 127 | 1239 | **80** |
+| 20 services | **59** | 1022 | 84 | 107 | 183 | 1223 | 73 |
+| 200 services | **74** | 1476 | 149 | 250 | 456 | 1788 | 113 |
+| 20 services, output not kept | **71** | 1022 | 106 | 111 | 131 | 1256 | 105 |
+| 200 services, output not kept | **86** | 1464 | 131 | 177 | 248 | 1758 | 119 |
+| 20 services, slow disk (25 MB/s, 400 requests/s) | **510** | 1859 | 649 | 790 | 1215 | 1543 | 569 |
+| 20 services, 1 processor | **93** | 1132 | 137 | 181 | 260 | 921 | 114 |
+| 20 services, 2 processors | **71** | 1026 | **90** | 158 | 188 | 1177 | **103** |
+| 20 services, 16 processors | **94** | 1122 | 136 | 150 | 211 | 1277 | 135 |
+| 20 services, 512 MB of memory | **56** | 996 | 100 | 149 | 174 | 1235 | 81 |
+| 20 services, very first start | 327 | 1270 | **219** | 340 | 390 | 1368 | **237** |
+| 20 services, after a power cut | **60** | 1010 | 80 | 118 | 147 | 1227 | 101 |
+| 20 services and one that hangs in its start | 144 | 1036 | **98** | 115 | 162 | 1385 | **85** |
 
 | Until the last service runs, ms from the kernel's start | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| 20 services | **373** | 1289 | 410 | 466 | 505 | 766 | **393** |
-| 200 services | **415** | 1796 | **419** | 581 | 1071 | 2068 | **394** |
-| 20 services, output not kept | **371** | 1310 | 451 | 414 | 494 | 821 | 416 |
-| 200 services, output not kept | **427** | 1752 | **439** | 523 | 638 | 2049 | **414** |
-| 20 services, slow disk (25 MB/s, 400 requests/s) | 472 | 1768 | 599 | 693 | 1173 | 1067 | **390** |
-| 20 services, 1 processor | **365** | 1449 | **388** | 499 | 606 | 1122 | **383** |
-| 20 services, 2 processors | **379** | 1342 | **383** | 462 | 549 | 843 | 402 |
-| 20 services, 16 processors | **475** | 1407 | 503 | 522 | 627 | 1002 | 505 |
-| 20 services, 512 MB of memory | **421** | 1266 | **390** | **399** | 550 | 797 | **389** |
-| 20 services, very first start | **378** | 1290 | 418 | **399** | 498 | 974 | **382** |
-| 20 services, after a power cut | **374** | 1291 | 422 | 415 | 555 | 844 | **354** |
-| 20 services and one that hangs in its start | **375** | 1338 | 408 | 397 | 506 | 946 | 407 |
+| 20 services | **352** | 1260 | 371 | 431 | 513 | 753 | 361 |
+| 200 services | **408** | 1748 | 450 | 581 | 1078 | 2095 | **409** |
+| 20 services, output not kept | **367** | 1301 | 423 | 401 | 404 | 782 | **372** |
+| 200 services, output not kept | 466 | 1722 | **417** | 451 | 712 | 2018 | **403** |
+| 20 services, slow disk (25 MB/s, 400 requests/s) | 468 | 1782 | 557 | 717 | 1171 | 1123 | **368** |
+| 20 services, 1 processor | **391** | 1425 | 449 | 469 | 633 | 1204 | **405** |
+| 20 services, 2 processors | **398** | 1314 | **379** | 470 | 532 | 859 | **393** |
+| 20 services, 16 processors | **484** | 1656 | **536** | **582** | **681** | 843 | **495** |
+| 20 services, 512 MB of memory | **367** | 1286 | **372** | 461 | 513 | 789 | **360** |
+| 20 services, very first start | **379** | 1312 | 422 | **391** | 543 | 905 | **365** |
+| 20 services, after a power cut | **384** | 1322 | **370** | **392** | 466 | 843 | **368** |
+| 20 services and one that hangs in its start | 408 | 1326 | **383** | **388** | 515 | 915 | **383** |
 
 | Until the last service runs, ms after the kernel | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| 20 services | **37** | 977 | 53 | 86 | 160 | 448 | **40** |
-| 200 services | **85** | 1467 | 105 | 244 | 737 | 1707 | **72** |
-| 20 services, output not kept | **47** | 959 | 75 | 62 | 129 | 476 | **41** |
-| 200 services, output not kept | 92 | 1437 | 100 | 148 | 319 | 1730 | **67** |
-| 20 services, slow disk (25 MB/s, 400 requests/s) | 130 | 1441 | 257 | 358 | 835 | 731 | **59** |
-| 20 services, 1 processor | 54 | 1097 | 65 | 142 | 272 | 776 | **39** |
-| 20 services, 2 processors | **53** | 994 | 56 | 98 | 178 | 509 | 57 |
-| 20 services, 16 processors | **62** | 1008 | 69 | 82 | 171 | 587 | **59** |
-| 20 services, 512 MB of memory | 56 | 935 | 63 | 82 | 151 | 456 | **44** |
-| 20 services, very first start | 43 | 978 | 52 | 74 | 166 | 632 | **38** |
-| 20 services, after a power cut | **40** | 954 | **48** | 82 | 194 | 481 | **44** |
-| 20 services and one that hangs in its start | **48** | 1006 | 55 | 71 | 160 | 587 | **44** |
+| 20 services | **42** | 943 | **49** | 72 | 156 | 424 | **36** |
+| 200 services | 83 | 1423 | 108 | 222 | 739 | 1707 | **72** |
+| 20 services, output not kept | **53** | 968 | 59 | 70 | 99 | 443 | 57 |
+| 200 services, output not kept | 92 | 1416 | 95 | 149 | 309 | 1691 | **76** |
+| 20 services, slow disk (25 MB/s, 400 requests/s) | 140 | 1442 | 243 | 382 | 840 | 777 | **54** |
+| 20 services, 1 processor | 51 | 1083 | 84 | 130 | 275 | 818 | **45** |
+| 20 services, 2 processors | **48** | 981 | **53** | 98 | 188 | 502 | **59** |
+| 20 services, 16 processors | **72** | 1073 | 78 | 75 | 176 | 420 | 84 |
+| 20 services, 512 MB of memory | **38** | 950 | **52** | 90 | 159 | 437 | **37** |
+| 20 services, very first start | 57 | 1010 | 61 | 73 | 165 | 581 | **44** |
+| 20 services, after a power cut | **43** | 974 | **46** | 75 | 133 | 480 | **38** |
+| 20 services and one that hangs in its start | 67 | 982 | 54 | 70 | 153 | 589 | **43** |
 
 | Until the machine is off, ms | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| SSH and nothing else | **123** | 265 | 1084 | 1494 | 3092 | 799 | 2094 |
-| 20 services | **118** | 323 | 1081 | 1497 | 3113 | 986 | 2080 |
-| 200 services | **151** | 633 | 1088 | 1644 | 3326 | 2749 | 2071 |
-| 20 services, output not kept | **111** | 283 | 1096 | 1124 | 3121 | 965 | 2089 |
-| 200 services, output not kept | **135** | 490 | 1095 | 1391 | 3195 | 2527 | 2080 |
-| 20 services, slow disk (25 MB/s, 400 requests/s) | **136** | 507 | 1097 | 1514 | 3123 | 943 | 2093 |
-| 20 services, 1 processor | **102** | 229 | 1064 | 1108 | 3137 | 1368 | 2065 |
-| 20 services, 2 processors | **115** | 278 | 1080 | 1515 | 3120 | 1122 | 2071 |
-| 20 services, 16 processors | **141** | 386 | 1095 | 1514 | 3131 | 850 | 2096 |
-| 20 services, 512 MB of memory | **117** | 285 | 1089 | 1497 | 3116 | 899 | 2073 |
-| 20 services, very first start | **116** | 297 | 1090 | 1124 | 3120 | 938 | 2085 |
-| 20 services, after a power cut | **102** | 331 | 1083 | 1497 | 3114 | 895 | 2078 |
-| 20 services and one that hangs in its start | **113** | 310 | never | 1504 | never | never | 2072 |
+| SSH and nothing else | **108** | 279 | 1081 | 1499 | 3096 | 796 | 2084 |
+| 20 services | **114** | 280 | 1092 | 1496 | 3097 | 922 | 2072 |
+| 200 services | **134** | 652 | 1086 | 1256 | 3322 | 2719 | 2093 |
+| 20 services, output not kept | **122** | 322 | 1082 | 1104 | 3102 | 926 | 2078 |
+| 200 services, output not kept | **132** | 504 | 1079 | 1392 | 3201 | 2665 | 2090 |
+| 20 services, slow disk (25 MB/s, 400 requests/s) | **132** | 510 | 1095 | 1505 | 3136 | 963 | 2075 |
+| 20 services, 1 processor | **96** | 232 | 1081 | 1108 | 3140 | 1446 | 2062 |
+| 20 services, 2 processors | **107** | 280 | 1078 | 515 | 3125 | 1056 | 2079 |
+| 20 services, 16 processors | **136** | 360 | 1111 | 1487 | 3118 | 938 | 2111 |
+| 20 services, 512 MB of memory | **100** | 280 | 1084 | 1112 | 3108 | 932 | 2074 |
+| 20 services, very first start | **104** | 320 | 1084 | 1498 | 3109 | 938 | 2073 |
+| 20 services, after a power cut | **122** | 274 | 1098 | 1509 | 3120 | 934 | 2082 |
+| 20 services and one that hangs in its start | **108** | 332 | never | 1495 | never | never | 2082 |
 
 | What a start with 20 services takes | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| processes started | **30** | 38 | 33 | 74 | 244 | 799 | **31** |
-| system calls, with those of the services | 3959 | 43985 | 2639 | 8141 | 37580 | 81452 | **1952** |
-| processor time, ms | 120 | 550 | 120 | 210 | 320 | 940 | **100** |
+| processes started | **29** | 38 | 31 | 73 | 243 | 800 | 31 |
+| system calls, with those of the services | 4098 | 43706 | 2703 | 8146 | 39829 | 81120 | **2012** |
+| processor time, ms | **110** | 460 | **110** | 170 | 310 | 890 | **90** |
 
 | While running, 20 services | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| memory of its processes, KB | 2214 | 15342 | 2848 | **909** | 2371 | 5371 | 1508 |
+| memory of its processes, KB | 2359 | 15250 | 2852 | **901** | 2375 | 5369 | 1508 |
 | its processes | 4 | 2 | **1** | 43 | 72 | 22 | **1** |
 | processor time in 8 idle seconds, ms | **0** | **0** | **0** | 0.1 | **0** | **0** | **0** |
 | wakeups in 8 idle seconds | **0** | **0** | **0** | 2 | **0** | **0** | **0** |
-| a killed service runs again after, ms | 102 | 307 | **1.5** | 2.4 | 1004 | 130 | 1002 |
-| stop one, ms | 3.7 | 9.6 | 5.3 | **2.4** | 4.8 | 61 | - |
-| start one, ms | **3.7** | 42 | 7.0 | 3.9 | 5.3 | 73 | - |
-| stop all, ms | **3.7** | 21 | 6.7 | **4.8** | 13.7 | 167 | - |
-| start all, ms | **8.9** | 100 | 13.0 | 502 | 43 | 125 | - |
+| a killed service runs again after, ms | 102 | 379 | **1.3** | 2.5 | 1004 | 130 | 1002 |
+| stop one, ms | 4.4 | 7.4 | 4.8 | **2.4** | 4.1 | 56 | - |
+| start one, ms | **3.0** | 36 | 4.7 | 3.1 | 4.6 | 53 | - |
+| stop all, ms | **3.0** | 11.2 | 4.2 | **3.5** | 16.6 | 179 | - |
+| start all, ms | **8.3** | 77 | **8.1** | 501 | 33 | 150 | - |
 
 | While running, 200 services | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| memory of its processes, KB | 3266 | 18062 | 3218 | 7072 | 13160 | 34830 | **1520** |
+| memory of its processes, KB | 3391 | 18006 | 3222 | 7056 | 13160 | 34831 | **1520** |
 | its processes | 4 | 2 | **1** | 403 | 612 | 202 | **1** |
-| processor time in 8 idle seconds, ms | **0** | **0** | **0** | 0.2 | **0** | **0** | **0** |
+| processor time in 8 idle seconds, ms | **0** | **0** | **0** | 0.3 | **0** | **0** | **0** |
 | wakeups in 8 idle seconds | **0** | **0** | **0** | 2 | **0** | **0** | **0** |
-| a killed service runs again after, ms | 103 | 384 | **1.4** | 3.3 | 1005 | 130 | 1002 |
-| stop one, ms | 4.0 | 8.7 | 4.3 | **2.7** | 4.5 | 59 | - |
-| start one, ms | **2.6** | 37 | 4.5 | 3.2 | 6.7 | 59 | - |
-| stop all, ms | 16.9 | 62 | **9.4** | 23 | 101 | 1791 | - |
-| start all, ms | **65** | 481 | **67** | 482 | 305 | 1229 | - |
+| a killed service runs again after, ms | 102 | 384 | **1.5** | 2.5 | 1004 | 131 | 1002 |
+| stop one, ms | 3.4 | 10.5 | 5.6 | **2.9** | 6.7 | 61 | - |
+| start one, ms | **3.3** | 40 | 4.3 | **3.1** | 5.6 | 62 | - |
+| stop all, ms | 12.6 | 61 | **9.0** | 19.9 | 114 | 1857 | - |
+| start all, ms | 72 | 560 | **41** | 488 | 336 | 1271 | - |
 
 | While running, 200 services, output not kept | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| memory of its processes, KB | 3282 | 17398 | 3218 | 2516 | 5324 | 34823 | **1524** |
+| memory of its processes, KB | 3411 | 17482 | 3222 | 2488 | 5288 | 34806 | **1520** |
 | its processes | 4 | 2 | **1** | 203 | 211 | 202 | **1** |
 | processor time in 8 idle seconds, ms | **0** | **0** | **0** | 0.2 | **0** | **0** | **0** |
-| wakeups in 8 idle seconds | **0** | **0** | **0** | 1 | **0** | **0** | **0** |
-| a killed service runs again after, ms | 103 | 384 | **1.6** | 2.2 | 1003 | 130 | 1002 |
-| stop one, ms | 3.2 | 10.1 | 5.2 | **2.4** | 4 | 72 | - |
-| start one, ms | **2.6** | 49 | 4.8 | 3.5 | 5.1 | 63 | - |
-| stop all, ms | 15.7 | 66 | **14.5** | 21 | 103 | 1755 | - |
-| start all, ms | **57** | 492 | **45** | 483 | 128 | 1170 | - |
+| wakeups in 8 idle seconds | **0** | **0** | **0** | 2 | **0** | **0** | **0** |
+| a killed service runs again after, ms | 103 | 382 | **1.5** | 2.5 | 1003 | 131 | 1002 |
+| stop one, ms | 3.3 | 8.3 | 5.2 | **2.3** | 3.8 | 50 | - |
+| start one, ms | 3.4 | 52 | 4.5 | **2.7** | 4.0 | 48 | - |
+| stop all, ms | 29 | 50 | **14.3** | 16.9 | 94 | 2115 | - |
+| start all, ms | 75 | 552 | **55** | 487 | 133 | 1496 | - |
 
 | On disk, KB | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| what a machine with it needs | 3,580 | 12,600 | 480 | **330** | 5,830 | 2,530 | 2,440 |
+| what a machine with it needs | 2,770 | 12,600 | 480 | **330** | 5,830 | 2,530 | 2,440 |
 
-bsys is all of it: process 1, manager, log, search, logins, devices, users, temporary files, and the part of dpkg. systemd is process 1, its executor, `journald`, `systemctl`, `journalctl`, `logind`, `tmpfiles`, `sysusers`, `udevadm` and the library that they share. dinit also needs the C++ library (2,600 KB). s6 is linked statically, and so are runit, busybox and bsys. busybox is all of its programs.
+bsys is all of it: process 1, manager, log, search, logins, devices, users, temporary files, network, start disk, and the part of dpkg. systemd is process 1, its executor, `journald`, `systemctl`, `journalctl`, `logind`, `tmpfiles`, `sysusers`, `udevadm` and the library that they share. dinit also needs the C++ library (2,600 KB). s6 is linked statically, and so are runit, busybox and bsys. busybox is all of its programs.

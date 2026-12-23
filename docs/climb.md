@@ -33,8 +33,15 @@ Median of 3 boots, ms from the kernel's start, before any change:
 | whole Debian, SSH | drivers loaded one after the other, after everything else | the kernel's list of missing drivers is read first, and four processes load them | with the row above |
 | whole Debian, SSH | Debian's start disk: 18 MB to unpack, shell scripts, and a wait for every driver | a start disk of our own, 9 MB unpacked, which waits only for the root folder | 1.70 to 1.21 s |
 | whole Debian, SSH | `networking.service` waited 0.4 s for every driver of the machine, then `dhclient` and its scripts took 0.1 s | a network setup of our own, which reads the same file and waits only for the card | 1.21 to 0.79 s |
+| size on disk | Blood asks for speed everywhere and inlines 880 functions wherever they are called | what doesn't work through long texts is compiled for size (`build/small.py`), same functions are kept once, and `systemctl` lies side by side too | program 3,716 to 2,653 KB |
+| memory | the same | the same | whole Debian 4,092 to 3,547 KB. SSH the same: 0.93 and 0.88 s, 10 starts each in random order. Log searches, devices and short calls the same |
+| logins | `pam_systemd.so` (587 KB) needs D-Bus and speaks to it for each login | a module of our own (107 KB) with a door of its own | a login has its session without D-Bus too |
+| slow disk | less code has to come from the disk | the same | last service 136 to 107, better in 11 of 12 rounds. SSH 510 to 493, in 12 of 12. 20 and 200 services on a fast disk: no difference in 12 rounds |
 
 ## Tried and undone, or not worth it
+
+- **What the size step costs:** unpacking the kernel's package takes 9% more processor time (3.8 to 4.2 billion cycles, with fewer instructions but more mispredicted jumps). Two other packages take the same time as before. Leaving more functions fast didn't bring it back.
+- **Giving code pages back after the start:** the number would fall, but the memory isn't really gone: the kernel can take such pages back anyway.
 
 - **Making processes without copying memory** (`vfork`): the manager would stand still until each program is loaded, about 0.3 ms, longer than the copy takes. It also needs assembly for `clone3`.
 
@@ -46,6 +53,9 @@ Median of 3 boots, ms from the kernel's start, before any change:
 
 ## Next
 
-1. Memory with few services: 2.2 MB, against 1.5 of busybox and 0.9 of runit.
-2. The last service on a slow disk: 130 ms after the kernel against 59 of busybox.
-3. The second set of inputs that is never looked at while tuning: Debian's own services with their real unit files.
+1. Memory with few services: 2.2 MB, of which 1.7 are code, against 1.5 of busybox and 0.9 of runit.
+2. The last service on a slow disk: 107 to 140 ms after the kernel against 54 of busybox.
+3. Starting and stopping all of 200 services: 72 and 13 ms against 41 and 9 of dinit.
+4. Stopping one: 3.4 to 4.4 ms against 2.3 to 2.9 of runit.
+5. SSH while another service hangs: 144 ms after the kernel against 85 of busybox.
+6. The second set of inputs that is never looked at while tuning: Debian's own services with their real unit files.

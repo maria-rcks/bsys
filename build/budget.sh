@@ -11,6 +11,7 @@ holds() { # NAME KB
 }
 holds "the program" $(($(stat -c %s out/bsys) / 1024))
 holds "process 1 on disk" $(($(stat -c %s out/init) / 1024))
+holds "the module for PAM" $(($(stat -c %s out/pam_bsys.so) / 1024))
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT; mkdir "$w/units" "$w/log"
 for i in $(seq 0 19); do printf '[Service]\nExecStart=/bin/sleep 60\n' > "$w/units/a$i.service"; done
 printf '[Unit]\nWants=%s\n' "$(seq -f 'a%g.service' -s ' ' 0 19)" > "$w/units/a.target"

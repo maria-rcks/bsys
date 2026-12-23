@@ -4,7 +4,7 @@
 
 ## What works
 
-- A Debian 13 boots **without systemd's packages**: apt installs `bsys` in the place of `systemd` and `systemd-sysv`, and network, SSH, web server, cron, D-Bus, logins, the users' own services and T3 Code come up. What is left of systemd are its client libraries, the PAM module and udev.
+- A Debian 13 boots **without systemd's packages**: apt installs `bsys` in the place of `systemd` and `systemd-sysv`, and network, SSH, web server, cron, D-Bus, logins, the users' own services and T3 Code come up. What is left of systemd are a client library that three programs of Debian load, and udev's rules files.
 - Units: services of all types, sockets, timers, targets, mounts, swap, devices, paths, scopes, slices, templates, drop-ins, presets, conditions, generators.
 - **Every security setting that Debian's 2,320 packaged units ask for is applied**, but `LoadCredentialEncrypted`, which one unit wants. A unit that asks for a protection bsys can't give does not start, says why, and names the switch for its own drop-in: `X-BsysUnprotected=yes`.
 - Users that exist only while a service runs, credentials, limits on memory, processors and processes, restarts with limits, watchdog, `sd_notify`, socket activation.
@@ -26,7 +26,7 @@
 | `check/broken.sh`: order in a circle, nonsense units, manager and log killed, a memory hog, a processor hog, a jumping clock, a full disk | 20 of 20 |
 | `check/power.sh`: power cut 2.4 to 5.6 s after the start, while services restart | came back 8 of 8 times |
 | `check/packages.sh`: redis, memcached, at, postgresql-common, mariadb, haproxy installed, installed again and removed by apt | 48 of 48 |
-| `check/logins.sh`: su, SSH, sessions, the user's services, lingering, bus activation, syslog | 22 of 22, as on stock Debian |
+| `check/logins.sh`: su, SSH, sessions, a login without D-Bus, the user's services, lingering, bus activation, syslog | 25 of 25, 22 of them as on stock Debian |
 
 ## Numbers
 
@@ -34,15 +34,15 @@ Medians, slowest in brackets, interleaved on the same machine.
 
 **As process 1, beside systemd, dinit, runit, s6, OpenRC and busybox:** [docs/inits.md](docs/inits.md) has all rows, also those that bsys loses.
 
-A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, SSH and T3 Code, 5 starts each:
+A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, SSH and T3 Code, 10 starts each in random order:
 
 | | bsys | systemd |
 |---|---|---|
-| Kernel start until SSH answers | **0.79 s** (0.92) | 2.75 s (2.94) |
-| Kernel start until T3 Code answers | **2.61 s** (3.05) | 4.50 s (4.66) |
-| Memory of everything each brings: process 1, log, devices, logins, addresses | **4.1 MB** (4.3) | 20.2 MB (21.6) |
+| Kernel start until SSH answers | **0.88 s** (1.34) | 2.96 s (3.29) |
+| Kernel start until T3 Code answers | **3.04 s** (4.31) | 5.08 s (6.34) |
+| Memory of everything each brings: process 1, log, devices, logins, addresses | **3.5 MB** (3.6) | 19.9 MB (23.4) |
 
-bsys uses its own start disk and network setup here, systemd those of Debian (`initramfs-tools`, `ifupdown`, `dhclient`). With Debian's start disk and `ifup`, bsys took 1.70 s until SSH. In that version one start of five took 3.6 s, and later 3 of 12, which ran side by side, a second more than the others. The cause is not known. It has not come back since.
+bsys uses its own start disk and network setup here, systemd those of Debian (`initramfs-tools`, `ifupdown`, `dhclient`). The machine was busier than on the day's first measurement, when it was 0.79 and 2.75 s. With Debian's start disk and `ifup`, bsys took 1.70 s until SSH. In that version one start of five took 3.6 s, and later 3 of 12, which ran side by side, a second more than the others. The cause is not known. It has not come back since.
 
 | Search in 884 MB of log, 5 times | bsys | journalctl | grep | rg |
 |---|---|---|---|---|
@@ -64,7 +64,8 @@ bsys uses its own start disk and network setup here, systemd those of Debian (`i
 - **Devices:** the rules files are still those of Debian's package udev, as data. The database of hardware names (`*_FROM_DATABASE`), stable MAC addresses for virtual interfaces and alternative interface names are missing. Compared only on virtual machines so far, not on real hardware.
 - **The start disk** (`bsys start-disk`) knows plain disks and partitions with ext4, xfs and btrfs. It refuses encrypted disks, LVM, RAID and network disks, for which Debian's stays. The package doesn't install it by itself, and it ran only on virtual machines.
 - **Network:** only `/etc/network/interfaces`, and of it `loopback`, `dhcp`, `static` and `manual` for IPv4, `auto`, `static` and `manual` for IPv6. Everything else goes to `ifup`. networkd's files and netplan are not read. `ifdown` on an address that bsys got from a server still starts `dhclient`.
-- systemd's client library is still loaded by three of Debian's own programs: `dbus-daemon`, `rsyslogd` and `agetty`. The login module for PAM is systemd's too.
+- systemd's client library is still loaded by three of Debian's own programs: `dbus-daemon`, `rsyslogd` and `agetty`.
+- **The login module** (`pam_bsys.so`) does what a login needs: session, type, class, seat and the user's folder. It doesn't read the other settings of systemd's user records, such as limits for one user.
 - `journalctl -g` finds plain text, not patterns.
 - Path units are looked at twice a second. Automounts are skipped. Limits on slices are not set.
 - `isolate` and a real emergency mode, `edit`.

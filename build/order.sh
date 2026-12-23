@@ -16,7 +16,7 @@ mount -t proc proc /proc 2>/dev/null; cp /t/bsys /usr/lib/bsys/bsys; cp /t/order
 sleep 1; exec /usr/lib/bsys/init
 S
 chmod 755 "$w/t/go.sh"
-printf 'systemctl restart cron; systemctl daemon-reload; systemctl restart ssh\n' > "$w/t/test.sh"
+printf 'systemctl restart cron\nsystemctl stop cron\nsystemctl start cron\nsystemctl daemon-reload\nsystemctl restart ssh\n' > "$w/t/test.sh"
 truncate -s 32M "$w/t.img" "$w/out"; mkfs.ext4 -q -O ^has_journal -d "$w/t" "$w/t.img"
 qemu-img create -q -f qcow2 -F raw -b "$(realpath "$dir")/bsys.img" "$w/disk"
 timeout 75 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot -nodefaults -serial stdio -kernel "$dir/vmlinuz" -initrd "$([ -e "$dir/initrd.bsys" ] && echo "$dir/initrd.bsys" || echo "$dir/initrd")" \
@@ -38,14 +38,16 @@ for l in open(sys.argv[1]):
 # What most new processes call comes before what only a few do.
 often = {}
 for a in kinds.get("child", []): often[a] = often.get(a, 0) + 1
+for k in ["child", "manager", "bsys-bus", "systemctl"]:
+    if k not in kinds: sys.exit(f"nothing of {k} was seen; run it again")
 kinds["child"] = sorted(often, key=lambda a: -often[a])
 done = set()
-first = ["child", "manager", "bsys-log", "bsys-bus"]
+first = ["child", "manager", "bsys-log", "bsys-bus", "systemctl"]
 for k in first + [k for k in kinds if k not in first]:
     new = [a for a in kinds.get(k, []) if a not in done]
     done.update(new)
     print(f"{k}: {len(kinds.get(k, []))} functions, {len(new)} new, {sum(real[a][1] for a in new)} bytes", file=sys.stderr)
     for a in new: print(real[a][0])
-' "$w/calls" > "$w/order"
+' "$w/calls" > "$w/order" || exit 1
 [ "$(wc -l < "$w/order")" -gt 400 ] || { echo "too few functions"; tail -c 1500 "$w/log"; exit 1; }
 cp "$w/order" build/order.txt

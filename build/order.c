@@ -58,7 +58,7 @@ int main(int argc, char **argv) {
         sprintf(q, "/proc/%d/cmdline", pid); int c = open(q, O_RDONLY); long l = read(c, w, 299); close(c); char *t = strrchr(w, '/'); t = t ? t + 1 : w;
         if (l > 0 && !strcmp(t, "bsys")) t = w + strlen(w) + 1;
         add(pid, t); arm(pid);
-      } else { if (k) drop(pid); if (pid != 1) { ptrace(PTRACE_DETACH, pid, 0, 0); continue; } }
+      } else { if (k) drop(pid); if (pid != 1 && !(name && (!strcmp(name, "/dash") || !strcmp(name, "/bash")))) { ptrace(PTRACE_DETACH, pid, 0, 0); continue; } } /* shells may start bsys once more */
     } else if (event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK || event == PTRACE_EVENT_CLONE) {
       unsigned long child; ptrace(PTRACE_GETEVENTMSG, pid, 0, &child); if (k) add(child, "child");
     } else if (event == PTRACE_EVENT_STOP) { if (k && !strcmp(kinds[*k], "child") && sig == SIGTRAP) arm(pid); }

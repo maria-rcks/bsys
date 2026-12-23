@@ -14,12 +14,13 @@ sed -i '/^@llvm.global_ctors = /d' "$w"/ir/*.ll
 # so blocks are malloc's.
 grep -q '^@__blood_rt_tls = .*{ i64 4294967296, ' "$w"/ir/*-rt.ll || { echo "the runtime's thread state moved; check link.sh" >&2; exit 1; }
 sed -i '/^@__blood_rt_tls = /s/{ i64 4294967296, /{ i64 6979321856, /' "$w"/ir/*-rt.ll
+[ "$(basename "$dir")" != src ] || python3 "$(dirname "$0")/small.py" "$w/ir"
 mkdir "$w/o"
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang -c '"$cflags"' -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
 m=${MUSL:-/usr/lib/x86_64-linux-musl}
 join() { # OUT OBJECTS AND WORDS...
   local to=$1; shift
-  clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,-O2 -Wl,--build-id=none \
+  clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections -Wl,--icf=all -Wl,-O2 -Wl,--build-id=none \
     -Wl,-z,norelro -Wl,-z,noseparate-code "$m/crt1.o" "$m/crti.o" "$@" "$m/libc.a" "$(clang --print-libgcc-file-name)" "$m/crtn.o" -o "$to"
 }
 join "$w/plain" "$w"/o/*.o -Wl,--lto-obj-path="$w/all.o"
