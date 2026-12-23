@@ -32,14 +32,17 @@
 
 Medians, slowest in brackets, interleaved on the same machine.
 
-| | bsys | systemd | runit | s6 | dinit |
-|---|---|---|---|---|---|
-| Kernel start until T3 Code answers, 5 starts | **1.69 s** (1.82) | 2.99 s (3.05) | | | |
-| Kernel start until SSH answers | **0.93 s** (1.02) | 2.09 s (2.19) | | | |
-| Memory of the manager with its log, after the boot | **2.6 MB** | 14.0 MB | | | |
-| 200 small services start, 7 rounds | 54 ms (82) | 230 ms (320) | 31 ms (34) | 33 ms (38) | **22 ms** (29) |
-| 200 small services stop | 55 ms (64) | 532 ms (575) | 6 ms (11) | 25 ms (40) | **5 ms** (11) |
-| Memory of the manager with 200 services | 2.8 MB | 47.5 MB | 18.8 MB | 24.4 MB | **1.1 MB** |
+**As process 1, beside systemd, dinit, runit, s6, OpenRC and busybox:** [docs/inits.md](docs/inits.md) has all rows, also those that bsys loses.
+
+A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, SSH and T3 Code, 5 starts each:
+
+| | bsys | systemd |
+|---|---|---|
+| Kernel start until SSH answers | **1.70 s** (3.61) | 2.86 s (3.16) |
+| Kernel start until T3 Code answers | **3.77 s** (9.06) | 4.65 s (5.11) |
+| Memory of the manager with its log, after the boot | **2.3 MB** | 14.3 MB |
+
+One of the five starts of bsys was slow. In 27 more, three that ran side by side were a second slower than the rest, and the other 24 took 1.54 to 1.89 s. The cause is not known. It may be the rented machine. This machine is slower than the one of the first measurements (0.93 and 2.09 s until SSH).
 
 | Search in 884 MB of log, 5 times | bsys | journalctl | grep | rg |
 |---|---|---|---|---|
@@ -48,9 +51,9 @@ Medians, slowest in brackets, interleaved on the same machine.
 | all lines of a quiet service | **2 ms** (2) | 7 ms (24) | 869 ms (883) | 64 ms (76) |
 | the last 10 lines | 2 ms (3) | 6 ms (8) | **1 ms** (1) | **1 ms** (1) |
 
-**Where others win:** dinit, runit and s6 start and stop 200 services faster, and dinit is smaller. They make no control group and keep no output for each service in this test. About 0.2 ms per service is the kernel making the group and the process. bsys's time also includes `systemd-run`, which gives it a group for the test.
+**Where others win:** busybox and runit need less memory and disk, and busybox starts 200 services about 10 ms sooner. It keeps no output and makes no control groups. dinit and runit start a crashed service again at once, while unit files ask for 100 ms.
 
-**Not measured:** NixOS, a no-change sync (not built), and runit, s6 or dinit as process 1.
+**Not measured:** NixOS and a no-change sync (not built).
 
 ## What is missing
 
