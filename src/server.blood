@@ -105,6 +105,16 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     s.e.sockets_changed = true
     if back && boot { let _ = poke("/proc/self/oom_score_adj", "-900"); s.e.spared = true }
     if back { s.e.log_line(5, "The manager is back, with ${s.e.u.len()} units") } else {
+        let lacks: Vec<str> = []
+        if !exists("/sys/kernel") { lacks.push("/sys (devices are not looked at)") }
+        if s.e.g.root.len() == 0 { lacks.push("control groups (no limits, and a stop reaches only a service's own process)") }
+        if s.e.ino < 0 { lacks.push("inotify (the log looks for new services twice a second)") }
+        if s.e.log < 0 { lacks.push("named pipes (what services print is not kept)") }
+        if lacks.len() > 0 && boot {
+            let line = "This system goes without ${join(lacks, ", ")}."
+            if s.e.log >= 0 { complain("bsys: $line") }
+            s.e.log_line(4, line)
+        }
         let i = s.e.id(first)
         let why = s.e.want_start(i)
         if why.len() > 0 { s.e.log_line(3, why) }
@@ -113,7 +123,8 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
 }
 
 pub fn Engine.log_line(mut e: Engine, prio: u64, text: str) needs { Sys, std.os.Libc } {
-    if e.log < 0 { return }
+    // Where no pipe leads to the log, the console is the only place left.
+    if e.log < 0 { if prio <= 4 && e.f.system { complain("bsys: $text") }; return }
     let line = "\u{1}${prio}bsys 1\u{1f}-\u{1f}$text\n"
     let _ = write(e.log, line)
 }
@@ -225,7 +236,7 @@ fn Server.restore(mut s: Server) -> bool needs { Sys, std.os.Libc, std.sys.Env }
         let i = s.e.id(l[0])
         s.e.ensure(i)
         if s.e.u[i].kind == .Scope && sub == .Dead { let _ = s.e.ids.remove(l[0]); s.e.u[i].name = ""; s.e.r[i].loaded = false; s.e.r[i].slot = k; s.e.slots = k + 1; s.e.gone_scopes.push(i); continue }
-        if s.e.u[i].kind == .Scope { s.e.u[i].load = .Loaded; if sub == .Running { let _ = Sys.c_inotify_add(s.e.ino, cstr("${l[7]}/cgroup.events").view_of(), 2) } }
+        if s.e.u[i].kind == .Scope { s.e.u[i].load = .Loaded; if sub == .Running && s.e.ino >= 0 { let _ = Sys.c_inotify_add(s.e.ino, cstr("${l[7]}/cgroup.events").view_of(), 2) } }
         let n = numbers(l[3])
         let t = numbers(l[4])
         if n.len() < 7 || t.len() < 8 { continue }

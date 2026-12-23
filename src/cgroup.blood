@@ -20,7 +20,9 @@ pub fn Groups.open() -> Groups needs { Sys, std.os.Libc } {
     let .Some(own) = own_group() else { return none }
     let base = before(own, "/init.scope") ?? own
     let root = if base == "/" || base == "" { CG_TOP } else { "$CG_TOP$base" }
-    if root == CG_TOP && own == "/" {
+    // Only the real top group has no type. In a container the top is a group like any other, and one
+    // that shares out processors and memory can't have processes of its own.
+    if root == CG_TOP && own == "/" && !exists("$root/cgroup.type") {
         // Moving a process makes the kernel wait for all processors, about 17 ms, and nobody else
         // can make a group meanwhile. The top group may keep its processes, so that can wait.
         let g = Groups { root: root.clone(), ready: [], unsettled: true }

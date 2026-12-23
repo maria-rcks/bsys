@@ -184,7 +184,7 @@ pub fn Engine.reload(mut e: Engine) needs { Sys, std.os.Libc } {
 
 /// A line in the log about a unit, from the manager itself.
 pub fn Engine.note(mut e: Engine, i: u64, prio: u64, text: str) needs { Sys, std.os.Libc } {
-    if e.log < 0 { return }
+    if e.log < 0 { if prio <= 4 && e.f.system { complain("bsys: ${e.u[i].name}: $text") }; return }
     let line = "\u{1}${prio}bsys 1\u{1f}${e.u[i].name}\u{1f}$text\n"
     let _ = write(e.log, line)
 }
@@ -273,6 +273,24 @@ pub fn Engine.want_start(mut e: Engine, root: u64) -> str needs { Sys, std.os.Li
         for j in e.r[i].req { todo.push((j, next.1)) }
         for j in e.r[i].want { todo.push((j, 1)) }
     }
+    // What is only wanted stays off when something that it can't do without isn't there. This goes on
+    // until nothing changes, because others may need what was left out.
+    let out: Set<u64> = Set.new()
+    loop {
+        let before_ = out.len()
+        for i in set {
+            if out.contains(i) || i == root || e.active(i) == .Active { continue }
+            for j in e.r[i].req {
+                let there = e.u[j].load == .Loaded || e.u[j].kind == .Device || e.u[j].kind == .Slice || e.u[j].kind == .Scope || e.u[j].kind == .Mount && is_mount(e.u[j].where_)
+                if there && !out.contains(j) { continue }
+                e.note(i, 4, "Not started: ${if there { "${e.u[j].name}, which it needs, can't start." } else { e.why_not(j) }}")
+                let _ = out.insert(i)
+                break
+            }
+        }
+        if out.len() == before_ { break }
+    }
+    set.retain { i => !out.contains(i) }
     // A target is reached after everything it asks for, except what says it comes later itself.
     for i in set.clone() {
         if e.u[i].kind != .Target || !e.u[i].default_deps { continue }
@@ -798,7 +816,7 @@ fn Engine.start_facts(e: Engine, i: u64, sub: Sub) -> Start needs { Sys, std.os.
         }
     }
     Start {
-        group: e.r[i].group.clone(), fifo: "${e.run}/log/${e.u[i].name}", run: e.run.clone(), notify: "${e.run}/notify", sockets: move fds, socket_names: move names, vars: move vars
+        group: e.r[i].group.clone(), fifo: if e.log < 0 { "" } else { "${e.run}/log/${e.u[i].name}" }, run: e.run.clone(), notify: "${e.run}/notify", sockets: move fds, socket_names: move names, vars: move vars
         facts_run: e.f.run_dir.clone(), facts_state: e.f.state_dir.clone(), facts_cache: e.f.cache_dir.clone(), facts_log: e.f.log_dir.clone(), facts_conf: e.f.conf_dir.clone(), creds: { let c = "${e.f.run_dir}/credentials/${e.u[i].name}"; if e.u[i].creds_load.len() + e.u[i].creds_set.len() + e.u[i].creds_import.len() > 0 && exists(c) { c } else { "" } }
         report: -1, link: -1, boot: e.f.boot.clone(), one_bin: e.one_bin, spared: e.spared
     }
@@ -1154,7 +1172,7 @@ pub fn Engine.scope(mut e: Engine, args: Vec<str>) -> str needs { Sys, std.os.Li
     for k in 4..args.len() { if poke("${e.r[i].group}/cgroup.procs", args[k]) == 0 { any = true } }
     if !any { group_remove(e.r[i].group); return "None of its processes is there." }
     // Its processes have parents of their own, so the kernel has to say when the last one is gone.
-    let _ = Sys.c_inotify_add(e.ino, cstr("${e.r[i].group}/cgroup.events").view_of(), 2)
+    if e.ino >= 0 { let _ = Sys.c_inotify_add(e.ino, cstr("${e.r[i].group}/cgroup.events").view_of(), 2) }
     e.r[i].result = .Success
     e.r[i].asked_stop = false
     e.r[i].main = -1
@@ -1349,7 +1367,7 @@ pub fn Engine.deadlines(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
                 e.r[i].restarts = e.r[i].restarts + 1
                 e.note(i, 6, "Scheduled restart, counter is at ${e.r[i].restarts}.")
                 let why = e.want_start(i)
-                if why.len() > 0 { e.r[i].result = .Resources; e.fail(i) }
+                if why.len() > 0 { e.note(i, 3, why); e.r[i].result = .Resources; e.fail(i) }
             }
             .Start if e.u[i].kind == .Device => {
                 e.note(i, 4, "It did not appear in time.")

@@ -12,7 +12,9 @@ pub struct Part { file: u64, from: u64, to: u64 }
 pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, std.tasks.Tasks } {
     let system = !has(args, "--user") && (Sys.c_getuid() == 0 || env("BSYS_RUN") is .None)
     let f = facts(system, run_folder(system))
-    let dir = env("BSYS_LOG") ?? "${f.log_dir}/bsys"
+    // Before the disk can be written, and in a start that got stuck there, the log is still in memory.
+    let early = env("BSYS_LOG") is .None && f.system && exists("/run/bsys/early") && !exists("/run/bsys/disk")
+    let dir = if early { "/run/bsys/early" } else { env("BSYS_LOG") ?? "${f.log_dir}/bsys" }
     let w = Want { units: [], idents: [], text: "", nocase: true, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "short", follow: false, utc: false, no_host: false }
     let quiet = false
     let case_said = false
@@ -417,7 +419,7 @@ priv fn show_record(l: [u8], w: Want, host: str, mut out: std.bytes.Bytes) {
 /// Shows new records as they come.
 priv fn follow(dir: str, w: Want, host: str) needs { Sys, std.os.Libc } {
     let ino = Sys.c_inotify(O_CLOEXEC)
-    let _ = Sys.c_inotify_add(ino, cstr(dir).view_of(), 0x102)
+    let blind = ino < 0 || Sys.c_inotify_add(ino, cstr(dir).view_of(), 0x102) < 0
     let files = log_files(dir)
     let name = if files.len() > 0 { files[files.len() - 1].clone() } else { "" }
     let at: u64 = if info("$dir/$name") is .Some(i) { i.size } else { 0 }
@@ -442,6 +444,7 @@ priv fn follow(dir: str, w: Want, host: str) needs { Sys, std.os.Libc } {
         close(fd)
         let now = log_files(dir)
         if now.len() > 0 && now[now.len() - 1] != name { name = now[now.len() - 1].clone(); at = 0; continue() }
+        if blind { sleep_ms(500); continue() }
         if read(ino, mut b.slice_mut(0, 4096)) <= 0 { return }
         continue()
     }

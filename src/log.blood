@@ -29,8 +29,9 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let pipes_dir = args[0].clone()
     let ep = Sys.c_epoll_create(O_CLOEXEC)
     let ino = Sys.c_inotify(O_CLOEXEC | O_NONBLOCK)
-    let _ = Sys.c_inotify_add(ino, cstr(pipes_dir).view_of(), 0x100)
-    watch(ep, ino, 2, 0)
+    // Without news about files, it looks for new pipes twice a second: a full one would stop its service.
+    let blind = ino < 0 || Sys.c_inotify_add(ino, cstr(pipes_dir).view_of(), 0x100) < 0
+    if !blind { watch(ep, ino, 2, 0) }
     let set: [u64; 16] = [0; 16]
     let _ = Sys.c_sigaddset(mut set, 15)
     let _ = Sys.c_sigaddset(mut set, 10)
@@ -70,8 +71,9 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let ending = false
     let sync_at: u64 = 0
     loop {
-        let ms: i32 = if ending { 0 } else if g.dirty { 1000 } else { -1 }
+        let ms: i32 = if ending { 0 } else if blind { 500 } else if g.dirty { 1000 } else { -1 }
         let n = Sys.c_epoll_wait(ep, mut ev, 64, ms)
+        if blind { find_pipes(pipes_dir, ep, mut pipes) }
         let time_ = wall()
         let when = stamp(time_)
         for k in 0..std.num.max(n, 0).to_u64() {
