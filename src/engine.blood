@@ -19,6 +19,8 @@ pub enum Job { Idle, Start, Stop, Restart, Reload }
 
 pub struct Run {
     loaded: bool = false
+    /// The log has what its unit file asks for and bsys doesn't do.
+    lacks_said: bool = false
     sub: Sub = .Dead, result: Result = .Success
     main: i32 = -1, control: i32 = -1, at: u64 = 0
     job: Job = .Idle, began: bool = false, asked_stop: bool = false, skipped: str = ""
@@ -72,6 +74,8 @@ pub struct Engine {
     on_bus: bool, news: Vec<str>
     /// Without named pipes: the way to the log, what is still to be said there, and when a unit was last on the console.
     voice: i32, unsaid: Vec<str>, told: Map<str, u64>
+    /// Slices whose limits are set.
+    sliced: Set<str>
     /// What every new process gets into its environment, by `set-environment`.
     vars: Vec<str>
 }
@@ -180,7 +184,16 @@ pub fn Engine.reload(mut e: Engine) needs { Sys, std.os.Libc } {
     for i in 0..n {
         if !e.r[i].loaded { continue }
         e.r[i].loaded = false
+        let was = limits_word(e.u[i])
+        e.r[i].lacks_said = false
         e.ensure(i)
+        // New limits count at once, for what runs already too.
+        if e.r[i].group.len() > 0 && limits_word(e.u[i]) != was && exists(e.r[i].group) {
+            if e.u[i].kind == .Slice { let p = e.r[i].group.clone(); e.g.ready_for(p, e.u[i]) } else { let p = dir_of(e.r[i].group); e.g.ready_for("$p/x", e.u[i]) }
+            e.limit(i, true)
+        }
+        // Its paths may be others now.
+        if e.u[i].kind == .Path && e.r[i].sub == .Waiting { e.r[i].due = 1 }
     }
 }
 
@@ -456,6 +469,43 @@ pub fn Engine.want_stop(mut e: Engine, root: u64, job: Job) needs { Sys, std.os.
 /// Whether no job is left.
 pub fn Engine.idle(e: Engine) -> bool { for r in e.r { if r.job != .Idle { return false } }; true }
 
+/// Jobs that this one waits for before it can begin.
+fn Engine.waits_for(e: Engine, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if e.r[i].job == .Start {
+        for p in e.r[i].prev { if e.r[p].job != .Idle && p != i { out.push(p) } }
+        for n in e.r[i].next { if (e.r[n].job == .Stop || e.r[n].job == .Restart) && n != i { out.push(n) } }
+    } else if e.r[i].job == .Stop || e.r[i].job == .Restart {
+        for n in e.r[i].next { if (e.r[n].job == .Stop || e.r[n].job == .Restart && !e.r[n].began) && n != i && e.active(n) != .Inactive && e.active(n) != .Failed { out.push(n) } }
+    }
+    out
+}
+
+/// Finds jobs that wait for each other in a circle, and lets one of them go first. A start has its
+/// circles cut before, so this only looks when something waits to stop.
+pub fn Engine.unstick(mut e: Engine) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+    let left: Vec<u64> = []
+    let any = false
+    for i in 0..e.r.len() { if e.r[i].job != .Idle && !e.r[i].began { left.push(i); if e.r[i].job != .Start { any = true } } }
+    if !any || e.queue.len() > 0 { return false }
+    // Whoever waits for nobody in here has a turn that will come. Those who stay are in a circle, or
+    // behind one.
+    loop {
+        let stay: Vec<u64> = []
+        for i in left { for j in e.waits_for(i) { if left.contains(j) { stay.push(i); break } } }
+        if stay.len() == left.len() { break }
+        left = move stay
+    }
+    if left.len() == 0 { return false }
+    // As many steps as there are jobs end inside the circle.
+    let at = left[0]
+    for _ in 0..left.len() { for j in e.waits_for(at) { if left.contains(j) { at = j; break } } }
+    e.note(at, 4, "It waits for others that wait for it, so it goes first.")
+    e.r[at].began = true
+    if e.r[at].job == .Start { e.begin(at) } else if e.active(at) == .Active { e.end(at) } else { e.finish(at, .Done) }
+    true
+}
+
 /// Whatever isn't up yet is in the middle of its own start: nothing else waits for its turn, but
 /// targets that wait for just those.
 pub fn Engine.all_began(e: Engine) -> bool {
@@ -557,6 +607,33 @@ pub fn Engine.finish(mut e: Engine, i: u64, how: JobEnd) needs { Sys, std.os.Lib
 
 // Starting
 
+/// The group of a unit, with its limits, and those of the slices that it lies in.
+fn Engine.make_group(mut e: Engine, i: u64) -> str needs { Sys, std.os.Libc } {
+    let path = e.g.make(e.u[i])
+    if path.len() == 0 { return path }
+    let old = e.g.old
+    let at = e.g.root.clone()
+    for part in slice_path(if e.u[i].slice.len() > 0 { e.u[i].slice } else { "system.slice" }).split("/") {
+        if part.len() == 0 { continue }
+        at = "$at/$part"
+        if !e.sliced.insert(part.clone()) { continue }
+        let j = e.id(part)
+        e.ensure(j)
+        e.g.ready_for(at, e.u[j])
+        e.r[j].group = at.clone()
+        e.limit(j, false)
+    }
+    e.limit_at(i, path, old)
+    e.g.old = old
+    path
+}
+
+fn Engine.limit(mut e: Engine, i: u64, again: bool) needs { Sys, std.os.Libc } { let p = e.r[i].group.clone(); e.limit_at(i, p, again) }
+fn Engine.limit_at(mut e: Engine, i: u64, path: str, again: bool) needs { Sys, std.os.Libc } {
+    let bad = set_limits(path, e.u[i], e.f, again)
+    if bad.len() > 0 { e.note(i, 4, "Not limited as asked, because the kernel didn't take it: ${join(bad, ", ")}") }
+}
+
 /// While a start waits for something, the groups and pipes of services that come next are made.
 /// Nothing in them depends on what is waited for. One at a time, so that news is never kept waiting.
 /// Answers whether there was one to do.
@@ -565,7 +642,7 @@ pub fn Engine.prepare(mut e: Engine) -> bool needs { Sys, std.os.Libc } {
         let i = e.ahead
         e.ahead += 1
         if e.r[i].job != .Start || e.r[i].began || e.u[i].kind != .Service || e.u[i].load != .Loaded || e.r[i].group.len() > 0 || e.u[i].unsafe_.len() > 0 || e.u[i].locks.ip_deny.len() + e.u[i].locks.allow.len() + e.u[i].locks.policy.len() > 0 { continue }
-        e.r[i].group = e.g.make(e.u[i])
+        e.r[i].group = e.make_group(i)
         // Something is left of an earlier life. That is for the start itself to look at.
         if e.g.old { e.r[i].group = ""; continue }
         e.r[i].made = e.r[i].group.len() > 0
@@ -577,6 +654,10 @@ pub fn Engine.prepare(mut e: Engine) -> bool needs { Sys, std.os.Libc } {
 
 fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
     e.r[i].asked_stop = false
+    if e.u[i].not_applied.len() > 0 && !e.r[i].lacks_said {
+        e.r[i].lacks_said = true
+        e.note(i, 5, "bsys doesn't apply: ${join(e.u[i].not_applied, ", ")}")
+    }
     e.r[i].skipped = ""
     if e.failed_check(i) is .Some(c) {
         let text = "${if c.hard { "Assert" } else { "Condition" }}${c.what}=${if c.not { "!" } else { "" }}${c.value}"
@@ -633,7 +714,7 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
                 e.fail(i)
                 return
             }
-            if e.r[i].made { e.r[i].made = false; e.g.old = false } else { e.r[i].group = e.g.make(e.u[i]) }
+            if e.r[i].made { e.r[i].made = false; e.g.old = false } else { e.r[i].group = e.make_group(i) }
             // A group with processes in it already: an earlier life of this unit, or a start that a
             // crash of the manager cut off. Two of them must never run at once.
             if e.g.old && group_busy(e.r[i].group) {
@@ -642,7 +723,7 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
                 for _ in 0..200 { if !group_busy(e.r[i].group) { break }; sleep_ms(1) }
             }
             // Guards add up on a group that was there before, so it is made anew.
-            if e.g.old && (e.u[i].locks.ip_deny.len() > 0 || e.u[i].locks.allow.len() > 0 || e.u[i].locks.policy.len() > 0) { group_remove(e.r[i].group); e.r[i].group = e.g.make(e.u[i]) }
+            if e.g.old && (e.u[i].locks.ip_deny.len() > 0 || e.u[i].locks.allow.len() > 0 || e.u[i].locks.policy.len() > 0) { group_remove(e.r[i].group); e.r[i].group = e.make_group(i) }
             let odd = guard_group(e.r[i].group, e.u[i])
             if odd.len() == 0 { odd = e.lay_credentials(i) }
             if odd.len() > 0 {
@@ -1196,7 +1277,7 @@ pub fn Engine.scope(mut e: Engine, args: Vec<str>) -> str needs { Sys, std.os.Li
     e.u[i].slice = args[1].clone()
     e.u[i].description = args[2].clone()
     e.u[i].tasks_max = number(args[3]) ?? 0
-    e.r[i].group = e.g.make(e.u[i])
+    e.r[i].group = e.make_group(i)
     if e.r[i].group.len() == 0 { return "Control groups can't be made here." }
     let any = false
     for k in 4..args.len() { if poke("${e.r[i].group}/cgroup.procs", args[k]) == 0 { any = true } }

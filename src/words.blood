@@ -119,6 +119,8 @@ pub struct Facts {
     system: bool, uid: u32, gid: u32, user: str, group: str, home: str, shell: str
     run_dir: str, state_dir: str, cache_dir: str, log_dir: str, conf_dir: str
     host: str, machine: str, boot: str, release: str
+    /// What percentages are of: the memory in bytes, and the most tasks this machine can have.
+    ram: u64, tasks: u64
 }
 
 pub fn prefix_of(name: str) -> str {

@@ -67,7 +67,7 @@ pub fn read_props(text: str) -> Vec<Props> {
 
 priv struct Ctl {
     user: bool, all: bool, quiet: bool, plain: bool, no_legend: bool, now: bool, no_block: bool, force: bool, full: bool, value: bool, runtime: bool
-    global: bool, types: Vec<str>, states: Vec<str>, props: Vec<str>, output: str, signal: str, whom: str, lines: u64, root: str, no_reload: bool, words: Vec<str>
+    global: bool, types: Vec<str>, states: Vec<str>, props: Vec<str>, output: str, signal: str, whom: str, lines: u64, root: str, no_reload: bool, words: Vec<str>, wait: bool, dry: bool, when_: str
     system: bool, f: Facts, run: str
 }
 
@@ -76,7 +76,7 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
     let run = run_folder(system)
     let c = Ctl {
         user: !system, all: false, quiet: false, plain: false, no_legend: false, now: false, no_block: false, force: false, full: false, value: false, runtime: false, global: false
-        types: [], states: [], props: [], output: "", signal: "TERM", whom: "all", lines: 10, root: "", no_reload: false, words: [], system, f: facts(system, run), run: run.clone()
+        types: [], states: [], props: [], output: "", signal: "TERM", whom: "all", lines: 10, root: "", no_reload: false, words: [], wait: false, dry: false, when_: "", system, f: facts(system, run), run: run.clone()
     }
     let i: u64 = 0
     let only_words = false
@@ -106,7 +106,17 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
         }
         let v = val ?? ""
         match key {
-            "--user" | "--system" | "--no-pager" | "--no-ask-password" | "--job-mode" | "--no-wall" | "--fail" | "--irreversible" | "--ignore-inhibitors" | "-i" | "--check-inhibitors" | "--timestamp" | "--message" | "--recursive" | "-r" | "--preset-mode" | "--show-types" | "--with-dependencies" | "--wait" | "--no-warn" | "--dry-run" | "--mkdir" | "--firmware-setup" | "--when" | "-T" | "--show-transaction" | "--legend" | "--what" => ()
+            // Nothing of what these ask for happens here in the first place.
+            "--user" | "--system" | "--no-pager" | "--no-ask-password" | "--no-wall" | "--no-warn" | "--ignore-inhibitors" | "-i" => ()
+            "--wait" => c.wait = true
+            "--dry-run" => c.dry = true
+            "--when" => c.when_ = move v
+            "--legend" => c.no_legend = yes_no(v) == .Some(false)
+            // These may say what happens anyway, and nothing else.
+            "--job-mode" if v == "replace" => ()
+            "--preset-mode" if v == "full" => ()
+            "--timestamp" if v == "pretty" => ()
+            "--check-inhibitors" if v == "auto" || v == "no" => ()
             "--all" | "-a" => c.all = true
             "--quiet" | "-q" => c.quiet = true
             "--plain" => c.plain = true
@@ -131,11 +141,24 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
             "--root" => c.root = move v
             "--version" => { say("systemd 257 (bsys)\n"); return 0 }
             "--help" | "-h" => { say("systemctl [OPTIONS...] COMMAND ...\n\nThis is bsys. It answers systemctl's commands: see `man systemctl`.\n"); return 0 }
+            "--job-mode" | "--fail" | "--irreversible" | "--check-inhibitors" | "--timestamp" | "--message" | "--recursive" | "-r" | "--preset-mode" | "--show-types" | "--with-dependencies" | "--mkdir" | "--firmware-setup" | "-T" | "--show-transaction" | "--what" => {
+                complain("systemctl: bsys can't do ${if v.len() > 0 { "$key=$v" } else { key }} yet, so nothing was done")
+                return 1
+            }
             _ => { complain("systemctl: unrecognized option '$key'"); return 1 }
         }
     }
     let verb = if c.words.len() > 0 { c.words[0].clone() } else { "list-units" }
     let names: Vec<str> = if c.words.len() > 0 { c.words.slice(1, c.words.len()) } else { [] }
+    let ends = has(["poweroff", "reboot", "halt", "kexec", "exit"], verb)
+    if ends && names.len() > 0 { complain("Too many arguments."); return 1 }
+    if !ends && c.dry { complain("systemctl: --dry-run only works with commands that end the machine, so nothing was done"); return 1 }
+    if c.when_.len() > 0 && (!ends || verb == "exit") { complain("systemctl: --when only works with poweroff, reboot, halt and kexec, so nothing was done"); return 1 }
+    if c.wait && !has(["start", "restart", "is-system-running"], verb) { complain("systemctl: --wait only works with start and restart, so nothing was done"); return 1 }
+    if c.wait && c.no_block { complain("systemctl: --wait and --no-block don't go together"); return 1 }
+    if c.wait && verb == "is-system-running" { complain("systemctl: bsys can't do --wait with is-system-running yet"); return 1 }
+    if ends && c.dry { return 0 }
+    if c.when_.len() > 0 { return plan_end(c.run, verb, c.when_) }
     match verb {
         "start" | "stop" | "restart" | "reload" | "try-restart" | "condrestart" | "reload-or-restart" | "try-reload-or-restart" | "force-reload" => c.change(if verb == "force-reload" { "reload-or-restart" } else { verb }, names)
         "is-active" => c.is_state(names, ["active", "reloading"])
@@ -233,7 +256,45 @@ fn Ctl.change(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc
         }
     }
     if a.code == 4 { complain("Failed to $word ${args[0]}: Access denied"); return 4 }
+    if c.wait && code == 0 { return c.wait_for(args) }
     code
+}
+
+/// Waits until all of them have ended by themselves. 1 when one of them failed.
+fn Ctl.wait_for(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
+    loop {
+        // The manager may be away for a moment.
+        let all = c.fetch(names) ?? []
+        let busy = all.len() == 0
+        let bad = false
+        for p in all {
+            let s = p.get("ActiveState")
+            if s == "failed" || p.get("Result") != "success" && p.get("Result").len() > 0 { bad = true }
+            if s != "inactive" && s != "failed" { busy = true }
+        }
+        if !busy { return if bad { 1 } else { 0 } }
+        sleep_ms(50)
+    }
+}
+
+/// `--when=TIME`: plans the end of the machine, or shows or cancels the plan. The manager keeps it.
+fn plan_end(run: str, how: str, when_: str) -> u8 needs { Sys, std.os.Libc } {
+    if when_ == "cancel" || when_ == "" {
+        let .Some(a) = ask(run, "later", ["cancel"]) else { return no_manager() }
+        if a.text.len() > 0 { complain(a.text.trim_end()) }
+        return a.code
+    }
+    if when_ == "show" {
+        let .Some(a) = ask(run, "later", []) else { return no_manager() }
+        say(if a.text.len() == 0 { "No shutdown is planned.\n" } else { a.text })
+        return a.code
+    }
+    let now = wall()
+    let at: Option<u64> = if after(when_, "+") is .Some(t) { if span(t, 60 * SEC) is .Some(d) && d < 366 * 86400 * SEC { .Some(now + d) } else { .None } } else if read_calendar(when_) is .Some(k) { k.next(now) } else { .None }
+    let .Some(time_) = at else { complain("'$when_' is no time that bsys knows, so nothing was done. Use now, +10min or 23:30"); return 1 }
+    let .Some(a) = ask(run, "later", [how.clone(), "$time_"]) else { return no_manager() }
+    if a.text.len() > 0 { complain(a.text.trim_end()) }
+    a.code
 }
 
 fn Ctl.fetch(c: Ctl, names: Vec<str>) -> Option<Vec<Props>> needs { Sys, std.os.Libc } {
@@ -733,15 +794,29 @@ pub fn turn_off(me: str, args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys
     let how = me.clone()
     if me == "runlevel" { say("N 5\n"); return 0 }
     let force = has(args, "-f") || has(args, "--force")
-    if me == "telinit" { how = match if args.len() > 0 { args[0].clone() } else { "" } { "0" => "poweroff", "6" => "reboot", "q" | "Q" | "u" | "U" => "daemon-reload", _ => { complain("telinit: only 0, 6 and q mean something here"); return 1 } } }
-    if me == "shutdown" {
-        how = if has(args, "-r") { "reboot" } else if has(args, "-H") { "halt" } else { "poweroff" }
-        if has(args, "-c") || has(args, "-k") { return 0 }
+    if me == "telinit" { how = match if args.len() > 0 { args[0].clone() } else { "" } { "0" => "poweroff", "6" => "reboot", "q" | "Q" | "u" | "U" => "daemon-reload", _ => { complain("telinit: only 0, 6 and q mean something to bsys"); return 1 } } }
+    let shut = me == "shutdown"
+    let known: Vec<str> = if me == "telinit" { args.clone() } else if shut { ["-r", "--reboot", "-H", "--halt", "-h", "-P", "--poweroff", "-c", "-k", "--no-wall", "--show"] } else { ["-f", "--force", "-p", "--poweroff", "--halt", "--reboot", "-w", "--wtmp-only", "-d", "--no-wtmp", "-n", "--no-sync", "--no-wall"] }
+    if has(args, "--help") { say("$me [OPTIONS...]${if shut { " [TIME] [MESSAGE...]" } else { "" }}\n\nThis is bsys. It knows ${join(known, ", ")}: see `man $me`.\n"); return 0 }
+    // A word it doesn't know must not end the machine.
+    for w in args { if w.starts_with("-") && !has(known, w) || !w.starts_with("-") && !shut && me != "telinit" { complain("$me: bsys doesn't know '$w', so nothing was done"); return 1 } }
+    if has(args, "-w") || has(args, "--wtmp-only") { return 0 }
+    if shut {
+        how = if has(args, "-r") || has(args, "--reboot") { "reboot" } else if has(args, "-H") || has(args, "--halt") { "halt" } else { "poweroff" }
+        if has(args, "-k") { complain("shutdown: bsys sends no messages to those who are logged in, so nothing was done"); return 1 }
+        if has(args, "-c") { return plan_end(run_folder(true), how, "cancel") }
+        if has(args, "--show") { return plan_end(run_folder(true), how, "show") }
         let when_ = ""
         for a in args { if !a.starts_with("-") { when_ = a.clone(); break } }
-        let min = if when_ == "now" || when_ == "+0" { 0 } else if when_.len() == 0 { 1 } else { number(after(when_, "+") ?? when_) ?? { complain("shutdown: '$when_' is no time it knows; use now or +minutes"); return 1 } }
-        if min > 0 { say("Shutdown in $min min.\n"); sleep_ms(min * 60000) }
+        if when_ != "now" && when_ != "+0" {
+            // Minutes, with or without a plus, or a time of day. Without a word, one minute.
+            let t = if when_.len() == 0 { "+1" } else if number(when_) is .Some(_) { "+$when_" } else { when_ }
+            let code = plan_end(run_folder(true), how, t)
+            if code == 0 { let _ = plan_end(run_folder(true), how, "show"); say("Use 'shutdown -c' to cancel.\n") }
+            return code
+        }
     }
+    if !shut && has(args, "--reboot") { how = "reboot" }
     if has(args, "--halt") { how = "halt" }
     if has(args, "-p") || has(args, "--poweroff") { how = "poweroff" }
     if force && Sys.c_getuid() == 0 { last_steps(how); return 1 }

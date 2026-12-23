@@ -92,7 +92,7 @@ pub fn slice_path(slice: str) -> str {
     out
 }
 
-/// Makes the group of a unit and sets its limits. Answers its path, or "" without groups.
+/// Makes the group of a unit. Its limits come after. Answers its path, or "" without groups.
 pub fn Groups.make(mut g: Groups, u: Unit) -> str needs { Sys, std.os.Libc } {
     if g.root.len() == 0 { return "" }
     let at = g.root.clone()
@@ -107,34 +107,69 @@ pub fn Groups.make(mut g: Groups, u: Unit) -> str needs { Sys, std.os.Libc } {
     }
     // Only from the top to here: others beside it don't need them.
     if u.cpu_weight > 0 || u.cpu_quota > 0 || u.delegate { g.add(at, "cpu") }
-    if u.io_weight > 0 || u.delegate { g.add(at, "io") }
+    if u.io_weight > 0 || u.io_max.len() > 0 || u.delegate { g.add(at, "io") }
+    if u.cpus.len() + u.nodes.len() > 0 { g.add(at, "cpuset") }
     let path = "$at/${u.name}"
     let r = mkdir(path, 493)
     if r != 0 && r != 0 - EEXIST { return "" }
     g.old = r != 0
-    set_limits(path, u)
     path
 }
 
-pub fn set_limits(path: str, u: Unit) needs { Sys, std.os.Libc } {
-    cap(path, "memory.max", u.memory_max)
-    cap(path, "memory.high", u.memory_high)
-    cap(path, "memory.swap.max", u.swap_max)
-    if u.memory_low > 0 { cap(path, "memory.low", u.memory_low) }
-    if u.memory_min > 0 { cap(path, "memory.min", u.memory_min) }
+/// Hands down what a slice's own limits need. `path` is the slice's group.
+pub fn Groups.ready_for(mut g: Groups, path: str, u: Unit) needs { Sys, std.os.Libc } {
+    let up = dir_of(path)
+    if u.cpu_weight > 0 || u.cpu_quota > 0 { g.add(up, "cpu") }
+    if u.io_weight > 0 || u.io_max.len() > 0 { g.add(up, "io") }
+    if u.cpus.len() + u.nodes.len() > 0 { g.add(up, "cpuset") }
+}
+
+/// Everything a unit file says about limits, to see whether it changed.
+pub fn limits_word(u: Unit) -> str {
+    let t = "${u.memory_max} ${u.memory_high} ${u.swap_max} ${u.memory_low} ${u.memory_min} ${u.tasks_max} ${u.cpu_weight} ${u.cpu_quota} ${u.io_weight} ${u.cpus} ${u.nodes}"
+    for x in u.io_max { t.push(" ${x.0} ${x.1} ${x.2}") }
+    t
+}
+
+/// How many processes and threads a unit may have. Without a word of its own that is a part of what
+/// the machine can have, so that no service can use up all of them. Slices only have what they say.
+pub fn tasks_of(u: Unit, f: Facts) -> u64 { if u.tasks_max > 0 { u.tasks_max } else if u.kind == .Slice { std.u64.MAX } else { f.tasks / 100 * 15 + f.tasks % 100 * 15 / 100 } }
+
+/// Sets the limits of a group, and with `again` also takes back those that are no more. Answers the
+/// settings that the kernel didn't take.
+pub fn set_limits(path: str, u: Unit, f: Facts, again: bool) -> Vec<str> needs { Sys, std.os.Libc } {
+    let bad: Vec<str> = []
+    for x in [("MemoryMax", "memory.max", u.memory_max), ("MemoryHigh", "memory.high", u.memory_high), ("MemorySwapMax", "memory.swap.max", u.swap_max)] {
+        if x.2 != std.u64.MAX { if poke("$path/${x.1}", "${x.2}") != 0 { bad.push(x.0.clone()) } } else if again { let _ = poke("$path/${x.1}", "max") }
+    }
+    for x in [("MemoryLow", "memory.low", u.memory_low), ("MemoryMin", "memory.min", u.memory_min)] {
+        if (x.2 > 0 || again) && poke("$path/${x.1}", if x.2 == std.u64.MAX { "max" } else { "${x.2}" }) != 0 && x.2 > 0 { bad.push(x.0.clone()) }
+    }
     if u.oom_group { let _ = poke("$path/memory.oom.group", "1") }
-    if u.tasks_max > 0 { cap(path, "pids.max", u.tasks_max) }
-    if u.cpu_weight > 0 { let _ = poke("$path/cpu.weight", "${u.cpu_weight}") }
-    if u.io_weight > 0 { let _ = poke("$path/io.weight", "default ${u.io_weight}") }
+    let tasks = tasks_of(u, f)
+    if (tasks != std.u64.MAX || again) && poke("$path/pids.max", if tasks == std.u64.MAX { "max" } else { "$tasks" }) != 0 && u.tasks_max > 0 { bad.push("TasksMax") }
+    if u.cpu_weight > 0 { if poke("$path/cpu.weight", "${u.cpu_weight}") != 0 { bad.push("CPUWeight") } } else if again { let _ = poke("$path/cpu.weight", "100") }
+    if u.io_weight > 0 { if poke("$path/io.weight", "default ${u.io_weight}") != 0 { bad.push("IOWeight") } } else if again { let _ = poke("$path/io.weight", "default 100") }
     // Hundredths of a percent of one processor, out of a tenth of a second.
-    if u.cpu_quota > 0 { let _ = poke("$path/cpu.max", "${std.num.max(u.cpu_quota * 10, 1000)} 100000") }
+    if u.cpu_quota > 0 { if poke("$path/cpu.max", "${std.num.max(u.cpu_quota * 10, 1000)} 100000") != 0 { bad.push("CPUQuota") } } else if again { let _ = poke("$path/cpu.max", "max 100000") }
+    if u.cpus.len() > 0 { if poke("$path/cpuset.cpus", u.cpus) != 0 { bad.push("AllowedCPUs") } } else if again { let _ = poke("$path/cpuset.cpus", "\n") }
+    if u.nodes.len() > 0 { if poke("$path/cpuset.mems", u.nodes) != 0 { bad.push("AllowedMemoryNodes") } } else if again { let _ = poke("$path/cpuset.mems", "\n") }
+    for x in u.io_max {
+        let disk = disk_of(x.0)
+        if disk.len() == 0 || poke("$path/io.max", "$disk ${x.1}=${if x.2 == std.u64.MAX { "max" } else { "${x.2}" }}") != 0 { bad.push("a limit for ${x.0}") }
+    }
+    bad
 }
 
-priv fn cap(path: str, file: str, v: u64) needs { Sys, std.os.Libc } {
-    if v != std.u64.MAX { let _ = poke("$path/$file", "$v") }
+/// The number of the whole disk that a device is or that a file lies on, as `8:0`.
+priv fn disk_of(path: str) -> str needs { Sys, std.os.Libc } {
+    let id = ""
+    if path.starts_with("/dev/") { id = (read_text("/sys/class/block/${base_of(real_under("", path))}/dev") ?? "").trim().clone() }
+    if id.len() == 0 { let .Some(i) = info(path) else { return "" }; id = "${i.dev >> 8 & 0xfff}:${i.dev & 0xff | i.dev >> 12 & 0xfff00}" }
+    if exists("/sys/dev/block/$id/partition") { id = (read_text("/sys/dev/block/$id/../dev") ?? "").trim().clone() }
+    if exists("/sys/dev/block/$id") { id } else { "" }
 }
 
-/// Whether any process is left in the group or below it.
 pub fn group_busy(path: str) -> bool needs { Sys, std.os.Libc } {
     if path.len() == 0 { return false }
     let .Some(t) = read_text("$path/cgroup.events") else { return false }

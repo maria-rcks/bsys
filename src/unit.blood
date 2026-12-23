@@ -71,6 +71,8 @@ pub struct Unit {
     no_new_rights: bool = false, caps_bound: Option<u64> = .None, caps_ambient: u64 = 0
     private_tmp: bool = false, protect_system: str = "", protect_home: str = "", read_only: Vec<str> = [], read_write: Vec<str> = [], hidden: Vec<str> = []
     // Shares of the machine
+    /// Processors and memory nodes it may use, and for a disk or a file on it: rbps, wbps, riops or wiops, and how much.
+    cpus: str = "", nodes: str = "", io_max: Vec<(str, str, u64)> = []
     slice: str = "", memory_max: u64 = 18446744073709551615, memory_high: u64 = 18446744073709551615, memory_low: u64 = 0, memory_min: u64 = 0
     swap_max: u64 = 18446744073709551615, cpu_quota: u64 = 0, cpu_weight: u64 = 0, io_weight: u64 = 0, tasks_max: u64 = 0, oom_group: bool = false, delegate: bool = false
     // Socket
@@ -310,7 +312,8 @@ priv fn words(mut to: Vec<str>, value: str, name: str, f: Facts) {
 
 priv fn flag(mut to: bool, value: str) { if yes_no(value) is .Some(b) { to = b } }
 priv fn time(mut to: u64, value: str) { if span(value, SEC) is .Some(t) { to = t } }
-priv fn amount(mut to: u64, value: str, whole: u64) { if size(value, whole) is .Some(t) { to = t } }
+/// Bytes, or a share of the memory in whole pages.
+priv fn amount(mut to: u64, value: str, whole: u64) { if size(value, whole) is .Some(t) { to = if value.trim().ends_with("%") { t / 4096 * 4096 } else { t } } }
 
 priv fn commands(mut to: Vec<Command>, value: str, u_name: str, fragment: str, f: Facts) -> bool {
     if value.len() == 0 { to.clear(); return true }
@@ -437,9 +440,9 @@ priv fn apply(mut u: Unit, s: Setting, f: Facts) {
             "DefaultInstance" => u.default_instance = move v
             _ => u.not_applied.push(s.key.clone())
         }
-        "Service" => if !service_setting(mut u, s.key, v, n, f) && !program_setting(mut u, s.key, v, n, f) && !lock_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v) { left_out(mut u, s.key, v) }
-        "Socket" => if !socket_setting(mut u, s.key, v, n, f) && !program_setting(mut u, s.key, v, n, f) && !lock_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v) { left_out(mut u, s.key, v) }
-        "Slice" | "Scope" => if !share_setting(mut u, s.key, v) { u.not_applied.push(s.key.clone()) }
+        "Service" => if !service_setting(mut u, s.key, v, n, f) && !program_setting(mut u, s.key, v, n, f) && !lock_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v, f) { left_out(mut u, s.key, v) }
+        "Socket" => if !socket_setting(mut u, s.key, v, n, f) && !program_setting(mut u, s.key, v, n, f) && !lock_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v, f) { left_out(mut u, s.key, v) }
+        "Slice" | "Scope" => if !share_setting(mut u, s.key, v, f) { u.not_applied.push(s.key.clone()) }
         "Timer" => timer_setting(mut u, s.key, v, n, f)
         "Path" => path_setting(mut u, s.key, v, n, f)
         "Mount" | "Swap" => match s.key {
@@ -450,7 +453,7 @@ priv fn apply(mut u: Unit, s: Setting, f: Facts) {
             "TimeoutSec" => time(mut u.start_timeout, v)
             "Priority" => u.options = if u.options.len() > 0 { "${u.options},pri=$v" } else { "pri=$v" }
             "DirectoryMode" | "SloppyOptions" | "LazyUnmount" | "ForceUnmount" | "ReadWriteOnly" => ()
-            _ => if !program_setting(mut u, s.key, v, n, f) && !lock_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v) { left_out(mut u, s.key, v) }
+            _ => if !program_setting(mut u, s.key, v, n, f) && !lock_setting(mut u, s.key, v, n, f) && !share_setting(mut u, s.key, v, f) { left_out(mut u, s.key, v) }
         }
         _ => u.not_applied.push("[${s.section}] ${s.key}")
     }
@@ -710,19 +713,36 @@ priv fn limit_value(what: i32, v: str) -> Option<u64> {
     size(v, 0)
 }
 
+priv fn thousands(s: str) -> Option<u64> {
+    let step: u64 = if s.ends_with("K") { 1000 } else if s.ends_with("M") { 1_000_000 } else if s.ends_with("G") { 1_000_000_000 } else if s.ends_with("T") { 1_000_000_000_000 } else { 1 }
+    let n = number(if step > 1 { s[0..s.len() - 1].clone() } else { s }) ?? return .None
+    if n > std.u64.MAX / step { .None } else { .Some(n * step) }
+}
+
 /// The share of the machine a unit may use.
-priv fn share_setting(mut u: Unit, key: str, v: str) -> bool {
+priv fn share_setting(mut u: Unit, key: str, v: str, f: Facts) -> bool {
     match key {
         "Slice" => u.slice = v.clone()
-        "MemoryMax" | "MemoryLimit" => amount(mut u.memory_max, v, 0)
-        "MemoryHigh" => amount(mut u.memory_high, v, 0)
-        "MemoryLow" => amount(mut u.memory_low, v, 0)
-        "MemoryMin" => amount(mut u.memory_min, v, 0)
-        "MemorySwapMax" => amount(mut u.swap_max, v, 0)
+        "MemoryMax" | "MemoryLimit" => amount(mut u.memory_max, v, f.ram)
+        "MemoryHigh" => amount(mut u.memory_high, v, f.ram)
+        "MemoryLow" => amount(mut u.memory_low, v, f.ram)
+        "MemoryMin" => amount(mut u.memory_min, v, f.ram)
+        "MemorySwapMax" => amount(mut u.swap_max, v, f.ram)
         "CPUQuota" => u.cpu_quota = if v.len() == 0 { 0 } else { percent(v) ?? u.cpu_quota }
         "CPUWeight" => u.cpu_weight = if v == "idle" { 1 } else { number(v) ?? u.cpu_weight }
         "IOWeight" => u.io_weight = number(v) ?? u.io_weight
-        "TasksMax" => u.tasks_max = if v.ends_with("%") { 0 } else { size(v, 0) ?? u.tasks_max }
+        "TasksMax" => u.tasks_max = size(v, f.tasks) ?? u.tasks_max
+        "AllowedCPUs" => u.cpus = join(fields(v.replace(",", " ")), ",")
+        "AllowedMemoryNodes" => u.nodes = join(fields(v.replace(",", " ")), ",")
+        "IOReadBandwidthMax" | "IOWriteBandwidthMax" | "IOReadIOPSMax" | "IOWriteIOPSMax" => {
+            let word = match key { "IOReadBandwidthMax" => "rbps", "IOWriteBandwidthMax" => "wbps", "IOReadIOPSMax" => "riops", _ => "wiops" }
+            if v.len() == 0 { u.io_max.retain { x => x.1 != word }; return true }
+            let w = split_words(v, false, false) ?? return false
+            if w.len() != 2 { return false }
+            // Here K, M and G are thousands.
+            let n = if w[1] == "infinity" { std.u64.MAX } else { thousands(w[1]) ?? return false }
+            u.io_max.push((w[0].clone(), word, n))
+        }
         "OOMPolicy" => u.oom_group = v == "kill"
         "Delegate" => u.delegate = v.len() > 0 && (yes_no(v) ?? true)
         "CPUAccounting" | "MemoryAccounting" | "IOAccounting" | "TasksAccounting" | "BlockIOAccounting" | "IPAccounting" => ()
@@ -947,7 +967,7 @@ priv fn finish(mut u: Unit, f: Facts) {
 }
 
 test "a service file becomes a unit" {
-    let f = Facts { system: true, uid: 0, gid: 0, user: "root", group: "root", home: "/root", shell: "/bin/sh", run_dir: "/run", state_dir: "/var/lib", cache_dir: "/var/cache", log_dir: "/var/log", conf_dir: "/etc", host: "box", machine: "m", boot: "b", release: "r" }
+    let f = Facts { system: true, uid: 0, gid: 0, user: "root", group: "root", home: "/root", shell: "/bin/sh", run_dir: "/run", state_dir: "/var/lib", cache_dir: "/var/cache", log_dir: "/var/log", conf_dir: "/etc", host: "box", machine: "m", boot: "b", release: "r", ram: 8 << 30, tasks: 20000 }
     let sets: Vec<Setting> = []
     let odd: Vec<str> = []
     parse_settings("[Unit]\nDescription=x %i\nAfter=network.target\nConditionPathExists=!/etc/no\n[Service]\nType=notify\nExecStart=-/usr/sbin/x -D $$OPT 'a b' %n\nExecStart=\nExecStart=@/bin/y z\nRestart=on-failure\nMemoryMax=1G\nCPUQuota=150%\nLimitNOFILE=1024:4096\nRuntimeDirectory=x\nRuntimeDirectoryMode=0700\nCapabilityBoundingSet=CAP_KILL CAP_CHOWN\nSystemCallFilter=@system-service\n", mut sets, mut odd)

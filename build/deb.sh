@@ -32,6 +32,7 @@ for kind in system user; do
     esac
   done < units/$kind
 done
+install -m 644 LICENSE THIRD-PARTY.md licenses/LGPL-2.1.txt "$r/usr/share/doc/bsys/"
 mkdir -p "$r/usr/lib/modprobe.d"; printf '# These drivers would each make an interface that nobody asked for.\noptions dummy numdummies=0\noptions bonding max_bonds=0\noptions ifb numifbs=0\n' > "$r/usr/lib/modprobe.d/bsys.conf"
 cp units/tmpfiles "$r/usr/lib/tmpfiles.d/bsys.conf"; cp units/sysusers "$r/usr/lib/sysusers.d/bsys.conf"
 for n in systemd1 login1 hostname1 timedate1 locale1; do

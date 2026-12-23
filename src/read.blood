@@ -2,7 +2,9 @@
 namespace bsys
 
 priv struct Want {
-    units: Vec<str>, idents: Vec<str>, text: str, nocase: bool, prio: u8, since: u64, until: u64, boot: str, lines: u64, limited: bool, reverse: bool, out: str, follow: bool, utc: bool, no_host: bool
+    units: Vec<str>, idents: Vec<str>, text: str, nocase: bool, prio: u8, since: u64, until: u64, boot: str, lines: u64, limited: bool, reverse: bool, out: str, follow: bool, utc: bool, no_host: bool,
+    /// A pattern that isn't just a word. `text` is then what every match has in it, or nothing.
+    rx: Option<Pattern>
 }
 
 /// One place where records lie.
@@ -15,7 +17,7 @@ pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, s
     // Before the disk can be written, and in a start that got stuck there, the log is still in memory.
     let early = env("BSYS_LOG") is .None && f.system && exists("/run/bsys/early") && !exists("/run/bsys/disk")
     let dir = if early { "/run/bsys/early" } else { env("BSYS_LOG") ?? "${f.log_dir}/bsys" }
-    let w = Want { units: [], idents: [], text: "", nocase: true, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "short", follow: false, utc: false, no_host: false }
+    let w = Want { units: [], idents: [], text: "", nocase: true, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "short", follow: false, utc: false, no_host: false, rx: .None }
     let quiet = false
     let case_said = false
     let i: u64 = 0
@@ -83,6 +85,12 @@ pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, s
             }
         }
     }
+    if is_pattern(w.text) {
+        let p = w.text.clone()
+        w.rx = read_pattern(p, w.nocase)
+        if w.rx is .None { complain("journalctl: bsys can't read the pattern '$p'"); return 1 }
+        w.text = sure_part(p)
+    }
     if w.nocase { w.text = lower(w.text) }
     let host = f.host.clone()
     let files = log_files(dir)
@@ -147,7 +155,7 @@ pub fn moment(v: str) -> Option<u64> needs { Sys } {
 priv struct Mark { at: Part, id: str }
 
 priv fn marks(dir: str, files: Vec<str>) -> Vec<Mark> needs { Sys, std.os.Libc } {
-    let w = Want { units: ["-"], idents: ["boot"], text: "", nocase: false, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "", follow: false, utc: false, no_host: false }
+    let w = Want { units: ["-"], idents: ["boot"], text: "", nocase: false, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "", follow: false, utc: false, no_host: false, rx: .None }
     let out: Vec<Mark> = []
     for k in 0..files.len() {
         let fd = open("$dir/${files[k]}", O_RDONLY, 0)
@@ -242,8 +250,89 @@ priv fn fits(l: [u8], w: Want) -> Option<u64> {
         if t < w.since || t > w.until { return .None }
     }
     if w.text.len() > 0 && !contains(l[c + 2..], w.text, w.nocase) { return .None }
+    if w.rx is .Some(m) && !m.hits(l[c + 2..]) { return .None }
     if w.units.len() == 0 && std.bytes.eq(l[30..u], b"-") && l[u + 1..].starts_with(b"boot[0]") { return .None }
     .Some(c + 2)
+}
+
+/// Whether it means more than its own letters.
+priv fn is_pattern(p: str) -> bool { for c in std.bytes.of_str(p) { if is_one_of(c, "\\^$.[]|()?*+{}") { return true } }; false }
+
+priv fn is_one_of(c: u8, set: str) -> bool { let b: [u8] = set; std.bytes.find_byte(b, 0, b.len(), c) < b.len() }
+
+/// The longest piece of plain text that stands in every match of a pattern, or "" when that isn't
+/// sure. The search finds it many bytes at a time, and the pattern itself decides at each place.
+priv fn sure_part(p: str) -> str {
+    let b: [u8] = p
+    let best = std.bytes.Bytes.new()
+    let run = std.bytes.Bytes.new()
+    let keep = false
+    let i: u64 = 0
+    while i <= b.len() {
+        let c: u8 = if i < b.len() { b[i] } else { 0 }
+        let plain = i < b.len() && c >= ' ' && c < 127
+        let step: u64 = 1
+        match c {
+            // Either side of it may be the one that is there.
+            '|' => return ""
+            '(' => {
+                // `(?i)` and the like change what follows.
+                if i + 2 < b.len() && b[i + 1] == '?' && b[i + 2] != ':' && b[i + 2] != '=' && b[i + 2] != '!' && b[i + 2] != '<' && b[i + 2] != 'P' { return "" }
+                let deep: u64 = 0
+                let k = i
+                while k < b.len() {
+                    if b[k] == '\\' { k += 2; continue }
+                    if b[k] == '[' { k = after_class(b, k); continue }
+                    if b[k] == '(' { deep += 1 }
+                    if b[k] == ')' { deep -= 1; if deep == 0 { break } }
+                    k += 1
+                }
+                step = k - i + 1
+                plain = false
+            }
+            '[' => { step = after_class(b, i) - i; plain = false }
+            '\\' => {
+                step = 2
+                plain = false
+                if i + 1 >= b.len() { return "" }
+                c = b[i + 1]
+                let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+                if letter && !is_one_of(c, "dDwWsSbBAzZhHvVRnrtfe") { return "" }
+                plain = !letter && c < 127
+            }
+            '.' | '^' | '$' | ')' | ']' | '}' | '+' => plain = false
+            // What stands before it may be missing.
+            '*' | '?' | '{' => {
+                plain = false
+                if run.len() > 0 { run.truncate(run.len() - 1) }
+                if c == '{' { while i + step < b.len() && b[i + step - 1] != '}' { step += 1 } }
+            }
+            _ => ()
+        }
+        if plain { run.push_byte(c) } else { if run.len() > best.len() { best = run.clone() }; run.clear() }
+        i += step
+    }
+    std.text.from_utf8_lossy(best)
+}
+
+/// The place after `[...]`.
+priv fn after_class(b: [u8], at: u64) -> u64 {
+    let k = at + 1
+    if k < b.len() && b[k] == '^' { k += 1 }
+    if k < b.len() && b[k] == ']' { k += 1 }
+    while k < b.len() && b[k] != ']' {
+        if b[k] == '\\' { k += 2; continue }
+        if b[k] == '[' && k + 1 < b.len() && (b[k + 1] == ':' || b[k + 1] == '.' || b[k + 1] == '=') { let q = b[k + 1]; k += 2; while k + 1 < b.len() && !(b[k] == q && b[k + 1] == ']') { k += 1 }; k += 2; continue }
+        k += 1
+    }
+    k + 1
+}
+
+test "what every match of a pattern has in it" {
+    assert sure_part("needle-[0-9a-f]{4}") == "needle-" && sure_part("a|b") == "" && sure_part("colou?r") == "colo" && sure_part("ab*cde") == "cde"
+    assert sure_part("(foo|bar)baz") == "baz" && sure_part("(?i)abc") == "" && sure_part("a\\.b[x\\]y]zz") == "a.b" && sure_part("^GET /x") == "GET /x"
+    assert sure_part("\\x41bc") == "" && sure_part("x{2,3}yz") == "yz" && sure_part("[[:alpha:]]+ok") == "ok" && sure_part("") == "" && sure_part("a+") == "a"
+    assert is_pattern("a.b") && !is_pattern("needle-7f3a") && !is_pattern("GET /a")
 }
 
 /// The first place at or after `from` where `n` stands, with letters of either size, or `to`.

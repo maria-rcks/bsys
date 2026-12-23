@@ -1,0 +1,366 @@
+/// Patterns for `journalctl -g`: does a line match? In the way of Perl, as journalctl has them, but
+/// only what this question needs. It follows all possibilities at once, byte by byte, so the time
+/// grows with the line and never explodes. What it doesn't know it refuses.
+namespace bsys
+
+/// One step: 1 a byte of a set, 2 go on at both places, 3 go on elsewhere, 4 the start, 5 the end,
+/// 6 the edge of a word, 7 no edge, 8 what follows must match, 9 must not, 10 done. Places are counted
+/// from the step itself, so that a piece can be copied.
+@derive(Copy)
+priv struct Step { kind: u8, a: i64, b: i64, set: [u64; 4] }
+
+pub struct Pattern { ops: Vec<Step>, first: [u64; 4] }
+
+priv struct PatternReader { b: std.bytes.Bytes, at: u64, fold: bool, deep: u64, bad: bool }
+
+priv const NO_BYTES: [u64; 4] = [0, 0, 0, 0]
+
+priv fn step(kind: u8, a: i64, b: i64) -> Step { Step { kind, a, b, set: NO_BYTES } }
+priv fn add_byte(mut s: [u64; 4], c: u8) { let k = c.to_u64(); s[k / 64] = s[k / 64] | 1 << k % 64 }
+priv fn in_set(s: [u64; 4], c: u8) -> bool { let k = c.to_u64(); s[k / 64] >> k % 64 & 1 == 1 }
+priv fn add_bytes(mut s: [u64; 4], a: u64, b: u64) { for c in a..b + 1 { add_byte(mut s, c.to_u8()) } }
+priv fn one_byte(s: [u64; 4]) -> Vec<Step> { [Step { kind: 1, a: 0, b: 0, set: s }] }
+priv fn in_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+
+/// Reads a pattern. None when something in it isn't known here.
+pub fn read_pattern(text: str, nocase: bool) -> Option<Pattern> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let r = PatternReader { b: move b, at: 0, fold: nocase, deep: 0, bad: false }
+    let ops = r.either()
+    if r.bad || r.at < r.b.len() || ops.len() > 5000 { return .None }
+    ops.push(step(10, 0, 0))
+    let p = Pattern { ops: move ops, first: NO_BYTES }
+    p.first = p.starts()
+    .Some(p)
+}
+
+fn PatternReader.see(r: PatternReader, ahead: u64) -> u8 { if r.at + ahead < r.b.len() { r.b.byte(r.at + ahead) } else { 0 } }
+
+/// `this|that`
+fn PatternReader.either(mut r: PatternReader) -> Vec<Step> {
+    let left = r.row()
+    while !r.bad && r.at < r.b.len() && r.see(0) == '|' {
+        r.at += 1
+        let right = r.row()
+        let out: Vec<Step> = [step(2, 1, left.len().to_i64() + 2)]
+        out.append_copy(left)
+        out.push(step(3, right.len().to_i64() + 1, 0))
+        out.append_copy(right)
+        left = move out
+        if left.len() > 5000 { r.bad = true }
+    }
+    left
+}
+
+/// Pieces after each other, each with how often it may come.
+fn PatternReader.row(mut r: PatternReader) -> Vec<Step> {
+    let out: Vec<Step> = []
+    while !r.bad && r.at < r.b.len() && r.see(0) != '|' && r.see(0) != ')' {
+        let piece = r.piece()
+        if r.bad { break }
+        let least: u64 = 1
+        let most: u64 = 1
+        let c = r.see(0)
+        if c == '*' { least = 0; most = std.u64.MAX; r.at += 1 }
+        else if c == '+' { most = std.u64.MAX; r.at += 1 }
+        else if c == '?' { least = 0; r.at += 1 }
+        else if c == '{' && r.see(1) >= '0' && r.see(1) <= '9' {
+            r.at += 1
+            least = r.count()
+            most = least
+            if r.see(0) == ',' { r.at += 1; most = if r.see(0) == '}' { std.u64.MAX } else { r.count() } }
+            if r.see(0) != '}' || most < least || least > 1000 || most != std.u64.MAX && most > 1000 { r.bad = true; break }
+            r.at += 1
+        } else { out.append_copy(piece); continue }
+        // As few as possible is the same question here. As many as possible without giving back isn't.
+        if r.see(0) == '?' { r.at += 1 }
+        if r.at < r.b.len() && (r.see(0) == '+' || r.see(0) == '*' || r.see(0) == '?') { r.bad = true; break }
+        let n = piece.len()
+        if n * (least + (if most == std.u64.MAX { 1 } else { most - least })) + out.len() > 5000 { r.bad = true; break }
+        for _ in 0..least { out.append_copy(piece) }
+        if most == std.u64.MAX { out.push(step(2, 1, n.to_i64() + 2)); out.append_copy(piece); out.push(step(3, 0 - n.to_i64() - 1, 0)) }
+        else { for _ in least..most { out.push(step(2, 1, n.to_i64() + 1)); out.append_copy(piece) } }
+    }
+    out
+}
+
+fn PatternReader.count(mut r: PatternReader) -> u64 {
+    let n: u64 = 0
+    let from = r.at
+    while r.see(0) >= '0' && r.see(0) <= '9' && n < 100_000 { n = n * 10 + (r.see(0) - '0').to_u64(); r.at += 1 }
+    if r.at == from { r.bad = true }
+    n
+}
+
+/// One character that isn't in ASCII, by its first byte: how many bytes it has.
+priv fn long(c: u8) -> u64 { if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 } }
+
+/// What is in `s`, and with `wide` every character beyond ASCII too, as a whole.
+priv fn char_of(s: [u64; 4], wide: bool) -> Vec<Step> {
+    if !wide { return one_byte(s) }
+    let out = one_byte(s)
+    let rest = NO_BYTES
+    add_bytes(mut rest, 0x80, 0xbf)
+    for k in 1u64..4 {
+        let head = NO_BYTES
+        add_bytes(mut head, if k == 1 { 0xc0 } else if k == 2 { 0xe0 } else { 0xf0 }, if k == 1 { 0xdf } else if k == 2 { 0xef } else { 0xf7 })
+        let more = one_byte(head)
+        for _ in 0..k { more.append_copy(one_byte(rest)) }
+        let both: Vec<Step> = [step(2, 1, out.len().to_i64() + 2)]
+        both.append_copy(out)
+        both.push(step(3, more.len().to_i64() + 1, 0))
+        both.append_copy(more)
+        out = move both
+    }
+    out
+}
+
+/// `\d` and the like. False when it is no such letter.
+priv fn kind_set(c: u8, mut s: [u64; 4]) -> bool {
+    match c {
+        'd' => add_bytes(mut s, 48, 57)
+        'w' => for k in 0u64..128 { if in_word(k.to_u8()) { add_byte(mut s, k.to_u8()) } }
+        's' => for k in [9u8, 10, 11, 12, 13, 32] { add_byte(mut s, k) }
+        'h' => { add_byte(mut s, 9); add_byte(mut s, ' ') }
+        _ => return false
+    }
+    true
+}
+
+/// The byte that `\n`, `\x41` or `\.` stands for. The place is behind it after.
+fn PatternReader.escaped(mut r: PatternReader) -> u8 {
+    let c = r.see(0)
+    r.at += 1
+    match c {
+        'n' => return '\n'
+        't' => return '\t'
+        'r' => return '\r'
+        'f' => return 12
+        'e' => return 27
+        'a' => return 7
+        'x' => {
+            let n: u64 = 0
+            for _ in 0..2 {
+                let h = r.see(0)
+                let v: u64 = if h >= '0' && h <= '9' { (h - '0').to_u64() } else if h >= 'a' && h <= 'f' { (h - 'a').to_u64() + 10 } else if h >= 'A' && h <= 'F' { (h - 'A').to_u64() + 10 } else { r.bad = true; 0 }
+                n = n * 16 + v
+                r.at += 1
+            }
+            if n > 127 { r.bad = true }
+            return n.to_u8()
+        }
+        _ => ()
+    }
+    if c == 0 || c > 127 || in_word(c) { r.bad = true }
+    c
+}
+
+fn PatternReader.letter(r: PatternReader, c: u8) -> [u64; 4] {
+    let s = NO_BYTES
+    add_byte(mut s, c)
+    if r.fold && c >= 'a' && c <= 'z' { add_byte(mut s, c - 32) }
+    if r.fold && c >= 'A' && c <= 'Z' { add_byte(mut s, c + 32) }
+    s
+}
+
+fn PatternReader.piece(mut r: PatternReader) -> Vec<Step> {
+    let none: Vec<Step> = []
+    let c = r.see(0)
+    r.at += 1
+    match c {
+        '(' => {
+            let fold = r.fold
+            let look: u8 = 0
+            if r.see(0) == '?' {
+                let k = r.see(1)
+                if k == ':' { r.at += 2 }
+                else if k == '=' { look = 8; r.at += 2 }
+                else if k == '!' { look = 9; r.at += 2 }
+                else if k == 'i' && r.see(2) == ')' { r.at += 3; r.fold = true; return none }
+                else if k == 'i' && r.see(2) == ':' { r.at += 3; r.fold = true }
+                else if (k == '<' || k == 'P' && r.see(2) == '<') && in_word(r.see(if k == '<' { 2 } else { 3 })) {
+                    while r.at < r.b.len() && r.see(0) != '>' { r.at += 1 }
+                    r.at += 1
+                } else { r.bad = true; return none }
+            } else if r.see(0) == '*' { r.bad = true; return none }
+            r.deep += 1
+            if r.deep > 50 { r.bad = true; return none }
+            let inner = r.either()
+            r.deep -= 1
+            if r.see(0) != ')' || r.at >= r.b.len() { r.bad = true; return none }
+            r.at += 1
+            r.fold = fold
+            if look == 0 { return inner }
+            inner.push(step(10, 0, 0))
+            let out: Vec<Step> = [step(look, inner.len().to_i64(), 0)]
+            out.append_copy(inner)
+            return out
+        }
+        '[' => return r.class()
+        '.' => { let s = NO_BYTES; add_bytes(mut s, 0, 127); s[0] = s[0] & (std.u64.MAX ^ 1 << 10); return char_of(s, true) }
+        '^' => return [step(4, 0, 0)]
+        '$' => return [step(5, 0, 0)]
+        '*' | '+' | '?' => { r.bad = true; return none }
+        '\\' => {
+            let k = r.see(0)
+            match k {
+                'b' => { r.at += 1; return [step(6, 0, 0)] }
+                'B' => { r.at += 1; return [step(7, 0, 0)] }
+                'A' => { r.at += 1; return [step(4, 0, 0)] }
+                'z' | 'Z' => { r.at += 1; return [step(5, 0, 0)] }
+                'D' | 'W' | 'S' | 'H' => { let s = NO_BYTES; let _ = kind_set(k + 32, mut s); r.at += 1; return char_of(other_bytes(s), true) }
+                _ => ()
+            }
+            let s = NO_BYTES
+            if kind_set(k, mut s) { r.at += 1; return one_byte(s) }
+            return one_byte(r.letter(r.escaped()))
+        }
+        _ => ()
+    }
+    let out = one_byte(r.letter(c))
+    // The bytes of one character stay together, also when a `*` follows.
+    if c > 127 { for _ in 1..long(c) { if r.see(0) >= 0x80 && r.see(0) < 0xc0 { out.append_copy(one_byte(r.letter(r.see(0)))); r.at += 1 } } }
+    out
+}
+
+/// All of ASCII that isn't in it.
+priv fn other_bytes(s: [u64; 4]) -> [u64; 4] { [s[0] ^ std.u64.MAX, s[1] ^ std.u64.MAX, 0, 0] }
+
+/// `[a-z_]`, `[^ ]`, `[[:alpha:]\d]`. Only ASCII can be named in it.
+fn PatternReader.class(mut r: PatternReader) -> Vec<Step> {
+    let none: Vec<Step> = []
+    let s = NO_BYTES
+    let not_ = r.see(0) == '^'
+    if not_ { r.at += 1 }
+    let start = true
+    loop {
+        if r.at >= r.b.len() || r.bad { r.bad = true; return none }
+        let c = r.see(0)
+        if c == ']' && !start { r.at += 1; break }
+        start = false
+        r.at += 1
+        if c > 127 { r.bad = true; return none }
+        if c == '[' && r.see(0) == ':' {
+            let from = r.at + 1
+            while r.at < r.b.len() && r.see(0) != ']' { r.at += 1 }
+            let name = std.text.from_utf8_lossy(r.b.view_range(std.num.min(from, r.at), r.at))
+            r.at += 1
+            match name {
+                "alpha:" => { add_bytes(mut s, 65, 90); add_bytes(mut s, 97, 122) }
+                "digit:" => add_bytes(mut s, 48, 57)
+                "alnum:" => { add_bytes(mut s, 65, 90); add_bytes(mut s, 97, 122); add_bytes(mut s, 48, 57) }
+                "upper:" => { add_bytes(mut s, 65, 90); if r.fold { add_bytes(mut s, 97, 122) } }
+                "lower:" => { add_bytes(mut s, 97, 122); if r.fold { add_bytes(mut s, 65, 90) } }
+                "xdigit:" => { add_bytes(mut s, 48, 57); add_bytes(mut s, 65, 70); add_bytes(mut s, 97, 102) }
+                "space:" => { let _ = kind_set('s', mut s) }
+                "punct:" => for k in 33u64..127 { if !in_word(k.to_u8()) || k == 95 { add_byte(mut s, k.to_u8()) } }
+                _ => { r.bad = true; return none }
+            }
+            continue
+        }
+        let low = c
+        if c == '\\' {
+            if kind_set(r.see(0), mut s) { r.at += 1; continue }
+            low = if r.see(0) == 'b' { r.at += 1; 8 } else { r.escaped() }
+        }
+        let high = low
+        if r.see(0) == '-' && r.see(1) != ']' && r.at + 1 < r.b.len() {
+            r.at += 1
+            high = r.see(0)
+            r.at += 1
+            if high == '\\' { high = r.escaped() }
+            if high < low || high > 127 || high == '[' { r.bad = true; return none }
+        }
+        for k in low.to_u64()..high.to_u64() + 1 { let x = r.letter(k.to_u8()); for q in 0u64..4 { s[q] = s[q] | x[q] } }
+    }
+    if not_ { char_of(other_bytes(s), true) } else { one_byte(s) }
+}
+
+/// Bytes with which a match can begin. All of them, when it may begin with nothing.
+fn Pattern.starts(p: Pattern) -> [u64; 4] {
+    let out = NO_BYTES
+    let todo: Vec<u64> = [0]
+    let seen: Vec<bool> = [false for _ in 0..p.ops.len()]
+    while (try todo.pop()).ok() is .Some(k) {
+        if seen[k] { continue }
+        seen[k] = true
+        let o = p.ops[k]
+        match o.kind {
+            1 => for q in 0u64..4 { out[q] = out[q] | o.set[q] }
+            2 => { todo.push(step_to(k, o.a)); todo.push(step_to(k, o.b)) }
+            3 => todo.push(step_to(k, o.a))
+            4 | 6 | 7 => todo.push(k + 1)
+            8 | 9 => todo.push(k + 1 + o.a.to_u64())
+            _ => return [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX]
+        }
+    }
+    out
+}
+
+priv fn step_to(k: u64, by: i64) -> u64 { (k.to_i64() + by).to_u64() }
+
+/// Whether the pattern stands anywhere in the line.
+pub fn Pattern.hits(p: Pattern, d: [u8]) -> bool { p.run(d, 0, 0, false) }
+
+/// Follows all possibilities from step `from`, beginning at `at`, and only there with `fixed`.
+fn Pattern.run(p: Pattern, d: [u8], from: u64, at: u64, fixed: bool) -> bool {
+    let here: Vec<u64> = []
+    let next: Vec<u64> = []
+    // For each step, the place in the line where it was last reached, plus one.
+    let seen: Vec<u64> = [0 for _ in 0..p.ops.len()]
+    let i = at
+    loop {
+        if !fixed || i == at {
+            // From one byte that can begin a match to the next.
+            if !fixed && here.len() == 0 { while i < d.len() && !in_set(p.first, d[i]) { i += 1 } }
+            if p.reach(d, from, i, mut here, mut seen) { return true }
+        }
+        if i >= d.len() || here.len() == 0 && fixed { return false }
+        next.clear()
+        for k in here { if in_set(p.ops[k].set, d[i]) && p.reach(d, k + 1, i + 1, mut next, mut seen) { return true } }
+        std.mem.swap(mut here, mut next)
+        i += 1
+    }
+}
+
+/// Goes on from step `k` without a byte, and collects the steps that want one. True at the end.
+fn Pattern.reach(p: Pattern, d: [u8], k: u64, i: u64, mut list: Vec<u64>, mut seen: Vec<u64>) -> bool {
+    let todo: Vec<u64> = [k]
+    while (try todo.pop()).ok() is .Some(n) {
+        if seen[n] == i + 1 { continue }
+        seen[n] = i + 1
+        let o = p.ops[n]
+        match o.kind {
+            1 => list.push(n)
+            2 => { todo.push(step_to(n, o.b)); todo.push(step_to(n, o.a)) }
+            3 => todo.push(step_to(n, o.a))
+            4 => if i == 0 { todo.push(n + 1) }
+            5 => if i == d.len() { todo.push(n + 1) }
+            6 | 7 => {
+                let edge = (i > 0 && in_word(d[i - 1])) != (i < d.len() && in_word(d[i]))
+                if edge == (o.kind == 6) { todo.push(n + 1) }
+            }
+            8 | 9 => if p.run(d, n + 1, i, true) == (o.kind == 8) { todo.push(n + 1 + o.a.to_u64()) }
+            _ => return true
+        }
+    }
+    false
+}
+
+priv fn says(p: str, line: str) -> bool { if read_pattern(p, false) is .Some(x) { x.hits(line) } else { false } }
+
+test "patterns say what they say in Perl" {
+    assert says("needle-[0-9a-f]{4}", "a needle-7f3a.") && !says("needle-[0-9a-f]{4}", "needle-7f3x") && says("^a.c$", "abc") && !says("^a.c$", "abcd")
+    assert says("colou?r", "color") && says("(foo|ba[rz])+!", "xfoobaz!") && !says("(foo|bar)!", "foo") && says("a{2,3}b", "caab") && !says("^a{2,3}b", "aaaab")
+    assert says("\\bend\\b", "the end.") && !says("\\bend\\b", "bending") && says("x(?!7)\\d", "x7 x8") && !says("x(?!7)\\d", "x7") && says("a(?=b)", "ab") && says("\\d+ ms", "took 12 ms")
+    assert says("[^a-z]", "abC") && !says("[^a-z]", "abc") && says("[[:upper:]]{2}", "xAB") && says("a.c", "a\u{e9}c") && says("^[^x]$", "\u{20ac}") && says("\u{e9}+$", "\u{e9}\u{e9}")
+    assert says("(a*)*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaab") && !says("(a*)*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac") && says("", "x") && says("a|", "zz") && says("[]x]", "]") && says("\\x41\\.", "A.")
+    assert read_pattern("needle-[", false) is .None && read_pattern("(a", false) is .None && read_pattern("a)", false) is .None && read_pattern("(a)\\1", false) is .None && read_pattern("*a", false) is .None && read_pattern("a++", false) is .None && read_pattern("\\p{L}", false) is .None
+}
+
+test "either size of letters" {
+    let p = read_pattern("needle-[a-f]x", true)
+    assert if p is .Some(x) { x.hits("NEEDLE-CX") && x.hits("needle-ax") && !x.hits("needle-gx") } else { false }
+    assert says("(?i)abc", "xABC") && says("a(?i:b)c", "aBc") && !says("a(?i:b)c", "aBC")
+}

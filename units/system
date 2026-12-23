@@ -77,6 +77,11 @@ After=system.slice
 [Unit]
 Description=User and Session Slice
 Before=slices.target
+=== user-.slice.d/10-defaults.conf
+[Unit]
+Description=Slice of User %j
+[Slice]
+TasksMax=33%
 === machine.slice
 [Unit]
 Description=Virtual Machine and Container Slice

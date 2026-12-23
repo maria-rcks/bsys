@@ -27,6 +27,9 @@
 | `check/power.sh`: power cut 2.4 to 5.6 s after the start, while services restart | came back 8 of 8 times |
 | `check/packages.sh`: redis, memcached, at, postgresql-common, mariadb, haproxy installed, installed again and removed by apt | 48 of 48 |
 | `check/without.sh`: process 1 of a container with its own control groups, without inotify, without /sys, control groups, inotify and named pipes, without signalfd and `rt_sigtimedwait`, without `clone3`, and without epoll, where it stops with one sentence. At rest a missing call keeps no processor busy | 62 of 62 |
+| `check/asked.sh`: limits as systemd sets them, options that change what a command does, planned shutdowns, patterns, and an end of the machine while services wait for each other in a circle | 45 of 45. The limits are the same under systemd, but for one: 257 showed changed limits only later than right after a reload, 255 at once |
+| `check/paths.sh`: path units, which systemd answers the same | 14 of 14. A path starts its unit after 9 to 20 ms, and nothing wakes the manager while it waits |
+| `check/patterns.py`: random patterns, compared with Python | 4,499 of 4,500 the same. The last one is too much for Python |
 | `check/logins.sh`: su, SSH, sessions, a login without D-Bus, the user's services, lingering, bus activation, syslog | 25 of 25, 22 of them as on stock Debian |
 
 ## Numbers
@@ -35,22 +38,36 @@ Medians, slowest in brackets, interleaved on the same machine.
 
 **As process 1, beside systemd, dinit, runit, s6, OpenRC and busybox:** [docs/numbers.md](docs/numbers.md) has all rows, also those that bsys loses.
 
-A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, SSH and T3 Code, 10 starts each in random order:
+A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, SSH and T3 Code. 10 starts of each kind, in random order (`bench/boot.py`). "Later" is a machine that has started once before, "first" is the very first start of the image:
 
 | | bsys | systemd |
 |---|---|---|
-| Kernel start until SSH answers | **0.88 s** (1.34) | 2.96 s (3.29) |
-| Kernel start until T3 Code answers | **3.04 s** (4.31) | 5.08 s (6.34) |
-| Memory of everything each brings: process 1, log, devices, logins, addresses | **3.5 MB** (3.6) | 19.9 MB (23.4) |
+| Kernel start until SSH answers | **0.83 s** (0.92) | 2.94 s (3.15) |
+| the same, very first start | **0.89 s** (0.95) | 2.94 s (3.02) |
+| Kernel start until T3 Code answers | **2.16 s** (2.39) | 4.66 s (5.07) |
+| the same, very first start | **3.06 s** (3.37) | 4.95 s (5.16) |
+| Memory of everything each brings: process 1, log, devices, logins, addresses | **3.6 MB** (3.6) | 21.1 MB (21.2) |
 
-bsys uses its own start disk and network setup here, systemd those of Debian (`initramfs-tools`, `ifupdown`, `dhclient`). The machine was busier than on the day's first measurement, when it was 0.79 and 2.75 s. With Debian's start disk and `ifup`, bsys took 1.70 s until SSH. In that version one start of five took 3.6 s, and later 3 of 12, which ran side by side, a second more than the others. The cause is not known. In 108 later starts with bsys's own start disk and network the slowest took 1.34 s.
+Both start the same services of Debian, and both look at all devices. What differs:
 
-| Search in 884 MB of log, 5 times | bsys | journalctl | grep | rg |
+- bsys uses its own start disk and network setup, systemd those of Debian (`initramfs-tools`, `ifupdown`, `dhclient`). With Debian's start disk and `ifup`, bsys took 1.70 s until SSH.
+- From the second start on, bsys asks the disk early for what the last start read.
+- Only systemd brings: sockets for SSH on other ways than the network (`systemd-ssh-generator`), for credentials, system extensions, `initctl` and the host name, a watch for passwords that somebody has to type, a mount of `binfmt_misc` only when it is used (bsys mounts it at once), and on the first start the linker's cache and the catalog of its journal.
+
+In an earlier version, with Debian's start disk, one start of five took 3.6 s, and later 3 of 12, which ran side by side, a second more than the others. The cause is not known. In 128 later starts with bsys's own start disk and network the slowest took 1.34 s.
+
+Search in 884 MB of log, 8 million lines, against journalctl 263 with its usual settings. Measured by an independent check, with the same answers from both. First with the files in memory, then from the disk:
+
+| | bsys, warm | journalctl, warm | bsys, cold | journalctl, cold |
 |---|---|---|---|---|
-| a word | **67 ms** (133) | 78 s (80) | 725 ms (1,104) | 98 ms (115) |
-| a word, exact case | **70 ms** (112) | 79 s (84) | 430 ms (948) | 73 ms (84) |
-| all lines of a quiet service | **2 ms** (2) | 7 ms (24) | 869 ms (883) | 64 ms (76) |
-| the last 10 lines | 2 ms (3) | 6 ms (8) | **1 ms** (1) | **1 ms** (1) |
+| a word | **0.17 s** | 10.1 s | **0.85 s** | 13.3 s |
+| a word, in either size | **0.21 s** | 11.1 s | **1.7 s** | 22.2 s |
+| a word within one service | **5 ms** | 18 ms | **40 ms** | 359 ms |
+| all lines of a quiet service | **12 ms** | 32 ms | **41 ms** | 430 ms |
+| all lines of a busy one, 400,000 | **0.88 s** | 2.2 s | **1.5 s** | 5.2 s |
+| the last 10 lines | **4 ms** | 23 ms | **23 ms** | 378 ms |
+
+An earlier version of this page had 67 ms against 78 s. That was journalctl 255, which is much slower than today's.
 
 **Where others win:** busybox and runit need less memory and disk, and busybox has the last service up 5 to 60 ms sooner in some starts. dinit stops 200 services sooner. busybox keeps no output and makes no control groups. dinit and runit start a crashed service again at once, while unit files ask for 100 ms.
 
@@ -58,7 +75,9 @@ bsys uses its own start disk and network setup here, systemd those of Debian (`i
 
 ## What is missing
 
-- **PAM** for services with `PAMName=`: only the user's folder is set. No other module runs.
+- **PAM** for services with `PAMName=`: only the user's folder is set. No other module runs, and the log says so when such a service starts.
+- **Limits:** weights and speeds for single devices (`IODeviceWeight=`, `IODeviceLatencyTargetSec=`) and those that only count during the start (`Startup...=`) are named in the log, not applied.
+- `systemctl` refuses what it can't do yet, such as `--firmware-setup`, `--message` and other job modes than `replace`. `shutdown` sends no messages to those who are logged in.
 - `RestrictFileSystems`, `SocketBindAllow`, `RestrictNetworkInterfaces`, `RootImage`, encrypted credentials: refused.
 - Parts of systemd that Debian ships in the same package and bsys has no answer for yet: `busctl`, `systemd-run`, `systemd-analyze`, networkd, sleep and hibernation, the EFI variables.
 - Taking over a screen and devices for desktops (`TakeControl`, `TakeDevice`).
@@ -67,9 +86,8 @@ bsys uses its own start disk and network setup here, systemd those of Debian (`i
 - **Network:** only `/etc/network/interfaces`, and of it `loopback`, `dhcp`, `static` and `manual` for IPv4, `auto`, `static` and `manual` for IPv6. Everything else goes to `ifup`. networkd's files and netplan are not read. `ifdown` on an address that bsys got from a server still starts `dhclient`.
 - systemd's client library is still loaded by three of Debian's own programs: `dbus-daemon`, `rsyslogd` and `agetty`.
 - **The login module** (`pam_bsys.so`) does what a login needs: session, type, class, seat and the user's folder. It doesn't read the other settings of systemd's user records, such as limits for one user.
-- `journalctl -g` finds plain text, not patterns.
 - Without control groups a stop reaches only a service's own process, not what that one started. Without named pipes what services print is not kept. bsys says both on the console when it starts.
-- Path units are looked at twice a second. Automounts are skipped. Limits on slices are not set.
+- Automounts are skipped. Path units with a pattern in the name of a folder are looked at twice a second; all others wait for the kernel's word.
 - `isolate` and a real emergency mode, `edit`.
 - Up to two seconds of log are lost in a power cut.
 

@@ -15,7 +15,7 @@ Each one is process 1 of the same virtual machine and starts the same services: 
 ## How it is measured
 
 - `bench/vm/first.c` starts the machine, mounts the disk and leaves a witness behind. It is the same for all. The witness hears from each service with the kernel's clock, asks the SSH server until it answers, and measures the rest from outside.
-- All do the same before the first service: `/dev/pts`, `/dev/shm`, control groups, a writable root folder, a name, the loopback network. systemd and bsys read the same unit files. The others use what their manuals show, built from source with their usual settings. OpenRC starts services in parallel.
+- All do the same before the first service: `/dev/pts`, `/dev/shm`, control groups, a writable root folder, a name, the loopback network. systemd and bsys read the same unit files, and neither looks at devices here. The others use what their manuals show, built from source with their usual settings. OpenRC starts services in parallel.
 - 4 processors, 2 GB of memory, Debian 13's cloud kernel 6.12, a virtual disk without a cache of its own. Each number is the median of 3 rounds in which all take turns, and of 15 for the starts with 20 and with 200 services. Twelve of those 15 ran later, when the machine was slower for all seven, so these two rows don't compare with the other starts. Nobody has started from a warm cache.
 - The kernel's own start takes 300 to 400 ms and varies by up to 100 ms between boots, so "after the kernel" is the better one to compare.
 - A start disk, udev, D-Bus and logins are left out here, because dinit, runit, s6 and busybox don't bring them. Debian with all of it is compared with systemd in [STATUS.md](../STATUS.md#numbers).

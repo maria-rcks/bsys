@@ -27,11 +27,18 @@ one() { # NUMBER SECONDS
   qemu-img create -q -f qcow2 -F raw -b "$(realpath "$dir")/bsys.img" "$work/$1/disk"
   vm "$work/$1" cut "$2"
   # The killed machine holds its disk for another moment.
-  until qemu-img check -q "$work/$1/disk" >/dev/null 2>&1; do sleep 0.1; done
+  # Blocks that nobody owns (3) are normal after that.
+  local k=0 r; while r=0; qemu-img check -q "$work/$1/disk" >/dev/null 2>&1 || r=$?; [ $r != 0 ] && [ $r != 3 ]; do
+    sleep 0.1; k=$((k + 1)); [ $k -lt 100 ] || { echo "cut after $2 s: BAD  the disk is still held or broken after 10 s"; return; }
+  done
   vm "$work/$1" look 25
   left=$(grep -ao 'LEFT.*' "$work/$1/look.out" | tr -d '\r') || left="BAD  it did not come back"
   echo "cut after $2 s: $left"
 }
 
-for i in $(seq "$cuts"); do one "$i" "$(awk "BEGIN{print 2 + $i * 0.45}")" & done 2>/dev/null
+# Not more machines at once than half of the processors can carry.
+most=$(($(nproc) / 4 + 1))
+for i in $(seq "$cuts"); do
+  while [ "$(jobs -rp | wc -l)" -ge $most ]; do sleep 0.2; done
+  one "$i" "$(awk "BEGIN{print 2 + ($i - 1) % 12 * 0.45 + 0.45}")" & done 2>/dev/null
 wait

@@ -15,7 +15,10 @@ const LOGIN_DOOR: u32 = 9
 /// Somebody who asked for something and waits for the answer.
 pub struct Caller { fd: i32, text: std.bytes.Bytes, open: Vec<u64>, out: str, bad: bool, asked: bool }
 
-pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, login: i32, listener: i32, held: str, held_until: u64, told: bool, settle_at: u64 }
+pub struct Server { e: Engine, door: i32, notify: i32, callers: Vec<Caller>, logger: i32, log_dir: str, keeper: i32, keep_at: u64, ending: str, end_by: u64, killed: bool, boot: bool, disk: bool, bus: i32, bus_at: u64, login: i32, listener: i32, held: str, held_until: u64, told: bool, settle_at: u64
+    /// A planned end of the machine: by the wall clock, and how.
+    later_at: u64, later: str
+}
 
 pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.Env } {
     let uid = Sys.c_getuid()
@@ -35,7 +38,22 @@ pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.
         log_dir: if system { "/var/log" } else { "${env("XDG_STATE_HOME") ?? "$home/.local/state"}/log" }
         conf_dir: if system { "/etc" } else { env("XDG_CONFIG_HOME") ?? "$home/.config" }
         host: up, machine: machine, boot: id, release: release
+        ram: memory_of_machine(), tasks: most_tasks()
     }
+}
+
+/// All memory, or what the container that this runs in may use of it.
+priv fn memory_of_machine() -> u64 needs { Sys, std.os.Libc } {
+    let ram: u64 = std.u64.MAX
+    for l in (read_text("/proc/meminfo") ?? "").split("\n") { if after(l, "MemTotal:") is .Some(t) { ram = (number(fields(t)[0]) ?? 0) * 1024; break } }
+    if number((read_text("$CG_TOP/memory.max") ?? "").trim()) is .Some(n) { ram = std.num.min(ram, n) }
+    ram
+}
+
+priv fn most_tasks() -> u64 needs { Sys, std.os.Libc } {
+    let most: u64 = 4194304
+    for p in ["/proc/sys/kernel/pid_max", "/proc/sys/kernel/threads-max", "$CG_TOP/pids.max"] { if number((read_text(p) ?? "").trim()) is .Some(n) { most = std.num.min(most, n) } }
+    most
 }
 
 priv fn name_of_machine() -> std.bytes.Bytes needs { Sys } {
@@ -81,9 +99,9 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
     let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
-    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, voice: -1, unsaid: [], told: Map.new(), news: [], vars: [], spared: number((read_text("/proc/self/oom_score_adj") ?? "0").trim()) is .None, one_bin: link_info("/bin") is .Some(b) && b.is_link(), page: std.bytes.Bytes.with_capacity(2048) }
+    let e = Engine { f, x: move x, g: Groups.open(), run: run.clone(), ids: Map.new(), u: [], r: [], pids: Map.new(), queue: [], done: [], killing: [], ep, log, state, slots: 0, sockets_changed: false, stopping: false, wish: "", unsaved: [], looked: 0, spares: [], gone_scopes: [], ino: Sys.c_inotify(O_CLOEXEC | O_NONBLOCK), on_bus: false, voice: -1, unsaid: [], told: Map.new(), sliced: Set.new(), news: [], vars: [], spared: number((read_text("/proc/self/oom_score_adj") ?? "0").trim()) is .None, one_bin: link_info("/bin") is .Some(b) && b.is_link(), page: std.bytes.Bytes.with_capacity(2048) }
     let log_dir = env("BSYS_LOG") ?? "${e.f.log_dir}/bsys"
-    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, login: -1, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC }
+    let s = Server { e: move e, door: -1, notify: -1, callers: [], logger: -1, log_dir, keeper: -1, keep_at: 0, ending: "", end_by: 0, killed: false, boot, disk: exists("$run/disk"), bus: -1, bus_at: 0, login: -1, listener: -1, held: "", held_until: 0, told: false, settle_at: mono() + 3 * SEC, later_at: 0, later: "" }
 
     watch(ep, s.e.ino, GROUPS, 0)
     let _ = Sys.c_fcntl(3, 2, 1)
@@ -97,6 +115,8 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     watch(ep, signals, SIGNALS, 0)
 
     let back = s.restore()
+    let plan = fields(read_text("$run/later") ?? "")
+    if plan.len() == 2 { s.later = plan[0].clone(); s.later_at = number(plan[1]) ?? 0 }
     if s.door < 0 { s.door = door("$run/control", 1, 438) }
     if s.notify < 0 { s.notify = door("$run/notify", 2, 438) }
     if s.door < 0 || s.notify < 0 { complain("bsys: can't listen in $run"); return 1 }
@@ -258,6 +278,8 @@ fn Server.restore(mut s: Server) -> bool needs { Sys, std.os.Libc, std.sys.Env }
         s.e.r[i].inactive_end = t[4].to_u64()
         s.e.r[i].deadline = t[5].to_u64()
         s.e.r[i].due = t[6].to_u64()
+        // A new manager listens to no files yet.
+        if s.e.u[i].kind == .Path && sub == .Waiting { s.e.r[i].due = 1 }
         s.e.r[i].fired = t[7].to_u64()
         s.e.r[i].asked_stop = l[5].ends_with(" true")
         // Named by `connect`: a count, and the number of the manager that counted.
@@ -344,6 +366,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             s.told = true
             if !s.e.f.system { let _ = notify(["--ready", "--status=Ready."]) }
         }
+        if s.later_at > 0 && wall() >= s.later_at { let h = s.later.clone(); s.later_at = 0; let _ = unlink("${s.e.run}/later"); s.end_all(h) }
         if s.e.wish.len() > 0 && s.ending.len() == 0 { let w = s.e.wish.clone(); s.end_all(w) }
         if s.ending.len() > 0 && s.finished() { return 0 }
         let now = mono()
@@ -368,6 +391,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         let next = s.e.next_deadline()
         for t in [s.keep_at, s.end_by, if s.e.g.unsettled { if now < s.settle_at { s.settle_at } else { now + SEC } } else { 0 }, if s.bus < 0 { s.bus_at } else { 0 }, if s.held.len() > 0 && s.ending.len() == 0 { now + 50_000 } else { 0 }] { if t > 0 && (next == 0 || t < next) { next = t } }
         if s.e.unsaid.len() > 0 { s.e.pass_on(); if s.e.unsaid.len() > 0 && (next == 0 || next > now + 500_000) { next = now + 500_000 } }
+        if s.later_at > 0 { let w = wall(); let t = now + (if s.later_at > w { s.later_at - w } else { 0 }) + 1000; if next == 0 || t < next { next = t } }
         // A stop is over when a group is empty. Its last process may belong to somebody else.
         if s.e.killing.len() > 0 && (next == 0 || next > now + 20_000) { next = now + 20_000 }
         let ms: i32 = if next == 0 { -1 } else if next <= now { 0 } else { (std.num.min(next - now, 3600 * SEC) / 1000 + 1).to_i32() }
@@ -376,6 +400,8 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             for l in std.mem.replace(mut s.e.news, []) { if s.listener >= 0 && write(s.listener, l) != 0 { close(s.listener); s.listener = -1 } }
         }
         if !s.told && s.boot && s.e.prepare() { ms = 0 }
+        // Before it sleeps for long with work left, a look at whether that work can ever begin.
+        if (ms < 0 || ms > 50) && s.e.unstick() { ms = 0 }
         let n = rested(Sys.c_epoll_wait(s.e.ep, mut ev, 64, ms))
         for k in 0..std.num.max(n, 0).to_u64() {
             if k >= 64 { break }
@@ -397,7 +423,7 @@ fn Server.event(mut s: Server, kind: u32, id: u64) needs { Sys, std.os.Libc, std
         REPORT => if id < s.e.u.len() { s.e.reported(id) }
         NOTIFY => s.read_notes()
         CALLER => s.hear(id.to_i32())
-        GROUPS => { let b = std.bytes.Bytes.zeroed(4096); while read(s.e.ino, mut b.slice_mut(0, 4096)) > 0 {}; s.e.empty_ones() }
+        GROUPS => { let b = std.bytes.Bytes.zeroed(4096); while read(s.e.ino, mut b.slice_mut(0, 4096)) > 0 {}; s.e.empty_ones(); s.e.look_again() }
         _ => ()
     }
 }
@@ -534,6 +560,20 @@ fn Server.change(mut s: Server, k: u64, verb: str, args: Vec<str>) needs { Sys, 
         }
         "bus-name" => { if args.len() > 0 { s.e.bus_name(args[0]) }; s.callers[k].out = "0\n"; return }
         "daemon-reload" => { s.e.reload(); s.callers[k].out = "0\n"; return }
+        "later" => {
+            if args.len() == 0 {
+                s.callers[k].out = "0\n${if s.later_at > 0 { "Planned: ${s.later} at ${show_time(s.later_at)}\n" } else { "" }}"
+                return
+            }
+            s.later_at = if args.len() == 2 { number(args[1]) ?? 0 } else { 0 }
+            s.later = if s.later_at > 0 { args[0].clone() } else { "" }
+            // The next manager after a crash has to know it too.
+            let file = "${s.e.run}/later"
+            let bad = if s.later_at > 0 { replace_file(file, "${s.later} ${s.later_at}\n", 384, false) != 0 } else { let _ = unlink(file); false }
+            s.e.log_line(5, if s.later_at > 0 { "Planned: ${s.later} at ${show_time(s.later_at)}" } else { "No end of the machine is planned anymore" })
+            s.callers[k].out = if bad { "1\nE The plan can't be written down\n" } else { "0\n" }
+            return
+        }
         "exit" | "poweroff" | "reboot" | "halt" | "kexec" => {
             s.callers[k].out = "0\n"
             // Programs that hold a delay lock get up to five seconds to finish what they do.
@@ -634,6 +674,8 @@ fn Server.answer(mut s: Server) needs { Sys, std.os.Libc } {
     }
 }
 
+priv fn amount_word(v: u64) -> str { if v == std.u64.MAX { "infinity" } else { "$v" } }
+
 fn Server.jobs(s: Server) -> str {
     let out = ""
     for i in 0..s.e.u.len() { if s.e.r[i].job != .Idle { out.push("${i + 1} ${s.e.u[i].name} ${s.e.r[i].job.word()} ${if s.e.r[i].began { "running" } else { "waiting" }}\n") } }
@@ -679,6 +721,9 @@ fn Server.show(mut s: Server, args: Vec<str>) -> str needs { Sys, std.os.Libc } 
             b.push_str("RestartUSec=${show_span(u.again_after)}\nTimeoutStartUSec=${show_span(u.start_timeout)}\nTimeoutStopUSec=${show_span(u.stop_timeout)}\nRemainAfterExit=${if u.remain { "yes" } else { "no" }}\nUser=${u.user}\nGroup=${u.group}\n")
             for c in u.start { b.push_str("ExecStart={ path=${c.path} ; argv[]=${join(c.args, " ")} ; ignore_errors=${if c.may_fail { "yes" } else { "no" }} }\n") }
             b.push_str("ControlGroup=${after(r.group, CG_TOP) ?? r.group}\n")
+        }
+        if u.kind == .Service || u.kind == .Scope || u.kind == .Slice {
+            b.push_str("MemoryMax=${amount_word(u.memory_max)}\nMemoryHigh=${amount_word(u.memory_high)}\nTasksMax=${amount_word(tasks_of(u, s.e.f))}\nAllowedCPUs=${u.cpus.replace(",", " ")}\n")
         }
         if u.kind == .Timer { b.push_str("NextElapseUSecMonotonic=${r.due}\nLastTriggerUSecMonotonic=${r.fired}\nUnit=${u.timer_unit}\n") }
         if u.kind == .Socket { for l in u.listen { b.push_str("Listen=${l.address} (${l.kind})\n") }; b.push_str("Accept=${if u.accept { "yes" } else { "no" }}\nTriggers=${u.socket_service}\n") }

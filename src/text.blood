@@ -163,7 +163,9 @@ pub fn size(s: str, whole: u64) -> Option<u64> {
     let b: [u8] = t
     if b[b.len() - 1] == '%' {
         let p = percent(t) ?? return .None
-        return .Some(whole / 10000 * p)
+        // In two parts, so that nothing is lost and nothing overflows.
+        if p > 10000 { return .None }
+        return .Some(whole / 10000 * p + whole % 10000 * p / 10000)
     }
     let i: u64 = 0
     while i < b.len() && (b[i] >= '0' && b[i] <= '9' || b[i] == '.') { i += 1 }
