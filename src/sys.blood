@@ -241,9 +241,9 @@ pub fn list(path: str) -> Vec<str> needs { Sys, std.os.Libc } {
     let out: Vec<str> = []
     let fd = open(path, O_RDONLY | O_DIRECTORY, 0)
     if fd < 0 { return out }
-    let b = std.bytes.Bytes.zeroed(32768)
+    let b = std.bytes.Bytes.zeroed(8192)
     loop {
-        let n = Sys.c_getdents(fd, mut b.slice_mut(0, 32768))
+        let n = Sys.c_getdents(fd, mut b.slice_mut(0, 8192))
         if n <= 0 { break }
         let d: [u8] = b.view_of()
         let at: u64 = 0
@@ -254,6 +254,36 @@ pub fn list(path: str) -> Vec<str> needs { Sys, std.os.Libc } {
             let z = std.bytes.find_byte(d, at + 19, at + size, 0)
             let name = std.text.from_utf8_lossy(d[at + 19..z])
             if name != "." && name != ".." { out.push(move name) }
+            at += size
+        }
+        continue()
+    }
+    close(fd)
+    out.sort()
+    out
+}
+
+/// The folders in a folder of /sys, and whether there is a file `uevent`. The kernel says with each
+/// name what it is, so nothing has to be asked once more.
+pub fn sys_folders(path: str, mut is_device: bool) -> Vec<str> needs { Sys, std.os.Libc } {
+    let out: Vec<str> = []
+    is_device = false
+    let fd = open(path, O_RDONLY | O_DIRECTORY, 0)
+    if fd < 0 { return out }
+    let b = std.bytes.Bytes.zeroed(8192)
+    loop {
+        let n = Sys.c_getdents(fd, mut b.slice_mut(0, 8192))
+        if n <= 0 { break }
+        let d: [u8] = b.view_of()
+        let at: u64 = 0
+        let end = n.to_u64()
+        while at + 19 < end {
+            let size = std.bytes.load_u16_le(d, at + 16).to_u64()
+            if size < 20 || at + size > end { break }
+            let kind = d[at + 18]
+            let z = std.bytes.find_byte(d, at + 19, at + size, 0)
+            if kind == 4 && d[at + 19] != '.' { out.push(std.text.from_utf8_lossy(d[at + 19..z])) }
+            else if kind == 8 && z - at == 25 && std.bytes.eq(d[at + 19..z], b"uevent") { is_device = true }
             at += size
         }
         continue()

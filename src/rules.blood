@@ -15,7 +15,11 @@ pub struct Tok { key: Key, attr: str, op: Op, value: str, any: Vec<str> }
 pub struct DevRule { tests: Vec<Tok>, acts: Vec<Tok>, jump: u64, file: u64, line: u64 }
 
 /// All rules in the order in which they count.
-pub struct Rules { all: Vec<DevRule>, files: Vec<str>, errors: Vec<str> }
+pub struct Rules {
+    all: Vec<DevRule>, files: Vec<str>, errors: Vec<str>
+    /// For each action and kind of device, the rules that can fit at all.
+    fit: Map<str, Vec<u64>> = Map.new()
+}
 
 pub const RULE_DIRS: [str; 4] = ["/etc/udev/rules.d", "/run/udev/rules.d", "/usr/local/lib/udev/rules.d", "/usr/lib/udev/rules.d"]
 
@@ -161,11 +165,23 @@ pub fn Tok.fits(t: Tok, v: str) -> bool { for p in t.any { if if is_glob(p) || p
 priv fn Tok.answer(t: Tok, v: str) -> bool { t.fits(v) == (t.op == .Is) }
 
 /// Goes through all rules for one device.
-pub fn Rules.apply(r: Rules, mut d: Dev) needs { Sys, std.os.Libc } {
+pub fn Rules.apply(mut r: Rules, mut d: Dev) needs { Sys, std.os.Libc } {
+    let kind = "${d.action}/${d.subsystem}"
+    if !r.fit.contains(kind) {
+        let l: Vec<u64> = []
+        for i in 0..r.all.len() {
+            let can = true
+            for t in r.all[i].tests { if t.key == .Action && !t.answer(d.action) || t.key == .Subsystem && !t.answer(d.subsystem) { can = false; break } }
+            if can { l.push(i) }
+        }
+        r.fit.insert(kind.clone(), move l)
+    }
+    let fit = r.fit.lookup(kind) ?? []
     let i: u64 = 0
-    while i < r.all.len() {
-        let rule: view DevRule = r.all[i]
-        i += 1
+    for n in fit {
+        // Left out by a jump.
+        if n < i { continue }
+        let rule: view DevRule = r.all[n]
         d.at = 0
         if !holds(rule, mut d) { continue }
         // How text is made safe counts for the whole line.
@@ -190,7 +206,7 @@ priv fn holds(r: DevRule, mut d: Dev) -> bool needs { Sys, std.os.Libc } {
             .Name => t.answer(d.name)
             .Symlink => d.links.find_index({ l => t.fits(l) }).is_some() == (t.op == .Is)
             .Tag => d.tags.find_index({ l => t.fits(l) }).is_some() == (t.op == .Is)
-            .Attr => attr_test(t, d, 0)
+            .Attr => attr_test(t, mut d, 0)
             .Sysctl => t.answer((read_text("/proc/sys/${d.subst(t.attr).replace(".", "/")}") ?? "").trim())
             .Const => t.answer(match t.attr { "arch" => "x86-64", "virt" => virtual_kind().1, _ => return false })
             .Result => t.answer(d.result)
@@ -218,7 +234,7 @@ priv fn holds(r: DevRule, mut d: Dev) -> bool needs { Sys, std.os.Libc } {
                             .Kernels => u.answer(d.up[k].kernel)
                             .Subsystems => u.answer(d.up[k].subsystem)
                             .Drivers => u.answer(d.up[k].driver)
-                            .Attrs => attr_test(u, d, k)
+                            .Attrs => attr_test(u, mut d, k)
                             .Tags => (if k == 0 { d.tags.clone() } else { read_db(d.up[k].path).tags }).find_index({ l => u.fits(l) }).is_some() == (u.op == .Is)
                             _ => true
                         }
@@ -236,8 +252,8 @@ priv fn holds(r: DevRule, mut d: Dev) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// Blanks at the end of a value count only when the rule has some there itself.
-priv fn attr_test(t: Tok, d: Dev, k: u64) -> bool needs { Sys, std.os.Libc } {
-    let .Some(v) = d.attr(t.attr, k) else { return t.op == .Not }
+priv fn attr_test(t: Tok, mut d: Dev, k: u64) -> bool needs { Sys, std.os.Libc } {
+    let .Some(v) = d.known_attr(t.attr, k) else { return t.op == .Not }
     if t.value.ends_with(" ") || t.value.ends_with("\t") { t.answer(v) } else { t.answer(v.trim_end()) }
 }
 
@@ -288,6 +304,7 @@ priv fn act(t: Tok, mut d: Dev) needs { Sys, std.os.Libc } {
         .Label => if !d.locked("SECLABEL", t.op) { d.labels.push((t.attr.clone(), d.subst(t.value))) }
         .Attr => {
             let v = d.subst(t.value)
+            d.said.clear()
             let r = poke(attr_path(d, t.attr, 0), v)
             if r != 0 { d.complaints.push("can't write '$v' into ${t.attr} (error ${0 - r})") }
         }

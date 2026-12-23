@@ -3,7 +3,9 @@
 namespace bsys
 
 /// A device above in the tree, or the device itself at place 0.
-pub struct Up { path: str, kernel: str, subsystem: str, driver: str }
+/// `files` holds the names in its folder once somebody asked for one: most rules ask for files that a
+/// device doesn't have.
+pub struct Up { path: str, kernel: str, subsystem: str, driver: str, listed: bool = false, files: Set<str> = Set.new() }
 
 pub struct Dev {
     action: str, path: str, kernel: str, subsystem: str, driver: str, node: str, kind: str
@@ -19,6 +21,8 @@ pub struct Dev {
     /// The device where the tests of this line that look upwards held.
     at: u64 = 0
     last: Vec<str> = [], complaints: Vec<str> = []
+    /// What files said already, by place and name.
+    said: Map<str, str> = Map.new()
     born: u64 = 0
 }
 
@@ -101,6 +105,22 @@ pub fn Dev.ups(mut d: Dev) -> Vec<u64> needs { Sys, std.os.Libc } {
     [k for k in 0..d.up.len()]
 }
 
+/// The same while everything is looked at: what is known of a parent is kept for the next child.
+pub fn Dev.ups_from(mut d: Dev, mut seen: Map<str, Up>) needs { Sys, std.os.Libc } {
+    d.upped = true
+    d.up = [Up { path: d.path.clone(), kernel: d.kernel.clone(), subsystem: d.subsystem.clone(), driver: d.driver.clone() }]
+    let p = dir_of(d.path)
+    while p.len() > 9 && p.starts_with("/devices/") || p.len() > 1 && !p.starts_with("/devices") && p.contains("/") {
+        if !seen.contains(p) {
+            let u = Up { path: p.clone(), kernel: "", subsystem: "", driver: "" }
+            if exists("/sys$p/uevent") { u.kernel = base_of(p).replace("!", "/"); u.subsystem = end_of_link("/sys$p/subsystem"); u.driver = end_of_link("/sys$p/driver"); for n in list("/sys$p") { let _ = u.files.insert(n.clone()) }; u.listed = true }
+            seen.insert(p.clone(), move u)
+        }
+        if seen.lookup(p) is .Some(u) && u.kernel.len() > 0 { d.up.push(u) }
+        p = dir_of(p)
+    }
+}
+
 /// The first device above of a kind.
 pub fn Dev.above(mut d: Dev, subsystem: str, kind: str) -> Option<str> needs { Sys, std.os.Libc } {
     for k in d.ups() {
@@ -126,6 +146,26 @@ pub fn attr_path(d: Dev, name: str, k: u64) -> str needs { Sys } {
 }
 
 /// What a file of a device says, without the last line end. A link says the last part of where it leads.
+pub fn Dev.known_attr(mut d: Dev, name: str, k: u64) -> Option<str> needs { Sys, std.os.Libc } {
+    if name.starts_with("[") || name.contains("$") || name.contains("%") { return d.attr(name, k) }
+    if k < d.up.len() {
+        if !d.up[k].listed {
+            let l: Set<str> = Set.new()
+            for n in list("/sys${d.up[k].path}") { let _ = l.insert(n.clone()) }
+            d.up[k].files = move l
+            d.up[k].listed = true
+        }
+        if !d.up[k].files.contains(name[0..at_byte(name, '/')]) { return .None }
+    }
+    let key = "$k/$name"
+    if d.said.get_view(key) is .Some(v) { return if v == "\0" { .None } else { .Some(v.to_owned()) } }
+    let v = d.attr(name, k)
+    let keep_ = if v is .Some(x) { x.clone() } else { "\0" }
+    d.said.insert(key, move keep_)
+    v
+}
+
+/// The same without remembering.
 pub fn Dev.attr(d: Dev, name: str, k: u64) -> Option<str> needs { Sys, std.os.Libc } {
     let p = attr_path(d, if name.starts_with("[") { d.subst(name) } else { name }, k)
     let .Some(i) = link_info(p) else { return .None }

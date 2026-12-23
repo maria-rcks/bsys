@@ -2,7 +2,7 @@
 /// the rules, and tells everybody else. And `udevadm`, by which people ask it.
 namespace bsys
 
-priv struct Keeper { rules: Rules, stamps: Vec<u64>, kernel: i32, tell: i32, seq: u64, modules: Vec<str>, cold: bool, news: Vec<str>, run: str }
+priv struct Keeper { rules: Rules, stamps: Vec<u64>, kernel: i32, tell: i32, seq: u64, modules: Vec<str>, cold: bool, news: Vec<str>, run: str, asked: Set<str>, above: Map<str, Up> }
 
 pub fn netlink(groups: u32) -> i32 needs { Sys, std.os.Libc } {
     let fd: i32 = try { Sys.c_socket(16, 3 | O_CLOEXEC | O_NONBLOCK, 15)? } catch { std.os.Errno { code } => 0 - code }
@@ -25,7 +25,7 @@ pub fn devices(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     if has(args, "--version") || has(args, "-V") { say("257\n"); return 0 }
     for d in ["/run/udev/data", "/run/udev/tags", "/run/udev/links"] { let _ = mkdirs(d, 493) }
     let _ = Sys.c_umask(18)
-    let k = Keeper { rules: read_rules(), stamps: rule_stamps(), kernel: if once { -1 } else { netlink(1) }, tell: netlink(0), seq: 0, modules: [], cold: true, news: [], run: run_folder(true) }
+    let k = Keeper { rules: read_rules(), stamps: rule_stamps(), kernel: if once { -1 } else { netlink(1) }, tell: netlink(0), seq: 0, modules: [], cold: true, news: [], run: run_folder(true), asked: Set.new(), above: Map.new() }
     for e in k.rules.errors { complain("bsys-dev: $e") }
     if !once && k.kernel < 0 { complain("bsys-dev: can't listen to the kernel"); return 1 }
     k.static_nodes()
@@ -42,8 +42,16 @@ pub fn devices(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     // Again after the start disk gave way to the real one, which has all rules, but not after a crash.
     let root = "${if info("/") is .Some(i) { i.dev } else { 0 }}"
     let fresh = once || (read_text("/run/udev/cold") ?? "") != root
+    // Drivers take the longest. The kernel says in one place what is missing, so they load beside this.
+    let usual = false
+    for f in k.rules.files { if f.ends_with("/80-drivers.rules") { usual = true } }
+    if fresh && !once && usual {
+        for bus in list("/sys/bus") { for n in list("/sys/bus/$bus/devices") { if read_text("/sys/bus/$bus/devices/$n/modalias") is .Some(m) && m.trim().len() > 0 { k.want_module(m.trim()) } } }
+        k.send_modules()
+    }
     if fresh { k.all_there(); k.tell_manager(); let _ = replace_file("/run/udev/cold", root, 420, false) }
     k.cold = false
+    k.above.clear()
     k.send_modules()
     if once { let _ = unlink("/run/udev/queue"); return 0 }
     let b = std.bytes.Bytes.zeroed(65536)
@@ -121,10 +129,12 @@ priv fn Keeper.all_there(mut k: Keeper) needs { Sys, std.os.Libc } {
 }
 
 priv fn Keeper.walk(mut k: Keeper, at: str, done: Set<str>) needs { Sys, std.os.Libc } {
-    if !done.contains(at) && exists("/sys$at/uevent") && readlink("/sys$at/subsystem") is .Some(_) && dev_at(at, "add") is .Some(d) { k.handle(mut d) }
-    for n in list("/sys$at") {
-        if n == "power" || n == "firmware_node" || n == "subsystem" || n == "driver" || n == "device" || n == "queues" || n == "statistics" || n == "trace" || n == "mq" || n == "integrity" || n == "queue" || n == "msi_irqs" || n == "capabilities" || n == "holders" || n == "slaves" || n == "iommu" { continue }
-        if link_info("/sys$at/$n") is .Some(i) && i.is_dir() { k.walk("$at/$n", done) }
+    let is_device = false
+    let l = sys_folders("/sys$at", mut is_device)
+    if is_device && !done.contains(at) && readlink("/sys$at/subsystem") is .Some(_) && dev_at(at, "add") is .Some(d) { k.handle(mut d) }
+    for n in l {
+        if has(["power", "queues", "statistics", "trace", "mq", "integrity", "queue", "msi_irqs", "capabilities", "holders", "slaves", "iommu"], n) { continue }
+        k.walk("$at/$n", done)
     }
 }
 
@@ -143,7 +153,8 @@ priv fn Keeper.handle(mut k: Keeper, mut d: Dev) needs { Sys, std.os.Libc } {
         if d.major > 0 { let _ = unlink("/dev/${if d.subsystem == "block" { "block" } else { "char" }}/${d.major}:${d.minor}") }
         d.born = old.born
     } else {
-        let _ = d.ups()
+        // Parents come before their children, and are the same for all of them.
+        if k.cold { d.ups_from(mut k.above) } else { let _ = d.ups() }
         k.rules.apply(mut d)
         if d.ifindex > 0 && d.name.len() > 0 && d.name != d.get("INTERFACE") && d.action != "move" {
             let was = d.get("INTERFACE")
@@ -163,7 +174,7 @@ priv fn Keeper.handle(mut k: Keeper, mut d: Dev) needs { Sys, std.os.Libc } {
         if r.0 {
             let w = command_words(line)
             // Modules load beside this. One that brings new devices makes the kernel say so.
-            if w.len() > 0 && w[0] == "kmod" { let l: Vec<str> = if w.len() > 2 { w.slice(2, w.len()) } else { [d.get("MODALIAS")] }; for x in l { if x.len() > 0 { add_new(mut k.modules, x) } } } else { let _ = own_run(d, line) }
+            if w.len() > 0 && w[0] == "kmod" { let l: Vec<str> = if w.len() > 2 { w.slice(2, w.len()) } else { [d.get("MODALIAS")] }; for x in l { if x.len() > 0 { k.want_module(x) } } } else { let _ = own_run(d, line) }
         } else { steps.push(line) }
     }
     if steps.len() > 0 {
@@ -195,9 +206,22 @@ priv fn Keeper.tell_manager(mut k: Keeper) needs { Sys, std.os.Libc } {
     let _ = ask(k.run, "devices", l)
 }
 
+/// Each driver is asked for once while everything is looked at for the first time. Later a device can
+/// come back after somebody took its driver away.
+priv fn Keeper.want_module(mut k: Keeper, name: str) {
+    if k.cold && !k.asked.insert(name.clone()) { return }
+    add_new(mut k.modules, name)
+}
+
+/// Several at once: most of the time goes by inside of drivers that wait for their hardware.
 priv fn Keeper.send_modules(mut k: Keeper) needs { Sys, std.os.Libc } {
     if k.modules.len() == 0 { return }
-    let l = std.mem.replace(mut k.modules, [])
+    let all = std.mem.replace(mut k.modules, [])
+    let parts: u64 = if all.len() < 8 { 1 } else { 4 }
+    for p in 0..parts { let l: Vec<str> = [all[i].clone() for i in p..all.len() if (i - p) % parts == 0]; load_beside(l) }
+}
+
+priv fn load_beside(l: Vec<str>) needs { Sys, std.os.Libc } {
     let a: [u64; 11] = [0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0]
     let at = Sys.c_addr64(mut a, b"\0", 0)
     let pid: i64 = try { Sys.c_syscall(435, at, 88, 0, 0, 0)? } catch { std.os.Errno { .. } => -1 }
