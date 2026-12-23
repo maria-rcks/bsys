@@ -113,7 +113,7 @@ static void witness(double born, int n, const char *what) {
     if (!ssh && ssh_answers()) ssh = now();
   }
   if (traced) for (int i = 0; i < cpus && i < 64; i++) { long long v = 0; if (read(trace[i], &v, 8)) {} calls += v; }
-  out("\nBOOT init=%.2f last=%.2f ssh=%.2f missing=%d forks=%ld cpu=%.0f calls=%lld\n", born, last, ssh, left, stat_of("processes ") - forks, busy() - cpu, calls);
+  out("\nBOOT init=%.2f last=%.2f ssh=%.2f missing=%d forks=%ld cpu=%.0f calls=%lld\n", born, last, ssh, left + !ssh, stat_of("processes ") - forks, busy() - cpu, calls);
   if (!strcmp(what, "dump")) { /* what the kernel word trace_event= recorded */
     mkdir("/t", 0755); mount("tracefs", "/t", "tracefs", 0, 0); int f = open("/t/tracing_on", O_WRONLY), g; if (write(f, "0", 1)) {} close(f);
     static char big[65536]; long k; f = open("/t/trace", O_RDONLY); g = open("/dev/ttyS0", O_WRONLY | O_NOCTTY); while ((k = read(f, big, sizeof big)) > 0) if (write(g, big, k)) {} close(f), close(g); sync();

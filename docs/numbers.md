@@ -154,3 +154,46 @@ Each one is process 1 of the same virtual machine and starts the same services: 
 | what a machine with it needs | 2,890 | 12,600 | 480 | **330** | 5,830 | 2,530 | 2,440 |
 
 bsys is all of it: process 1, manager, log, search, logins with their module for PAM, devices, users, temporary files, network, start disk, and the part of dpkg. systemd is process 1, its executor, `journald`, `systemctl`, `journalctl`, `logind`, `tmpfiles`, `sysusers`, `udevadm` and the library that they share. dinit also needs the C++ library (2,600 KB). s6 is linked statically, and so are runit, busybox and bsys. busybox is all of its programs.
+
+## The second set: real servers
+
+Everything above was also used to find out where bsys loses time, so it may fit those tests too well. This set is only looked at after a round of changes. Twelve servers of Debian start: SSH, nginx, redis, memcached, HAProxy, PostgreSQL and MariaDB, which count when they answer over their port, and cron, atd, chrony and rsyslog, which only run along. bsys and systemd read Debian's own unit files. The others run the same commands, helper scripts and users from small scripts (`bench/vm/real.sh`), but without the protection that the unit files ask for, because they have none. Five rounds, all in turns, no server missing in any. The very first start was measured twice: the first time the disk had no keys for SSH and nothing that makes them, so SSH never came up under any of the seven, and that result is thrown away.
+
+MariaDB is nearly always the last to answer, and its time varies by hundreds of milliseconds. Where the best lie within that, the order says nothing.
+
+What it shows: the lead that bsys has at SSH in the small tests is gone here with 4 processors, and with 2 it is behind. On the slow disk it is clearly first at SSH. On the very first start SSH comes later than with the small ones, and why isn't known yet.
+
+| Real servers: until SSH answers, ms from the kernel's start | bsys | systemd | dinit | runit | s6 | openrc | busybox |
+|---|---|---|---|---|---|---|---|
+| twelve servers of Debian | **481** | 1499 | **460** | **485** | 539 | 1578 | 497 |
+| the same, slow disk | **2066** | 3620 | 2456 | 2566 | 2888 | 2635 | 2671 |
+| the same, very first start | 835 | 1861 | **657** | **726** | **731** | 1710 | **616** |
+| the same, 2 processors | 564 | 1650 | **513** | **514** | 564 | 1521 | **529** |
+
+| Real servers: until SSH answers, ms after the kernel | bsys | systemd | dinit | runit | s6 | openrc | busybox |
+|---|---|---|---|---|---|---|---|
+| twelve servers of Debian | **129** | 1186 | **126** | 150 | 183 | 1228 | **132** |
+| the same, slow disk | **1701** | 3283 | 2120 | 2205 | 2551 | 2301 | 2163 |
+| the same, very first start | 511 | 1515 | **326** | **396** | 410 | 1387 | **291** |
+| the same, 2 processors | 221 | 1296 | **193** | **199** | 234 | 1204 | **189** |
+
+| Real servers: until all of them answer, ms from the kernel's start | bsys | systemd | dinit | runit | s6 | openrc | busybox |
+|---|---|---|---|---|---|---|---|
+| twelve servers of Debian | **1254** | 2450 | **1188** | **1180** | **1216** | 1658 | **1316** |
+| the same, slow disk | **4804** | 6285 | **4679** | **4877** | 5233 | 4959 | 5251 |
+| the same, very first start | **1380** | 2877 | **1375** | **1332** | **1239** | 1793 | 1695 |
+| the same, 2 processors | **1221** | 2318 | **907** | 1287 | 1283 | 1789 | 1261 |
+
+| Real servers: until all of them answer, ms after the kernel | bsys | systemd | dinit | runit | s6 | openrc | busybox |
+|---|---|---|---|---|---|---|---|
+| twelve servers of Debian | **927** | 2115 | **853** | **840** | **844** | 1288 | **940** |
+| the same, slow disk | **4423** | 5918 | **4380** | **4506** | 4917 | 4632 | 4789 |
+| the same, very first start | **970** | 2532 | **1031** | **986** | **880** | 1446 | 1372 |
+| the same, 2 processors | 877 | 1958 | **619** | 944 | 977 | 1433 | 911 |
+
+| Real servers: until the machine is off, ms | bsys | systemd | dinit | runit | s6 | openrc | busybox |
+|---|---|---|---|---|---|---|---|
+| twelve servers of Debian | **455** | 510 | 1737 | 1929 | 3405 | 936 | 2081 |
+| the same, slow disk | **391** | 1280 | 1431 | 1543 | 3339 | 1101 | 2150 |
+| the same, very first start | **520** | **579** | 1467 | 1935 | 3588 | 906 | 2091 |
+| the same, 2 processors | 625 | **462** | 1632 | 1531 | 3490 | 1723 | 2087 |

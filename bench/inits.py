@@ -98,6 +98,11 @@ def one(images, init, case, show):
         print(f"--- {init} {case}\n{text[-3000:]}")
     subprocess.run(["rm", "-r", str(d)])
     r.update(init=init, case=case)
+    if r.get("boot_missing"):  # a start in which something never answered is no result
+        print(f"!!! {init} {case}: {r['boot_missing']:.0f} never answered")
+        for k in ("last", "ssh"):
+            r[f"boot_{k}"] = r[f"own_{k}"] = -1
+        return r
     for k in ("last", "ssh"):
         if r.get(f"boot_{k}"):
             r[f"own_{k}"] = r[f"boot_{k}"] - r["boot_init"]
@@ -154,6 +159,8 @@ def markdown(res):
                 continue
             med = {i: statistics.median(x) for i, x in v.items()}
             ok = {i: m for i, m in med.items() if m >= 0}
+            if not ok:
+                continue
             best = min(ok, key=ok.get)
             q = sorted(v[best])
             edge = max(med[best] * 1.02, q[-1] if len(q) < 4 else q[3 * len(q) // 4])

@@ -3,6 +3,7 @@
 # folders in /run are made here, where the unit files or tmpfiles.d make them for the others.
 === ssh
 mkdir -p /run/sshd
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A
 /usr/sbin/sshd -t || exit 1
 exec /usr/sbin/sshd -D
 === cron

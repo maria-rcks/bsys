@@ -162,6 +162,9 @@ for n, kind in COUNTS:
             for x in REAL:
                 link(f"{d}/multi-user.target.wants/{x}.service", f"../{x}.service")
             link(f"{d}/postgresql.service.wants/postgresql@{pg}-main.service", "../postgresql@.service")
+            # It makes the keys of a new machine, and SSH waits for it.
+            put(f"{d}/sshd-keygen.service", (root / UNITS.lstrip("/") / "sshd-keygen.service").read_text())
+            link(f"{d}/ssh.service.wants/sshd-keygen.service", "../sshd-keygen.service")
             for u in ("syslog.socket", "systemd-tmpfiles-setup.service"):
                 put(f"{d}/{u}", own[u].replace("/usr/bin/systemd-tmpfiles", "/usr/lib/bsys/bin/systemd-tmpfiles") if init == "bsys" and u in own else (root / UNITS.lstrip("/") / u).read_text())
             link(f"{d}/sysinit.target.wants/systemd-tmpfiles-setup.service", "../systemd-tmpfiles-setup.service")
