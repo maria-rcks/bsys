@@ -67,7 +67,7 @@ pub fn read_props(text: str) -> Vec<Props> {
 
 priv struct Ctl {
     user: bool, all: bool, quiet: bool, plain: bool, no_legend: bool, now: bool, no_block: bool, force: bool, full: bool, value: bool, runtime: bool
-    global: bool, types: Vec<str>, states: Vec<str>, props: Vec<str>, output: str, signal: str, whom: str, lines: u64, root: str, no_reload: bool, words: Vec<str>, wait: bool, dry: bool, when_: str
+    global: bool, types: Vec<str>, states: Vec<str>, props: Vec<str>, output: str, signal: str, whom: str, lines: u64, root: str, no_reload: bool, words: Vec<str>, wait: bool, dry: bool, when_: str, preset_mode: str
     system: bool, f: Facts, run: str
 }
 
@@ -76,7 +76,7 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
     let run = run_folder(system)
     let c = Ctl {
         user: !system, all: false, quiet: false, plain: false, no_legend: false, now: false, no_block: false, force: false, full: false, value: false, runtime: false, global: false
-        types: [], states: [], props: [], output: "", signal: "TERM", whom: "all", lines: 10, root: "", no_reload: false, words: [], wait: false, dry: false, when_: "", system, f: facts(system, run), run: run.clone()
+        types: [], states: [], props: [], output: "", signal: "TERM", whom: "all", lines: 10, root: "", no_reload: false, words: [], wait: false, dry: false, when_: "", preset_mode: "full", system, f: facts(system, run), run: run.clone()
     }
     let i: u64 = 0
     let only_words = false
@@ -114,7 +114,7 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
             "--legend" => c.no_legend = yes_no(v) == .Some(false)
             // These may say what happens anyway, and nothing else.
             "--job-mode" if v == "replace" => ()
-            "--preset-mode" if v == "full" => ()
+            "--preset-mode" if v == "full" || v == "enable-only" || v == "disable-only" => c.preset_mode = move v
             "--timestamp" if v == "pretty" => ()
             "--check-inhibitors" if v == "auto" || v == "no" => ()
             "--all" | "-a" => c.all = true
@@ -719,6 +719,8 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
         if readlink(path) == .Some("/dev/null") { if verb == "preset" { continue }; complain("Failed to $verb unit: Unit $path is masked"); code = 1; continue }
         let u = load_unit(x, c.f, n)
         let on = if verb == "preset" { c.preset_says(n) } else { verb != "disable" }
+        // Debian enables a new service this way, and nothing that is enabled may go off with it.
+        if verb == "preset" && (c.preset_mode == "enable-only" && !on || c.preset_mode == "disable-only" && on) { continue }
         if verb == "disable" || verb == "reenable" || !on { c.unlink_all(top, n) }
         for a in u.also { if !has(todo, a) { todo.push(a.clone()) } }
         if !on { continue }
