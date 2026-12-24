@@ -95,10 +95,17 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     // As the manager of a whole machine, not beside another one.
     let boot = system && Sys.c_getppid() == 1 && env("BSYS_RUN") is .None
     let fresh = boot && !exists("$run/state")
+    let new_here = false
     if fresh {
         early()
+        // Until the start is over, the kernel doesn't let changes wait for a quiet moment of all processors, as it
+        // does itself until process 1 runs. Making the root writable takes 20 ms less, and all services wait for
+        // that. Not longer, because in exchange each such change interrupts every processor.
+        hurry(true)
         let _ = neighbour(["bsys-ahead", "ahead"], [])
-        if must_learn() { let _ = neighbour(["bsys-learn", "learn", run.clone()], []) }
+        new_here = must_learn()
+        if new_here { warm_files() }
+        if new_here { let _ = neighbour(["bsys-learn", "learn", run.clone()], []) }
     }
     // Many new processes at once would push their own manager aside. It goes first, and what it starts
     // begins with the usual priority again, because the kernel resets it for each new process.
@@ -118,6 +125,7 @@ pub fn manager(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     if fresh { run_generators(); units_from_scripts("/run/systemd/generator.late", read_index(paths)) }
     let x = read_index(paths)
     if fresh { x.shelf = read_shelf() }
+    if new_here { warm_units(x) }
     let _ = try Sys.c_mkfifo(cstr("$run/log/bsys").view_of(), 384)
     let log = open("$run/log/bsys", O_RDWR | O_NONBLOCK, 0)
     let state = open("$run/state", O_RDWR | O_CREAT, 384)
@@ -187,6 +195,45 @@ fn door(path: str, kind: i32, mode: u32) -> i32 needs { Sys, std.os.Libc } {
     if !ok { close(fd); return -1 }
     let _ = Sys.c_chmod(cstr(path).view_of(), mode)
     fd
+}
+
+/// Without a list of what the last start read, each small file would be waited for by itself, sixty in a row.
+/// Helpers read them side by side, so that they are in memory when the manager wants them. Nobody waits for
+/// the helpers, and nothing depends on them.
+fn warm(hands: u64, all: Vec<str>) needs { Sys, std.os.Libc } {
+    for h in 0..hands {
+        if new_process(CLONE_PARENT, 0, -1) != 0 { continue }
+        for k in 0..all.len() { if k % hands == h { if all[k].ends_with("/") { let _ = list(all[k][0..all[k].len() - 1].clone()) } else { let _ = read_all(all[k]) } } }
+        Sys.c_exit(0)
+    }
+}
+
+/// What the manager reads before it looks for units.
+fn warm_files() needs { Sys, std.os.Libc } {
+    warm(4, ["/etc/passwd", "/etc/systemd/system/", "/usr/lib/systemd/system/", "/etc/fstab", "/etc/group", "/etc/hostname", "/usr/local/lib/systemd/", "/usr/lib/systemd/system.conf.d/",
+        "/etc/machine-id", "/etc/systemd/system.conf", "/etc/systemd/system.conf.d/", "/etc/init.d/"])
+}
+
+/// The units that others want, because a start needs nearly all of them.
+fn warm_units(x: Index) needs { Sys, std.os.Libc } {
+    let all: Vec<str> = []
+    x.folders.for_each { n, dirs => if !n.ends_with(".d") { for d in dirs { all.push("$d/") } } }
+    // Read here already, because their names say what comes next. The manager needs these folders anyway.
+    let files: Vec<str> = []
+    for d in all { for n in list(d[0..d.len() - 1].clone()) { if x.files.lookup(n) is .Some(f) { add_new(mut files, f) } } }
+    if files.len() > 1 { warm(std.num.min(files.len(), 6), files) }
+}
+
+/// Leaves it alone where somebody has set it already, on the kernel's line for example.
+fn hurry(on: bool) needs { Sys, std.os.Libc } {
+    let p = "/sys/kernel/rcu_expedited"
+    let mark = "/run/bsys/hurry"
+    if on {
+        // The mark first: whoever finds it switches back, also a manager that comes after a crash.
+        if (read_text(p) ?? "").trim() == "0" && mkdirs("/run/bsys", 493) == 0 && replace_file(mark, "", 384, false) == 0 && poke(p, "1") != 0 { let _ = unlink(mark) }
+        return
+    }
+    if exists(mark) { let _ = poke(p, "0"); let _ = unlink(mark) }
 }
 
 /// Starts another part of this program as a neighbour, not as a child: it outlives the manager.
@@ -539,6 +586,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         if !s.over && now >= s.settle_at && (s.e.idle() || now >= s.settle_at + 2 * SEC && s.e.all_began() || now >= s.settle_at + 30 * SEC) {
             // The start is over. What is left to do is for later, and for the next start.
             s.over = true
+            if s.boot { hurry(false) }
             if s.e.g.unsettled { s.e.g.settle() }
             let _ = replace_file("${s.e.run}/settled", "", 420, false)
             if s.boot {
@@ -941,6 +989,7 @@ pub fn again_word(a: Again) -> str { match a { .No => "no", .Always => "always",
 
 /// Stops everything in the opposite order of its start.
 fn Server.end_all(mut s: Server, how: str) needs { Sys, std.os.Libc } {
+    if s.boot { hurry(true) }
     if s.ending.len() > 0 { return }
     s.ending = how.clone()
     s.e.stopping = true

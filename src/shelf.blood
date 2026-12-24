@@ -73,8 +73,10 @@ pub fn learn(run: str) needs { Sys, std.os.Libc } {
     // The kernel reads more than it is asked for, and then nobody can tell what was needed. It
     // reads little ahead during this one start.
     let dev = if info("/") is .Some(i) { "${i.dev >> 8 & 0xfff}:${i.dev & 0xff | i.dev >> 12 & 0xfff00}" } else { "" }
-    let queue = "/sys/dev/block/$dev/queue/read_ahead_kb"
-    if !exists(queue) { queue = "/sys/dev/block/$dev/../queue/read_ahead_kb" }
+    // Not in `queue/`, where the same number stands too: a write there stops the disk for everybody, for 20 to
+    // 30 ms, right in the middle of the start.
+    let queue = "/sys/dev/block/$dev/bdi/read_ahead_kb"
+    if !exists(queue) { queue = "/sys/dev/block/$dev/../bdi/read_ahead_kb" }
     let usual = (read_text(queue) ?? "").trim()
     let _ = poke(queue, "16")
     let seen: Set<str> = Set.new()
