@@ -75,7 +75,7 @@ Search in 884 MB of log, 8 million lines, against journalctl 263 with its usual 
 
 An earlier version of this page had 67 ms against 78 s. That was journalctl 255, which is much slower than today's.
 
-**Where others win:** busybox and runit need less memory and disk, and busybox has the last service up 5 to 60 ms sooner in some starts. dinit is ahead when 200 services start, stop or restart at once. busybox keeps no output and makes no control groups. dinit and runit start a crashed service again at once, while unit files ask for 100 ms.
+**Where others win:** busybox and runit need less memory and disk, and busybox has the last service up sooner on the very first start (76 and 154 ms after the kernel) and on a slow disk (78 and 156). When 200 services start, stop or restart at once, dinit and bsys are level. busybox keeps no output and makes no control groups. dinit and runit start a crashed service again at once, while unit files ask for 100 ms.
 
 **Not measured:** NixOS and a no-change sync (not built).
 
