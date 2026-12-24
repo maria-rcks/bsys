@@ -84,7 +84,8 @@ Median of 3 boots, ms from the kernel's start, before any change:
 The rows that bsys lost in the round of all nine with seven rounds each, the furthest behind first.
 
 1. Size on disk: 2.7 MB against 0.33 of runit.
-2. Memory: 2.1 MB with 20 services against 0.9 of runit, 3.2 with 200 against 1.5 of busybox. With 200, the pages of code alone are about as much as all of busybox.
-3. The very first start: the last service 154 ms after the kernel against 76 of busybox, SSH 603 against 376.
-4. The last service on a slow disk, 156 ms against 78 of busybox, and beside one that hangs in its start, 99 against 81.
-5. System calls of a start: 4,384 against 2,177 of busybox.
+2. Memory: 2.2 MB with 20 services against 0.9 of runit, 3.2 with 200 against 1.5 of busybox.
+3. System calls of a start: 4,378 against 2,207 of busybox.
+4. The last service on a slow disk, 122 ms after the kernel against 75 of busybox.
+5. SSH on the very first start with its keys made beforehand, 287 ms against 200 of busybox.
+6. Restarting 200 services at once, 177 ms against 155 of dinit, and stopping one of 20, 5.5 against 4.2 of runit.

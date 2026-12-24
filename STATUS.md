@@ -44,15 +44,15 @@ Medians, slowest in brackets, interleaved on the same machine.
 
 **As process 1, beside systemd, dinit, runit, s6, OpenRC and busybox:** [docs/numbers.md](docs/numbers.md) has all rows, also those that bsys loses.
 
-A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, SSH and T3 Code. 10 starts of each kind, in random order (`bench/boot.py`). "Later" is a machine that has started once before, "first" is the very first start of the image:
+A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, SSH and T3 Code. 10 starts of each kind, in random order (`bench/boot.py`). "Later" is a machine that has started once before, "first" is the very first start of the image. The two rows with T3 Code are from an earlier version, and the others were measured without it:
 
 | | bsys | systemd |
 |---|---|---|
-| Kernel start until SSH answers | **0.83 s** (0.92) | 2.94 s (3.15) |
-| the same, very first start | **0.89 s** (0.95) | 2.94 s (3.02) |
-| Kernel start until T3 Code answers | **2.16 s** (2.39) | 4.66 s (5.07) |
-| the same, very first start | **3.06 s** (3.37) | 4.95 s (5.16) |
-| Memory of everything each brings: process 1, log, devices, logins, addresses | **3.6 MB** (3.6) | 21.1 MB (21.2) |
+| Kernel start until SSH answers | **0.78 s** (0.90) | 2.87 s (3.52) |
+| the same, very first start | **0.86 s** (1.05) | 2.97 s (3.54) |
+| Kernel start until T3 Code answers, measured earlier | **2.16 s** (2.39) | 4.66 s (5.07) |
+| the same, very first start, measured earlier | **3.06 s** (3.37) | 4.95 s (5.16) |
+| Memory of everything each brings: process 1, log, devices, logins, addresses | **3.9 MB** (3.9) | 18.6 MB (18.7) |
 
 Both start the same services of Debian, and both look at all devices. What differs:
 
@@ -75,7 +75,7 @@ Search in 884 MB of log, 8 million lines, against journalctl 263 with its usual 
 
 An earlier version of this page had 67 ms against 78 s. That was journalctl 255, which is much slower than today's.
 
-**Where others win:** busybox and runit need less memory and disk, and busybox has the last service up sooner on the very first start (76 and 154 ms after the kernel) and on a slow disk (78 and 156). When 200 services start, stop or restart at once, dinit and bsys are level. busybox keeps no output and makes no control groups. dinit and runit start a crashed service again at once, while unit files ask for 100 ms.
+**Where others win:** busybox and runit need less memory and disk. On a slow disk busybox has the last service up sooner (75 and 122 ms after the kernel), and on the very first start SSH, when its keys are there already (200 and 287). dinit restarts 200 services at once sooner (155 and 177). busybox keeps no output and makes no control groups. dinit and runit start a crashed service again at once, while unit files ask for 100 ms.
 
 **Not measured:** NixOS and a no-change sync (not built).
 
