@@ -54,6 +54,8 @@ Median of 3 boots, ms from the kernel's start, before any change:
 - **Several helpers that make the processes of a wave side by side:** in a small test in C 62 to 38 ms for 200, but in bsys nothing (87, 82 and 87 ms with one, four and four without precedence). All processors are busy anyway while 200 services start.
 - **`clone3` with shared memory** (like `vfork`), in a small test in C in a machine like the one of the benchmark: 41 to 48 ms for 200 instead of 50 to 62, but only with four helpers. With one it takes twice as long. It needs assembly.
 - **Larger pieces while bsys learns what a start reads** (32 and 64 KB instead of 16): SSH on the very first start stays the same (342, 330 and 370 ms, 36 starts each), but later starts on a slow disk get slower, 540, 578 and 638 ms.
+- **Reading ahead only once the manager has its plan:** on a slow disk the last service comes sooner, 121 to 110 ms, but SSH later, 537 to 551 (36 starts each). That is outside its spread, so it isn't worth it.
+- **Fetching the code of `systemctl` when the start is over:** the first call takes the same (stop one of 20: 5.0 and 4.6 ms, between 2 and 26).
 - **Asking for our own program in one piece on the very first start:** no difference (99 and 95 ms, 28 starts each).
 - **The read-ahead at the lowest priority when there is one processor:** no difference in 24 starts each in turns (last service 78 and 76 ms, SSH 146 and 142).
 - **The program's own pages first in the list that is read ahead:** no difference on the slow disk (140 and 144 ms, SSH 529 and 534).
@@ -86,6 +88,6 @@ The rows that bsys lost in the round of all nine with seven rounds each, the fur
 1. Size on disk: 2.7 MB against 0.33 of runit.
 2. Memory: 2.2 MB with 20 services against 0.9 of runit, 3.2 with 200 against 1.5 of busybox.
 3. System calls of a start: 4,378 against 2,207 of busybox.
-4. The last service on a slow disk, 122 ms after the kernel against 75 of busybox.
+4. The last service on a slow disk, 122 ms after the kernel against 75 of busybox. About 15 single looks at the places where unit files, generators and settings may lie take 2.5 ms each there. Without them bsys would miss a change; busybox reads one file.
 5. SSH on the very first start with its keys made beforehand, 287 ms against 200 of busybox.
 6. Restarting 200 services at once, 177 ms against 155 of dinit, and stopping one of 20, 5.5 against 4.2 of runit.
