@@ -7,7 +7,9 @@ set -eu
 cd "$(dirname "$0")/.."; dir=$1; w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 STRIP= build/link.sh "$w/bsys" src bsys.main >/dev/null 2>&1
 mkdir "$w/t"; cp "$w/bsys" out/init "$w/t/"; cc -O2 -static -o "$w/t/order" build/order.c
-nm -S "$w/bsys" | awk 'NF == 4 && tolower($3) ~ /[tw]/ {print $1}' > "$w/t/addresses"
+# Without what the linker took out of functions: it finds those itself, their names change with each
+# build, and so many stops would make the machine too slow.
+nm -S "$w/bsys" | awk 'NF == 4 && tolower($3) ~ /[tw]/ && $4 !~ /^OUTLINED_/ {print $1}' > "$w/t/addresses"
 cat > "$w/t/go.sh" <<'S'
 #!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -16,7 +18,8 @@ mount -t proc proc /proc 2>/dev/null; cp /t/bsys /usr/lib/bsys/bsys; cp /t/order
 sleep 1; exec /usr/lib/bsys/init
 S
 chmod 755 "$w/t/go.sh"
-printf 'systemctl restart cron\nsystemctl stop cron\nsystemctl start cron\nsystemctl daemon-reload\nsystemctl restart ssh\n' > "$w/t/test.sh"
+# D-Bus is asked for by name, because not every Debian starts it by itself.
+printf 'systemctl start dbus.service\nsystemctl restart cron\nsystemctl stop cron\nsystemctl start cron\nsystemctl daemon-reload\nsystemctl restart ssh\n' > "$w/t/test.sh"
 truncate -s 32M "$w/t.img" "$w/out"; mkfs.ext4 -q -O ^has_journal -d "$w/t" "$w/t.img"
 qemu-img create -q -f qcow2 -F raw -b "$(realpath "$dir")/bsys.img" "$w/disk"
 timeout 75 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 2G -nographic -no-reboot -nodefaults -serial stdio -kernel "$dir/vmlinuz" -initrd "$([ -e "$dir/initrd.bsys" ] && echo "$dir/initrd.bsys" || echo "$dir/initrd")" \

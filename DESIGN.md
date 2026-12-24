@@ -48,15 +48,15 @@ The build measures these and fails when one is over ([build/budget.sh](build/bud
 
 | What | At most |
 |---|---|
-| the program | 2800 KB |
+| the program | 2550 KB |
 | the module for PAM | 120 KB |
-| process 1 on disk | 130 KB |
+| process 1 on disk | 75 KB |
 | memory of its own | 500 KB |
 | memory with its code | 2500 KB |
 
 Memory with its code depends on the kernel and the file system below: they map up to 64 KB around each page that is needed. The same program took 1,914 and 1,958 KB on two machines, and an earlier one 2,200 and 2,343. That is why this limit has more room than the others. When it grows, `build/order.sh` is the first thing to run: after new code for limits it brought 2,395 KB back to 1,958.
 
-The program was 3100 KB before it took the place of udev's daemon and `udevadm` (0.6 MB, and a library of 4.5 MB that systemd's programs share). The start disk took 80 KB and the network 120 KB. The network takes the place of `dhclient` (2.8 MB). At 3700 KB, `build/small.py` began to ask the compiler for small code wherever no long text goes through, and the limit went from 3750 to 2750 KB. Limits, patterns, emergency mode with `isolate`, the machine's buttons and the lists of known options took it to 2757 KB, and the limit to 2800.
+The program was 3100 KB before it took the place of udev's daemon and `udevadm` (0.6 MB, and a library of 4.5 MB that systemd's programs share). The start disk took 80 KB and the network 120 KB. The network takes the place of `dhclient` (2.8 MB). At 3700 KB, `build/small.py` began to ask the compiler for small code wherever no long text goes through, and the limit went from 3750 to 2750 KB. Limits, patterns, emergency mode with `isolate`, the machine's buttons and the lists of known options took it to 2757 KB, and the limit to 2800. Then the linker began to move what many functions have in common into one place, and the parts of Blood's runtime that only its developers turn on were left out: 2493 KB, and a limit of 2550.
 
 The module for PAM is a library of its own, because `sshd` and `su` load it. It asks `bsys bus` for a session over `/run/bsys/login`. The manager holds that door until D-Bus is up or the first one logs in, and starts `bsys bus` then. A login therefore needs neither D-Bus nor a library of systemd.
 
