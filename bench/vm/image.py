@@ -307,9 +307,11 @@ sh("truncate", "-s", "3G", out / "disk.img")
 sh("mkfs.ext4", "-q", "-d", root, out / "disk.img")
 sh("chmod", "666", out / "disk.img")
 print("made", out / "disk.img", "with", len(l), "modules in the start disk")
-# The same machine before its very first start: no keys for SSH, no name of its own.
-new = out / "new.img"
-sh("cp", "--sparse=always", out / "disk.img", new)
-for c in ["rm /etc/machine-id"] + [f"rm /etc/ssh/{p.name}" for p in (root / "etc/ssh").glob("ssh_host_*")]:
-    sh("debugfs", "-w", "-R", c, new, stderr=subprocess.DEVNULL)
-sh("chmod", "666", new)
+# The same machine before its very first start: no keys for SSH, no name of its own. And one that has its keys
+# already, because making them takes a time that is random and the same for all.
+for name, keys in (("new", False), ("keys", True)):
+    new = out / f"{name}.img"
+    sh("cp", "--sparse=always", out / "disk.img", new)
+    for c in ["rm /etc/machine-id"] + [f"rm /etc/ssh/{p.name}" for p in (root / "etc/ssh").glob("ssh_host_*") if not keys]:
+        sh("debugfs", "-w", "-R", c, new, stderr=subprocess.DEVNULL)
+    sh("chmod", "666", new)

@@ -22,6 +22,7 @@ CASES = {
     "16-cpu": (20, "", 16, 2048, "do=boot", [], ""),
     "512-mb": (20, "", 4, 512, "do=boot", [], ""),
     "first": (20, "", 4, 2048, "do=boot", [], "new"),
+    "first-keys": (20, "", 4, 2048, "do=boot", [], "keys"),
     "power-cut": (20, "", 4, 2048, "do=boot", [], "cut"),
     "hang": (20, "-hang", 4, 2048, "do=boot", [], ""),
     "real": (6, "-real", 4, 2048, "do=boot ask=1", [], ""),
@@ -36,6 +37,9 @@ CASES = {
     "full-20-bare": (20, "-plain-bare", 4, 2048, "do=full", [], ""),
     "full-200-bare": (200, "-plain-bare", 4, 2048, "do=full", [], ""),
 }
+
+
+NEW = ("new", "keys")
 
 
 def boot(images, disk, init, case, limit=90, cut=False, words=""):
@@ -99,8 +103,8 @@ def before(images, init, n, kind):
 def one(images, init, case, show):
     d = pathlib.Path(tempfile.mkdtemp(prefix="inits."))
     how = CASES[case][6]
-    if how == "new":  # never started, no keys, no machine id
-        disk(d / "disk", pathlib.Path(images) / "new.img", "raw")
+    if how in NEW:  # never started, no machine id, and with "new" no keys for SSH either
+        disk(d / "disk", pathlib.Path(images) / f"{how}.img", "raw")
     else:
         disk(d / "disk", before(images, init, *CASES[case][:2]), "qcow2")
         if how == "cut":
@@ -152,7 +156,7 @@ def table(res):
             print(line)
 
 
-WORDS = {"real": "twelve servers of Debian", "real-slow-disk": "the same, slow disk", "real-first": "the same, very first start", "real-2-cpu": "the same, 2 processors", "bare": "SSH and nothing else", "20": "20 services", "200": "200 services", "20-plain": "20 services, output not kept", "200-plain": "200 services, output not kept", "slow-disk": "20 services, slow disk (25 MB/s, 400 requests/s)", "1-cpu": "20 services, 1 processor", "2-cpu": "20 services, 2 processors", "16-cpu": "20 services, 16 processors", "512-mb": "20 services, 512 MB of memory", "first": "20 services, very first start", "power-cut": "20 services, after a power cut", "hang": "20 services and one that hangs in its start"}
+WORDS = {"real": "twelve servers of Debian", "real-slow-disk": "the same, slow disk", "real-first": "the same, very first start", "real-2-cpu": "the same, 2 processors", "bare": "SSH and nothing else", "20": "20 services", "200": "200 services", "20-plain": "20 services, output not kept", "200-plain": "200 services, output not kept", "slow-disk": "20 services, slow disk (25 MB/s, 400 requests/s)", "1-cpu": "20 services, 1 processor", "2-cpu": "20 services, 2 processors", "16-cpu": "20 services, 16 processors", "512-mb": "20 services, 512 MB of memory", "first": "20 services, very first start", "first-keys": "the same, SSH's keys made beforehand", "power-cut": "20 services, after a power cut", "hang": "20 services and one that hangs in its start"}
 
 
 def markdown(res):
@@ -210,7 +214,7 @@ if __name__ == "__main__":
         raise SystemExit
     # Side by side, because nobody measures these.
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        list(pool.map(lambda x: before(o.images, *x), sorted({(i, *CASES[c][:2]) for c in o.case for i in o.init if CASES[c][6] != "new" and there(i, c)})))
+        list(pool.map(lambda x: before(o.images, *x), sorted({(i, *CASES[c][:2]) for c in o.case for i in o.init if CASES[c][6] not in NEW and there(i, c)})))
     begin, res = time.time(), []
     for r in range(o.rounds):
         for c in o.case:
