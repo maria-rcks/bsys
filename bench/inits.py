@@ -192,7 +192,7 @@ def markdown(res):
     rows("Until SSH answers, ms after the kernel", [(WORDS[c], c, "own_ssh") for c in order])
     rows("Until the last service runs, ms from the kernel's start", [(WORDS[c], c, "boot_last") for c in order if c != "bare"])
     rows("Until the last service runs, ms after the kernel", [(WORDS[c], c, "own_last") for c in order if c != "bare"])
-    rows("Until the machine is off, ms", [(WORDS[c], c, "off") for c in order])
+    rows("Until the machine is off, ms", [(WORDS[c], c, "off") for c in order] + [("20 services, after it has run for a while", "full-20", "off"), ("200 services, after it has run for a while", "full-200", "off")])
     rows("What a start with 20 services takes", [("processes started", "20", "boot_forks"), ("system calls, with those of the services", "trace", "boot_calls"), ("processor time, ms", "20", "boot_cpu")])
     for c, n in (("full-20", "20 services"), ("full-200", "200 services"), ("full-200-plain", "200 services, output not kept")):
         rows(f"While running, {n}", [("memory of its processes, KB", c, "rest_pss"), ("its processes", c, "rest_procs"), ("processor time in 8 idle seconds, ms", c, "idle_cpu"), ("wakeups in 8 idle seconds", c, "idle_wakes"), ("a killed service runs again after, ms", c, "crash_mean"), ("stop one, ms", c, "one_stop"), ("start one, ms", c, "one_start"), ("stop all, ms", c, "all_stop"), ("start all, ms", c, "all_start"), ("restart one, ms", c, "again_one"), ("restart all, ms", c, "again_all")])
