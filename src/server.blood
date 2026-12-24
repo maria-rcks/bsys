@@ -600,6 +600,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
                 if replace_file("${s.e.run}/units", "${join(units, "\n")}\n", 384, false) == 0 { let _ = neighbour(["bsys-shelf", "shelf", "${s.e.run}/units"], []) }
             }
             s.e.x.shelf.clear()
+            s.e.trim()
         }
         if s.dog.next > 0 && now >= s.dog.next { s.feed(now) }
         let next = s.e.next_deadline()

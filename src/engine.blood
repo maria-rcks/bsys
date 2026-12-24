@@ -554,6 +554,21 @@ pub fn Engine.step(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
     e.queue.clear()
 }
 
+/// After the start nearly nothing is added to the graph anymore.
+pub fn Engine.trim(mut e: Engine) {
+    for r in mut e.r {
+        r.prev = tight(r.prev)
+        r.next = tight(r.next)
+        r.req = tight(r.req)
+        r.want = tight(r.want)
+        r.needed = tight(r.needed)
+        r.bound = tight(r.bound)
+        r.parts = tight(r.parts)
+        r.foes = tight(r.foes)
+        r.starts = tight(r.starts)
+    }
+}
+
 fn Engine.try_job(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
     let job = e.r[i].job
     if job == .Idle || e.r[i].began { return }

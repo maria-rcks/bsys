@@ -249,8 +249,20 @@ pub fn load_unit(x: Index, f: Facts, name: str) -> Unit needs { Sys, std.os.Libc
         if !exists("/sys/fs/smackfs") { u.unsafe_.retain { w => !w.starts_with("Smack") } }
     }
     finish(mut u, f)
+    // Hundreds of units stay in memory, each with a dozen short lists, and a list that grew has room for more.
+    u.required = tight(u.required)
+    u.wants = tight(u.wants)
+    u.conflicts = tight(u.conflicts)
+    u.before = tight(u.before)
+    u.after = tight(u.after)
+    u.dropins = tight(u.dropins)
+    u.wanted_by = tight(u.wanted_by)
+    u.start = [Command { path: c.path.clone(), args: tight(c.args), may_fail: c.may_fail, raw_env: c.raw_env, full_rights: c.full_rights, keep_user: c.keep_user } for c in u.start]
     u
 }
+
+/// The same list without room to grow.
+pub fn tight<T: std.Clone>(v: Vec<T>) -> Vec<T> { if v.len() == 0 { [] } else { v.clone() } }
 
 /// All drop-in files for a unit, in the order they count. A file in an earlier folder hides those
 /// of the same name in later ones.
