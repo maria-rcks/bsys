@@ -43,8 +43,10 @@ def boot(images, disk, init, case, limit=90, cut=False, words=""):
     drive = f"file={disk},if=none,id=d,cache=unsafe,discard=unmap"
     if "throttle" in more:  # like a slow memory card: 25 MB and 400 requests a second
         drive += ",throttling.bps-total=26214400,throttling.iops-total=400"
+    # All memory from the start: else the host looks for it when the machine first touches it, and that stopped
+    # whole machines for up to 0.4 s in the middle of a measurement.
     t = time.perf_counter()
-    p = subprocess.Popen(["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", str(cpus), "-m", str(mem), "-nographic", "-no-reboot", "-nodefaults", "-serial", "stdio", "-kernel", f"{images}/vmlinuz", "-initrd", f"{images}/initrd",
+    p = subprocess.Popen(["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", str(cpus), "-m", str(mem), "-mem-prealloc", "-nographic", "-no-reboot", "-nodefaults", "-serial", "stdio", "-kernel", f"{images}/vmlinuz", "-initrd", f"{images}/initrd",
                           "-append", f"console=ttyS0 quiet panic=-1 bench={init}/{n}{kind} n={n} {do} {words}", "-drive", drive, "-device", "virtio-blk-pci,drive=d"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     text, off = b"", None
     os.set_blocking(p.stdout.fileno(), False)
