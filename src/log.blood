@@ -12,6 +12,9 @@ namespace bsys
 const FILE_SIZE: u64 = 134_217_728
 const BLOCK: u64 = 262_144
 const LINE_MAX: u64 = 65_536
+const SMALL: u64 = 4096
+
+priv fn grow(mut b: std.bytes.Bytes) { if b.len() < 65536 { b = std.bytes.Bytes.zeroed(65536) } }
 
 /// With `loud`, for `journal+console`, its lines also gather in `echo` on their way to the console.
 priv struct Pipe { fd: i32, unit: str, ident: str, part: std.bytes.Bytes, over: bool = false, loud: bool = false, echo: str = "" }
@@ -74,12 +77,14 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         if kmsg >= 0 { watch(ep, kmsg, 5, 0) }
     }
     let last_kernel = number((read_text("$run/kernel") ?? "").trim()) ?? 0
-    let b = std.bytes.Bytes.zeroed(65536)
+    // Large only while there is much to read, or a message that must fit as a whole.
+    let b = std.bytes.Bytes.zeroed(SMALL)
     let ev: [u32; 192] = [0; 192]
     let ending = false
     let sync_at: u64 = 0
     loop {
         let ms: i32 = if ending { 0 } else if blind { 500 } else if g.dirty { 1000 } else { -1 }
+        if ms < 0 && b.len() > SMALL { b = std.bytes.Bytes.zeroed(SMALL) }
         let n = rested(Sys.c_epoll_wait(ep, mut ev, 64, ms))
         if blind {
             find_pipes(pipes_dir, ep, mut pipes)
@@ -93,7 +98,8 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
                 1 => {
                     let i = ev[k * 3 + 1].to_u64()
                     if i >= pipes.len() || pipes[i].fd < 0 { continue }
-                    let got = read(pipes[i].fd, mut b.slice_mut(0, 65536))
+                    let room = b.len()
+                    let got = read(pipes[i].fd, mut b.slice_mut(0, room))
                     if got > 0 { take(b.view_range(0, got.to_u64()), mut pipes[i], when, mut out, mut units) }
                     if pipes[i].echo.len() > 0 {
                         // A console that is busy or gone holds up nobody.
@@ -108,8 +114,9 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
                         pipes[i] = Pipe { fd: -1, unit: "", ident: "", part: std.bytes.Bytes.new() }
                     }
                     if out.len() > 1 << 19 { g.put(mut out, mut units, time_) }
+                    if got == room.to_i64() { grow(mut b) }
                 }
-                2 => { while read(ino, mut b.slice_mut(0, 65536)) > 0 {}; find_pipes(pipes_dir, ep, mut pipes) }
+                2 => { let room = b.len(); while read(ino, mut b.slice_mut(0, room)) > 0 {}; find_pipes(pipes_dir, ep, mut pipes) }
                 3 => {
                     let got = read(sig, mut b.slice_mut(0, 128))
                     if got == 128 && std.bytes.load_u32_le(b, 0) == 15 { ending = true }
@@ -117,6 +124,7 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
                     if got == 128 && std.bytes.load_u32_le(b, 0) == 10 && g.fd >= 0 { let _ = Sys.c_fsync(g.fd); g.dirty = false }
                 }
                 4 => {
+                    grow(mut b)
                     let fd = ev[k * 3 + 1].to_i32()
                     for _ in 0..256 {
                         let .Some(m) = receive(fd, mut b) else { break }
@@ -130,6 +138,7 @@ pub fn logger(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
                     }
                 }
                 5 => {
+                    grow(mut b)
                     let was = last_kernel
                     for _ in 0..4096 {
                         let got = read(kmsg, mut b.slice_mut(0, 65536))
