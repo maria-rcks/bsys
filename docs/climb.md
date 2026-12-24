@@ -49,6 +49,7 @@ Median of 3 boots, ms from the kernel's start, before any change:
 - **What the size step costs:** unpacking the kernel's package takes 9% more processor time (3.8 to 4.2 billion cycles, with fewer instructions but more mispredicted jumps). Two other packages take the same time as before. Leaving more functions fast didn't bring it back.
 - **Several helpers that make the processes of a wave side by side:** in a small test in C 62 to 38 ms for 200, but in bsys nothing (87, 82 and 87 ms with one, four and four without precedence). All processors are busy anyway while 200 services start.
 - **`clone3` with shared memory** (like `vfork`), in a small test in C in a machine like the one of the benchmark: 41 to 48 ms for 200 instead of 50 to 62, but only with four helpers. With one it takes twice as long. It needs assembly.
+- **The program's own pages first in the list that is read ahead:** no difference on the slow disk (140 and 144 ms, SSH 529 and 534).
 - **Collecting restarts for up to 2 ms, to make them in larger waves:** no difference (114 and 104 ms).
 - **Keeping the group during a restart**, measured again: 82 and 86 ms, within the noise.
 - **No small read-ahead while the very first start is learned from:** that start stays the same (SSH 330 and 329 ms), but later ones on a slow disk get slower, 551 to 701 ms, because the list then holds much more than was needed.
