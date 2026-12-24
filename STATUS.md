@@ -16,8 +16,8 @@
 
 | Check | Result |
 |---|---|
-| `check/like_systemd.py`: 58 units started, run and stopped by systemd and by bsys | 999 of 1,000 answers the same. The other one is Ubuntu's extra `/snap/bin` in `PATH` |
-| the same, while bsys's manager is killed about 20 times | 999 of 1,000, in ten runs of ten |
+| `check/like_systemd.py`: 58 units started, run and stopped by systemd and by bsys | 997 of 1,000 answers the same. One is Ubuntu's extra `/snap/bin` in `PATH`. The other two are one service of `Type=forking` whose process is gone at once: bsys gives `ExecMainCode` 1, systemd 0 |
+| the same, while bsys's manager is killed about 20 times | 997 of 1,000, the same three |
 | `check/archive_units.py`: all 2,320 system units of Debian's archive read by both | 24,550 of 24,742 values the same |
 | `check/escape.py`: a program tries to break out in 121 ways, locked in by 66 units, under both | nothing gets out of bsys that systemd stops. bsys stops 12 more |
 | `check/unsafe.sh`: the refusal, dynamic users, credentials | 14 of 14 |
