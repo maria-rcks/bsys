@@ -153,6 +153,15 @@ static void witness(double born, int n, const char *what) {
       else if (can) out("AGAIN one=%.2f\n", again[0]);
     }
   }
+  if (!strcmp(what, "loop")) { /* the same three orders again and again in one start, for work on them */
+    sleep(4); int rounds = atoi(word("rounds", "15"));
+    for (int j = 0; j < rounds; j++) {
+      double t = now(); int p = order("stop-all"); double r = until_gone(0, n), stop = now() - t; waitpid(p, 0, 0); usleep(150000); while (hear(&h, 0)) {}
+      t = now(); p = order("start-all"); double start = until_there(n, 20000) - t; waitpid(p, 0, 0); usleep(150000); while (hear(&h, 0)) {}
+      t = now(); p = order("restart-all"); double again = until_there(n, 40000) - t; waitpid(p, 0, 0); usleep(150000);
+      out("LOOP stop=%.2f start=%.2f again=%.2f\n", r < 0 ? -1 : stop, start, again);
+    }
+  }
   sleep(atoi(word("stay", "0"))); /* some systems prepare the next start when this one is over */
   out("OFF\n"); order("off"); for (;;) pause();
 }

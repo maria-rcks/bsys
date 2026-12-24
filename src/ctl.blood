@@ -68,15 +68,18 @@ pub fn read_props(text: str) -> Vec<Props> {
 priv struct Ctl {
     user: bool, all: bool, quiet: bool, plain: bool, no_legend: bool, now: bool, no_block: bool, force: bool, full: bool, value: bool, runtime: bool
     global: bool, types: Vec<str>, states: Vec<str>, props: Vec<str>, output: str, signal: str, whom: str, lines: u64, root: str, no_reload: bool, words: Vec<str>, wait: bool, dry: bool, when_: str, preset_mode: str
-    system: bool, f: Facts, run: str
+    system: bool, run: str
 }
+
+/// Only for those who need them: they take longer to gather than a request takes.
+fn Ctl.machine(c: Ctl) -> Facts needs { Sys, std.os.Libc, std.sys.Env } { facts(c.system, c.run) }
 
 pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, std.tasks.Tasks } {
     let system = !has(args, "--user") && (Sys.c_getuid() == 0 || exists("/run/bsys/control") || env("BSYS_RUN") is .None)
     let run = run_folder(system)
     let c = Ctl {
         user: !system, all: false, quiet: false, plain: false, no_legend: false, now: false, no_block: false, force: false, full: false, value: false, runtime: false, global: false
-        types: [], states: [], props: [], output: "", signal: "TERM", whom: "all", lines: 10, root: "", no_reload: false, words: [], wait: false, dry: false, when_: "", preset_mode: "full", system, f: facts(system, run), run: run.clone()
+        types: [], states: [], props: [], output: "", signal: "TERM", whom: "all", lines: 10, root: "", no_reload: false, words: [], wait: false, dry: false, when_: "", preset_mode: "full", system, run: run.clone()
     }
     let i: u64 = 0
     let only_words = false
@@ -326,7 +329,8 @@ fn Ctl.is_state(c: Ctl, names: Vec<str>, good: Vec<str>) -> u8 needs { Sys, std.
 }
 
 fn Ctl.index(c: Ctl) -> Index needs { Sys, std.os.Libc, std.sys.Env } {
-    let paths = unit_paths(c.system, c.f)
+    let f = c.machine()
+    let paths = unit_paths(c.system, f)
     if c.root.len() > 0 { paths = ["${c.root}$p" for p in paths] }
     read_index(paths)
 }
@@ -364,11 +368,12 @@ pub fn file_state(x: Index, f: Facts, name: str) -> str needs { Sys, std.os.Libc
 }
 
 fn Ctl.is_enabled(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let f = c.machine()
     if names.len() == 0 { complain("Too few arguments."); return 1 }
     let x = c.index()
     let any = false
     for n in full_names(names, "service") {
-        let s = file_state(x, c.f, n)
+        let s = file_state(x, f, n)
         if !c.quiet { say("$s\n") }
         if has(["enabled", "enabled-runtime", "static", "alias", "indirect", "generated"], s) { any = true }
         if s == "not-found" && names.len() == 1 { return 4 }
@@ -419,6 +424,7 @@ priv fn show_short(us: u64) -> str {
 }
 
 fn Ctl.show(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let f = c.machine()
     if names.len() == 0 && !c.all {
         let all: Vec<(str, str)> = [("Version", "257 (bsys)"), ("Architecture", "x86-64"), ("Virtualization", if virtual_kind().1 == "none" { "" } else { virtual_kind().1 }), ("ControlGroup", ""), ("DefaultTimeoutStartUSec", "1min 30s"), ("SystemState", c.state_word())]
         for p in all { if c.props.len() == 0 || has(c.props, p.0) { say(if c.value { "${p.1}\n" } else { "${p.0}=${p.1}\n" }) } }
@@ -431,7 +437,7 @@ fn Ctl.show(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env
         if i > 0 { out.push_byte('\n') }
         let p = all[i].clone()
         for k in ["StateChange", "ActiveEnter", "ActiveExit", "InactiveEnter", "InactiveExit"] { p.add("${k}Timestamp", day_time(p.get("${k}TimestampMonotonic"))) }
-        if c.props.len() == 0 || has(c.props, "UnitFileState") { let s = file_state(x, c.f, p.get("Id")); p.add("UnitFileState", if s == "not-found" { "" } else { s }) }
+        if c.props.len() == 0 || has(c.props, "UnitFileState") { let s = file_state(x, f, p.get("Id")); p.add("UnitFileState", if s == "not-found" { "" } else { s }) }
         if p.get("ControlGroup").len() > 0 {
             let g = "$CG_TOP${p.get("ControlGroup")}"
             for m in [("MemoryCurrent", "memory.current"), ("MemoryPeak", "memory.peak"), ("TasksCurrent", "pids.current")] { p.add(m.0, if read_text("$g/${m.1}") is .Some(v) { v.trim() } else { "[not set]" }) }
@@ -452,11 +458,12 @@ fn Ctl.show(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env
 }
 
 fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, std.tasks.Tasks } {
+    let f = c.machine()
     if names.len() == 0 {
         let .Some(all) = c.fetch([]) else { return no_manager() }
         let failed: u64 = 0
         for p in all { if p.get("ActiveState") == "failed" { failed += 1 } }
-        say("● ${c.f.host}\n    State: ${c.state_word()}\n    Units: ${all.len()} loaded\n   Failed: $failed units\n    Since: ${show_time(wall() - std.num.min(mono(), wall()))}; ${show_short(mono())} ago\n  systemd: 257 (bsys)\n")
+        say("● ${f.host}\n    State: ${c.state_word()}\n    Units: ${all.len()} loaded\n   Failed: $failed units\n    Since: ${show_time(wall() - std.num.min(mono(), wall()))}; ${show_short(mono())} ago\n  systemd: 257 (bsys)\n")
         return 0
     }
     let .Some(all) = c.fetch(c.matched(names)) else { return no_manager() }
@@ -470,7 +477,7 @@ fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.E
         if p.get("LoadState") == "not-found" && active == "inactive" { complain("Unit $id could not be found."); if code == 0 { code = 4 }; continue }
         let dot = match active { "active" | "reloading" | "activating" => "●", "failed" => "×", _ => "○" }
         let out = "$dot $id - ${p.get("Description")}\n"
-        let st = file_state(x, c.f, id)
+        let st = file_state(x, f, id)
         let load = p.get("LoadState")
         if load == "loaded" { out.push("     Loaded: loaded (${p.get("FragmentPath")}; $st)\n") } else { out.push("     Loaded: $load ${if p.get("LoadError").len() > 0 { "(Reason: ${p.get("LoadError")})" } else { "" }}\n") }
         if p.get("DropInPaths").len() > 0 { out.push("    Drop-In: ${p.get("DropInPaths").replace(" ", "\n             ")}\n") }
@@ -574,6 +581,7 @@ fn Ctl.list_units(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
 }
 
 fn Ctl.list_files(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let f = c.machine()
     let x = c.index()
     let all: Vec<str> = []
     x.files.for_each { n, p => all.push(n.clone()) }
@@ -582,7 +590,7 @@ fn Ctl.list_files(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.s
     for n in all {
         if c.types.len() > 0 && !has(c.types, type_of(n)) { continue }
         if names.len() > 0 { let hit = false; for w in names { if glob(w, n) { hit = true } }; if !hit { continue } }
-        let s = file_state(x, c.f, n)
+        let s = file_state(x, f, n)
         if c.states.len() > 0 && !has(c.states, s) { continue }
         rows.push([n.clone(), s.clone(), if s == "enabled" || s == "disabled" { if c.preset_says(n) { "enabled" } else { "disabled" } } else { "-" }])
     }
@@ -655,10 +663,11 @@ priv fn branch(all: Vec<Props>, name: str, lead: str, mut seen: Vec<str>) needs 
 }
 
 fn Ctl.cat(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let f = c.machine()
     let x = c.index()
     let first = true
     for n in full_names(names, "service") {
-        let u = load_unit(x, c.f, real_name(x, n))
+        let u = load_unit(x, f, real_name(x, n))
         if u.fragment.len() == 0 && u.dropins.len() == 0 { complain("No files found for $n."); return 1 }
         let files: Vec<str> = if u.fragment.len() > 0 { [u.fragment.clone()] } else { [] }
         for d in u.dropins { files.push(d.clone()) }
@@ -695,9 +704,10 @@ fn Ctl.preset_says(c: Ctl, name: str) -> bool needs { Sys, std.os.Libc } {
 
 /// enable, disable, mask and the like: all of them only make or remove links.
 fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
+    let f = c.machine()
     if names.len() == 0 { complain("Too few arguments."); return 1 }
     let x = c.index()
-    let top = if c.runtime { if c.system { "/run/systemd/system" } else { "${c.f.run_dir}/systemd/user" } } else if c.system { "/etc/systemd/system" } else if c.global { "/etc/systemd/user" } else { "${c.f.conf_dir}/systemd/user" }
+    let top = if c.runtime { if c.system { "/run/systemd/system" } else { "${f.run_dir}/systemd/user" } } else if c.system { "/etc/systemd/system" } else if c.global { "/etc/systemd/user" } else { "${f.conf_dir}/systemd/user" }
     if env("SYSTEMD_UNIT_PATH") is .Some(_) && x.paths.len() > 0 { top = x.paths[0].clone() } else { top = "${c.root}$top" }
     let code: u8 = 0
     let todo = full_names(names, "service")
@@ -725,7 +735,7 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
             continue
         }
         if readlink(path) == .Some("/dev/null") { if verb == "preset" { continue }; complain("Failed to $verb unit: Unit $path is masked"); code = 1; continue }
-        let u = load_unit(x, c.f, n)
+        let u = load_unit(x, f, n)
         let on = if verb == "preset" { c.preset_says(n) } else { verb != "disable" }
         // Debian enables a new service this way, and nothing that is enabled may go off with it.
         if verb == "preset" && (c.preset_mode == "enable-only" && !on || c.preset_mode == "disable-only" && on) { continue }

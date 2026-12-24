@@ -15,8 +15,8 @@ pub fn main() -> u8 {
 pub struct Call { verb: str, args: Vec<str> }
 
 priv fn words_given() -> Call needs { std.sys.Env } {
-    let args: Vec<str> = []
-    while std.os.arg_bytes(args.len()) is .Some(w) { args.push(std.text.from_utf8_lossy(w)) }
+    // All at once: asking for one after the other takes memory from the kernel each time.
+    let args: Vec<str> = [std.text.from_utf8_lossy(w) for w in std.os.args_bytes()]
     let me = if std.os.argv0_bytes() is .Some(w) { base_of(std.text.from_utf8_lossy(w)) } else { "bsys" }
     // On the start disk it is `/init`, and gets words of the kernel's command line.
     if me == "init" && std.os.argv0_bytes() is .Some(w) && std.text.from_utf8_lossy(w) == "/init" { return Call { verb: "start-machine", args } }

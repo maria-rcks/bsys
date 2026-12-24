@@ -466,6 +466,8 @@ fn Server.restore(mut s: Server) -> bool needs { Sys, std.os.Libc, std.sys.Env }
         }
         if s.e.u[i].kind == .Socket && s.e.r[i].fds.len() == 0 && (sub == .Listening || sub == .Triggered) { let _ = s.e.listen(i) }
         match sub { .StopSigterm | .StopSigkill | .FinalSigterm | .FinalSigkill => s.e.killing.push(i), _ => () }
+        // The crash may have come between the signal for the main process and those for the others.
+        if (sub == .StopSigterm || sub == .FinalSigterm) && s.e.u[i].kill_mode == .Group { s.e.rest.push((i, sub, 0)) }
         // An interrupted job goes on.
         match l[5][0..at_byte(l[5], ' ')].clone() {
             "start" => { s.e.r[i].job = .Start; s.e.r[i].began = sub.active() == .Activating && sub != .AutoRestart }
@@ -564,6 +566,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             for l in std.mem.replace(mut s.e.news, []) { if s.listener >= 0 && write(s.listener, l) != 0 { close(s.listener); s.listener = -1 } }
         }
         if !s.told && s.boot && s.e.prepare() { ms = 0 }
+        if s.e.rest.len() > 0 { ms = 0 }
         // Who comes in and says nothing has to go again.
         let quiet_: Vec<i32> = []
         for c in s.callers { if !c.asked { if c.since + 10 * SEC <= now { quiet_.push(c.fd) } else if ms < 0 || ms > 1000 { ms = 1000 } } }
@@ -575,6 +578,7 @@ fn Server.loop_(mut s: Server) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
             if k >= 64 { break }
             s.event(ev[k * 3 + 2], ev[k * 3 + 1].to_u64())
         }
+        if s.e.rest.len() > 0 { s.e.signal_rest(n <= 0) }
         s.e.deadlines()
         if s.e.killing.len() > 0 { s.e.look_at_killing() }
         continue()

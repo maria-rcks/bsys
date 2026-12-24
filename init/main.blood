@@ -140,6 +140,9 @@ priv fn run() -> u8 needs { Sys, std.sys.Env } {
         // Collect everything that ended.
         let flags: i32 = if deaf && (manager > 0 || useless) { 0 } else { 1 }
         let any = false
+        // Those that ended together are told together: each word wakes the manager.
+        let news: [i32; 128] = [0; 128]
+        let told: u64 = 0
         loop {
             let status: i32 = 0
             let pid = Sys.waitpid(-1, mut status, flags)
@@ -161,11 +164,12 @@ priv fn run() -> u8 needs { Sys, std.sys.Env } {
                 quick = if now() < born.wrapping_add(200) { if quick < 1000 { quick.wrapping_add(1) } else { quick } } else { 0 }
                 again = if quick <= 3 { 0 } else { now().wrapping_add(1000) }
             } else {
-                let record: [i32; 2] = [pid, status]
-                let _ = Sys.write2(ends[1], record, 8)
+                if told < 127 { news[told] = pid; news[told + 1] = status; told += 2 }
+                if told >= 128 { let _ = Sys.write2(ends[1], news, 512); told = 0 }
             }
             continue()
         }
+        if told > 0 { let _ = Sys.write2(ends[1], news, told * 4) }
         if manager <= 0 && !useless && now() >= again {
             manager = start(path, argv, envp, ends, none)
             born = now()
