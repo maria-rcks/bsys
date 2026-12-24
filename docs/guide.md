@@ -17,6 +17,6 @@ Fastest or smallest in 34 of 81 tests, tied in 26, behind in 21. bsys is behind 
 | `init/` | process 1 |
 | `src/` | everything else |
 | `pam/` | the login module |
-| `build/` | `build/build.sh` makes everything in `out/`. Needs Blood 0.0.20, clang, lld, musl-dev and libpam0g-dev |
+| `build/` | `build/build.sh` makes everything in `out/`. Needs Blood 0.0.22, clang, lld, musl-dev and libpam0g-dev |
 | `check/` | comparisons with systemd, and machines that are broken on purpose |
 | `bench/` | the measurements |

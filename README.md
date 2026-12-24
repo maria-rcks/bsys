@@ -19,7 +19,7 @@ Fastest or smallest in 34 of 81 tests, tied in 26, behind in 21. It is behind in
 ## Build
 
 ```sh
-build/build.sh        # needs Blood 0.0.20, clang, lld, musl-dev and libpam0g-dev; makes out/
+build/build.sh        # needs Blood 0.0.22, clang, lld, musl-dev and libpam0g-dev; makes out/
 ```
 
 [In detail](docs/guide.md) · [How it works](DESIGN.md) · [What works](STATUS.md)
