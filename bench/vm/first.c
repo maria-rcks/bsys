@@ -95,9 +95,21 @@ static int order(const char *what) {
   if (!pid) { signal(SIGCHLD, SIG_DFL); if (chroot("/proc/1/root") || chdir("/")) _exit(1); int z = open("/dev/null", O_RDWR); dup2(z, 0); dup2(z, 1); dup2(z, 2); setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1); execv(v[0], v); _exit(127); }
   return pid;
 }
+/* The handles are opened before the order to stop: a process that is gone by then has none, and nobody could wait for it. */
+static int held[1000];
+static void hold(int from, int to) { for (int i = from; i < to; i++) held[i] = syscall(SYS_pidfd_open, pids[i], 0); }
 static double until_gone(int from, int to) {
-  int fd[1000]; for (int i = from; i < to; i++) fd[i] = syscall(SYS_pidfd_open, pids[i], 0);
-  return fd[from] < 0 ? -1 : ({ for (int i = from; i < to; i++) { struct pollfd p = {fd[i], POLLIN, 0}; if (poll(&p, 1, 40000) < 1) return -1; close(fd[i]); } 0; });
+  double r = 0;
+  for (int i = from; i < to; i++) {
+    struct pollfd p = {held[i], POLLIN, 0};
+    if (held[i] < 0) { out("LEFT %d: %d was gone before the order\n", i, pids[i]); r = -1; continue; }
+    if (r == 0 && poll(&p, 1, 40000) < 1) {
+      char f[60], b[2000]; snprintf(f, sizeof f, "/proc/%d/stat", pids[i]); if (read_file(f, b, sizeof b) <= 0) b[0] = 0; b[80] = 0;
+      out("LEFT %d: %d is still there: %s\n", i, pids[i], b); r = -1;
+    }
+    close(held[i]);
+  }
+  return r;
 }
 static double until_there(int count, double limit) { struct hello h; double last = 0, end = now() + limit; while (count > 0) { if (now() > end) return -1; if (hear(&h, 100)) { pids[h.index] = h.pid; if (h.at > last) last = h.at; count--; } } return last; }
 
@@ -137,7 +149,7 @@ static void witness(double born, int n, const char *what) {
       const char *k[] = {"one", "all"};
       for (int j = 0; j < 2; j++) {
         int to = j ? n : 1; char w[20]; double t; int p;
-        snprintf(w, sizeof w, "stop-%s", k[j]); t = now(); p = order(w); if (!p) break;
+        snprintf(w, sizeof w, "stop-%s", k[j]); hold(0, to); t = now(); p = order(w); if (!p) break;
         double r = until_gone(0, to); double gone = r < 0 ? -1 : now() - t; waitpid(p, 0, 0); usleep(500000);
         while (hear(&h, 0)) {}
         snprintf(w, sizeof w, "start-%s", k[j]); t = now(); p = order(w); r = until_there(to, 20000);
@@ -156,7 +168,7 @@ static void witness(double born, int n, const char *what) {
   if (!strcmp(what, "loop")) { /* the same three orders again and again in one start, for work on them */
     sleep(4); int rounds = atoi(word("rounds", "15"));
     for (int j = 0; j < rounds; j++) {
-      double t = now(); int p = order("stop-all"); double r = until_gone(0, n), stop = now() - t; waitpid(p, 0, 0); usleep(150000); while (hear(&h, 0)) {}
+      hold(0, n); double t = now(); int p = order("stop-all"); double r = until_gone(0, n), stop = now() - t; waitpid(p, 0, 0); usleep(150000); while (hear(&h, 0)) {}
       t = now(); p = order("start-all"); double start = until_there(n, 20000) - t; waitpid(p, 0, 0); usleep(150000); while (hear(&h, 0)) {}
       t = now(); p = order("restart-all"); double again = until_there(n, 40000) - t; waitpid(p, 0, 0); usleep(150000);
       out("LOOP stop=%.2f start=%.2f again=%.2f\n", r < 0 ? -1 : stop, start, again);
