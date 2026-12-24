@@ -18,6 +18,18 @@ run broken 120 "" broken; run asked 120 "" asked; run tools 120 "" tools; run pa
 for p in redis-server:redis-server.service memcached:memcached.service at:atd.service postgresql-common:postgresql.service mariadb-server:mariadb.service haproxy:haproxy.service; do run packages 240 "pkg=$p" "package-${p%%:*}"; done
 wait
 for c in repair watchdog; do check/$c.sh "$img" > "$w/$c" 2>&1; echo "=== end" >> "$w/$c"; done
+# The kernel hurries while the machine starts (/sys/kernel/rcu_expedited). That ends with the start, also when the
+# manager is killed in the middle of it, and what the kernel's own line says is left alone.
+own=$(mktemp -d); trap 'rm -rf "$own"' EXIT
+cat > "$own/hurry.sh" <<'S'
+echo; is() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "BAD  $1: wanted '$3', got '$2'"; fi; }
+r=/sys/kernel/rcu_expedited; at=$(cat $r); over() { for i in $(seq 75); do [ -e /run/bsys/settled ] && break; sleep 0.2; done; sleep 0.5; echo "$(cat $r)$(ls /run/bsys/hurry 2>/dev/null)"; }
+if grep -q rcu_expedited=1 /proc/cmdline; then is "what the kernel's line says stays" "$(over)" 1
+else is "the kernel hurries during the start" "$at" 1; for k in 1 2 3; do kill -9 "$(pgrep -xf '/usr/lib/bsys/bsys manager')"; sleep 0.15; done; is "and not after it, with the manager killed three times" "$(over)" 0; fi
+is "the disk reads ahead as before" "$(cat /sys/block/vda/queue/read_ahead_kb)" 128
+echo "=== end"; systemctl poweroff
+S
+check/vm.sh "$img" bsys "$own/hurry.sh" 60 quiet > "$w/hurry" 2>&1 & check/vm.sh "$img" bsys "$own/hurry.sh" 60 "quiet rcupdate.rcu_expedited=1" > "$w/hurry-kept" 2>&1 & wait
 for f in "$w"/*; do count "$f" "$(basename "$f")"; done
 check/power.sh "$img" 8 | tee "$w/power"; [ "$(grep -c 'LEFT active active active' "$w/power")" = 8 ] || bad=1
 echo "consoles in $w"
