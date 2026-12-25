@@ -254,6 +254,29 @@ pub fn remount_fs() -> u8 needs { Sys, std.os.Libc } {
     code
 }
 
+/// Copy both times from /usr without changing the contents of either marker.
+pub fn update_done() -> u8 needs { Sys, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if Sys.c_stat(b"/usr\0", mut st) != 0 { complain("can't stat /usr"); return 1 }
+    // The two consecutive timespecs in Linux x86-64 stat are atime and mtime.
+    let times = st.words[9..13]
+    let status: u8 = 0
+    for path in ["/etc/.updated", "/var/.updated"] {
+        let err = try { Sys.c_utimensat(-100, cstr(path).view_of(), times, 0)? } catch { std.os.Errno { code } => code }
+        if err == 0 { continue }
+        if err == ENOENT {
+            let fd = open(path, O_WRONLY | O_CREAT | O_NONBLOCK | O_NOCTTY, 438)
+            if fd >= 0 {
+                let r = Sys.c_futimens(fd, times)
+                if Sys.c_close(fd) == 0 && r == 0 { continue }
+            }
+        }
+        complain("can't set the times of $path")
+        status = 1
+    }
+    status
+}
+
 pub fn user_sessions(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     if args.len() > 0 && args[0] == "stop" { return if replace_file("/run/nologin", "System is going down.\n", 420, false) == 0 { 0 } else { 1 } }
     for p in ["/run/nologin", "/etc/nologin"] { if exists(p) { let _ = unlink(p) } }

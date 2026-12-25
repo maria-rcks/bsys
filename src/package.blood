@@ -5,7 +5,7 @@ Package {
     deps: [Dep { name: "xz", source: .Blood }]
     ffi: Ffi {
         symbols: [
-            "read", "write", "pread", "pwrite", "open", "close", "fstat", "stat", "lstat", "fcntl", "access", "readlink", "symlink", "rename", "unlink", "link",
+            "read", "write", "pread", "pwrite", "open", "close", "fstat", "stat", "lstat", "utimensat", "futimens", "fcntl", "access", "readlink", "symlink", "rename", "unlink", "link",
             "mkdir", "rmdir", "chmod", "chown", "lchown", "fchmod", "ftruncate", "fsync", "mkfifo", "umask", "chdir", "chroot", "dup2", "dup3", "pipe2",
             "getdents", "getpid", "getppid", "getuid", "geteuid", "getgid", "setsid", "kill", "_exit", "execve", "waitpid", "syscall", "prctl", "nice",
             "setgroups", "setresuid", "setresgid", "setrlimit", "getrlimit", "sigfillset", "sigemptyset", "sigaddset", "sigprocmask", "signal", "signalfd",
