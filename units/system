@@ -449,7 +449,7 @@ ConditionNeedsUpdate=|/var
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/touch -r /usr /etc/.updated /var/.updated
+ExecStart=/usr/lib/systemd/systemd-update-done
 +++ sysinit.target.wants/systemd-update-done.service -> ../systemd-update-done.service
 === systemd-user-sessions.service
 [Unit]

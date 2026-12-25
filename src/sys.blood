@@ -13,6 +13,8 @@ pub shareable extern service Sys {
     fn c_fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat";
     fn c_stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "stat";
     fn c_lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "lstat";
+    fn c_utimensat(dir: i32, @ptr path: [u8], @ptr times: [i64], flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
+    fn c_futimens(fd: i32, @ptr times: [i64]) -> i32 = "futimens";
     fn c_fcntl(fd: i32, op: i32, ...arg: i64) -> i32 = "fcntl";
     fn c_access(@ptr path: [u8], mode: i32) -> i32 = "access";
     fn c_readlink(@ptr path: [u8], mut b: [u8]) -> i64 = "readlink";
