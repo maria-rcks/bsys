@@ -996,6 +996,7 @@ test "names keep their backslashes" {
 }
 
 test "a service file becomes a unit" {
+    assert !is_own_part("systemd-update-done.service")
     let f = Facts { system: true, uid: 0, gid: 0, user: "root", group: "root", home: "/root", shell: "/bin/sh", run_dir: "/run", state_dir: "/var/lib", cache_dir: "/var/cache", log_dir: "/var/log", conf_dir: "/etc", host: "box", machine: "m", boot: "b", release: "r", ram: 8 << 30, tasks: 20000 }
     let sets: Vec<Setting> = []
     let odd: Vec<str> = []
@@ -1013,7 +1014,7 @@ test "a service file becomes a unit" {
 
 /// Parts of systemd that bsys does itself. Their units exist, so that others can wait for them, but
 /// start nothing.
-const OWN_PARTS: [str; 16] = ["systemd-udevd-control.socket", "systemd-udevd-kernel.socket", "systemd-udev-trigger.service", "systemd-udev-load-credentials.service", "systemd-logind.service", "systemd-hostnamed.service", "systemd-timedated.service", "systemd-localed.service", "systemd-journald.service", "systemd-journald.socket", "systemd-journald-dev-log.socket", "systemd-journald-audit.socket", "systemd-journal-flush.service", "systemd-journal-catalog-update.service", "systemd-journald@.service", "systemd-update-done.service"]
+const OWN_PARTS: [str; 15] = ["systemd-udevd-control.socket", "systemd-udevd-kernel.socket", "systemd-udev-trigger.service", "systemd-udev-load-credentials.service", "systemd-logind.service", "systemd-hostnamed.service", "systemd-timedated.service", "systemd-localed.service", "systemd-journald.service", "systemd-journald.socket", "systemd-journald-dev-log.socket", "systemd-journald-audit.socket", "systemd-journal-flush.service", "systemd-journal-catalog-update.service", "systemd-journald@.service"]
 
 pub fn is_own_part(name: str) -> bool {
     for n in OWN_PARTS { if n == name { return true } }
