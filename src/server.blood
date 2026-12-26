@@ -829,6 +829,9 @@ fn Server.change(mut s: Server, k: u64, verb: str, args: Vec<str>) needs { Sys, 
         "reset-failed" => {
             for i in 0..s.e.u.len() {
                 if args.len() > 0 && !has(args, s.e.u[i].name) { continue }
+                // A running service stays in the same state. Save its reset too, so a
+                // replacement manager cannot put the old start limit back in force.
+                if s.e.r[i].starts.len() > 0 || s.e.r[i].restarts > 0 { s.e.save(i) }
                 s.e.r[i].starts.clear()
                 s.e.r[i].restarts = 0
                 if s.e.r[i].sub == .Failed { s.e.r[i].result = .Success; s.e.set(i, .Dead) }

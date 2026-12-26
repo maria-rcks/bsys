@@ -1,0 +1,140 @@
+"""Run as an ordinary user with python3 check/restart.py out/bsys.
+
+A private manager starts the service. We are the parent of both, so we can
+report real wait statuses on fd 3 even while replacing the manager.
+"""
+import os
+from pathlib import Path
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def request(verb, *args):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect(str(root / "run/control"))
+        client.sendall("\0".join([verb, "probe.service", *args]).encode())
+        client.shutdown(socket.SHUT_WR)
+        reply = client.makefile().read()
+        assert reply.startswith("0\n"), reply
+        return dict(line.split("=", 1) for line in reply.splitlines() if "=" in line)
+
+
+def wait_for(state, previous=0):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        info = request("show")
+        pid = int(info["MainPID"])
+        if info["SubState"] == state and (not previous or pid != previous):
+            if state == "running" and str(pid) not in Path("/proc/thread-self/children").read_text().split():
+                raise AssertionError("unexpected service pid")
+            return pid, int(info["NRestarts"])
+        if info["SubState"] == "failed":
+            break
+        time.sleep(.01)
+    raise AssertionError((state, info["SubState"], info["Result"], info["NRestarts"]))
+
+
+def manager():
+    ready = root / "ready"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
+        listener.bind(str(ready))
+        listener.settimeout(3)
+        process = subprocess.Popen(
+            [sys.argv[1], "manager", "--user", "probe.service"], pass_fds=(exits,),
+            env=dict(HOME=root, XDG_CONFIG_HOME=root, XDG_STATE_HOME=root,
+                     XDG_RUNTIME_DIR=root, SYSTEMD_UNIT_PATH=root, BSYS_RUN=root / "run",
+                     BSYS_LOG=root / "logs", BSYS_GROUPS="no", NOTIFY_SOCKET=ready,
+                     PATH="/usr/bin:/bin"))
+        listener.recv(1024)
+        ready.unlink()
+        return process
+
+
+def report_exit(pid):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        child, status = os.waitpid(pid, os.WNOHANG)
+        if child:
+            os.write(writer, struct.pack("ii", child, status))
+            return os.waitstatus_to_exitcode(status)
+        time.sleep(.01)
+    raise AssertionError("service did not exit")
+
+
+def check():
+    first = manager()
+    pid, count = wait_for("running")
+    assert count == 0
+    os.kill(pid, signal.SIGKILL)
+    report_exit(pid)
+    pid, count = wait_for("running", pid)
+    assert count == 1
+    request("reset-failed")
+    cleared = wait_for("running")
+    assert cleared == (pid, 0)
+    first.kill()
+    first.wait()
+    second = manager()
+    restored = wait_for("running")
+    print("restarts after manager replacement:", restored[1])
+    assert restored[0] == pid
+    # A normal logout must bring the console back too.
+    os.write(logout, b"logout\n")
+    status = report_exit(pid)
+    assert status == 0
+    pid, count = wait_for("running", pid)
+    assert restored[1] == 0 and count == 1
+    request("stop", "--no-block")
+    report_exit(pid)
+    stopped = wait_for("dead")
+    assert stopped == (0, 1)
+    time.sleep(.15)
+    stopped = wait_for("dead")
+    assert stopped == (0, 1)
+    # The reset grants a fresh burst, not an exemption from the limit.
+    request("start")
+    pid, _ = wait_for("running")
+    os.write(logout, b"logout\n")
+    status = report_exit(pid)
+    assert status == 0
+    wait_for("failed")
+    result = request("show")["Result"]
+    assert result == "start-limit-hit", result
+    second.kill()
+    second.wait()
+
+
+if __name__ == "__main__":
+    if not os.getuid():
+        sys.exit("run as an ordinary user")
+    exits, writer = os.pipe()
+    if exits != 3:
+        sys.exit("fd 3 must be free")
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        os.mkfifo(root / "logout")
+        logout = os.open(root / "logout", os.O_RDWR)
+        (root / "probe.service").write_text(
+            "[Unit]\nDefaultDependencies=no\nStartLimitBurst=2\nStartLimitIntervalSec=30s\n"
+            f"[Service]\nWorkingDirectory={root}\nExecStart=/bin/sh -c 'read line < logout'\n"
+            "Restart=always\nRestartSec=40ms\n")
+        try:
+            check()
+        finally:
+            # CLONE_PARENT makes the logger, socket keeper and service our children too.
+            for child in Path("/proc/thread-self/children").read_text().split():
+                try:
+                    os.kill(int(child), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            while True:
+                try:
+                    os.wait()
+                except ChildProcessError:
+                    break
