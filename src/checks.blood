@@ -1,7 +1,7 @@
 /// `Condition...=` and `Assert...=`.
 namespace bsys
 
-pub fn check_met(c: Check, f: Facts) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
+pub fn check_met(c: Check, f: Facts, vars: Vec<str>) -> bool needs { Sys, std.os.Libc, std.sys.Env } {
     let v = c.value.clone()
     match c.what {
         "PathExists" => exists(v)
@@ -27,7 +27,7 @@ pub fn check_met(c: Check, f: Facts) -> bool needs { Sys, std.os.Libc, std.sys.E
         "Security" => match v { "selinux" => exists("/sys/fs/selinux/enforce"), "apparmor" => (read_text("/sys/module/apparmor/parameters/enabled") ?? "").starts_with("Y"), "audit" => false, "uefi-secureboot" => false, "tpm2" => exists("/dev/tpmrm0"), _ => false }
         "ACPower" => true
         "Memory" | "CPUs" => true
-        "Environment" => env(v[0..at_byte(v, '=')].clone()) is .Some(_)
+        "Environment" => environment_matches(v, vars)
         _ => true
     }
 }
@@ -133,4 +133,32 @@ priv fn leading(s: str) -> u64 {
 
 test "kernel versions compare by number" {
     assert version_fits(">=5.10", "6.12.3-amd64") && !version_fits("< 6.2", "6.12.3") && version_fits("6.*", "6.1")
+}
+
+/// ConditionEnvironment and AssertEnvironment see the manager's variables before
+/// the service adds its own. An empty value still means the name is set.
+priv fn environment_matches(want: str, vars: Vec<str>) -> bool needs { std.sys.Env } {
+    let eq = at_byte(want, '=')
+    if eq == 0 { return false }
+    let name = want[0..eq].clone()
+    let key = "$name="
+    for v in vars {
+        if v.starts_with(key) { return eq == want.len() || v == want }
+    }
+    let .Some(value) = std.sys.Env.var(name) else { return false }
+    eq == want.len() || value == want[eq + 1..]
+}
+
+test "environment conditions distinguish names, empty values and exact assignments" {
+    provide { std.sys.SystemEnv } {
+        let vars: Vec<str> = ["MODE_EXTRA=prod", "MODE=dev", "EMPTY=", "TOKEN=a=b"]
+        assert environment_matches("MODE", vars)
+        assert environment_matches("MODE=dev", vars)
+        assert !environment_matches("MODE=prod", vars)
+        assert environment_matches("EMPTY", vars)
+        assert environment_matches("EMPTY=", vars)
+        assert !environment_matches("EMPTY=x", vars)
+        assert environment_matches("TOKEN=a=b", vars)
+        assert !environment_matches("TOKEN=a", vars)
+    }
 }

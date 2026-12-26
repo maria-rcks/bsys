@@ -840,7 +840,7 @@ fn Engine.failed_check(e: Engine, i: u64) -> Option<Check> needs { Sys, std.os.L
     let one = false
     let last: Option<Check> = .None
     for c in e.u[i].checks {
-        let met = check_met(c, e.f) != c.not
+        let met = check_met(c, e.f, e.vars) != c.not
         if c.any {
             any = true
             if met { one = true } else { last = .Some(c.clone()) }
