@@ -8,7 +8,7 @@ Today it boots a Debian 13 without systemd's packages, reads systemd's unit file
 
 ## Beside other init systems
 
-Fastest or smallest in 42 of 86 tests, tied in 31, behind in 13. bsys is behind in memory and size on disk, on a slow disk BusyBox has the last service up sooner, and dinit restarts 200 services at once sooner. BusyBox makes no control groups and keeps no output of services. [All tests, and how they were measured](numbers.md); [the whole Debian](../STATUS.md#numbers).
+Fastest or smallest in 42 of 86 tests, tied in 31, behind in 13. bsys is behind in memory and size on disk, on a slow disk BusyBox finishes 20 services sooner and makes fewer start syscalls, dinit restarts 200 services at once sooner, runit stops one service faster, and competitors take individual 2-CPU and first-start rows. BusyBox makes no control groups and keeps no output of services. [All tests, and how they were measured](numbers.md); [the whole Debian](../STATUS.md#numbers).
 
 ## Folders
 

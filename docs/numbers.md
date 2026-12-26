@@ -16,12 +16,13 @@ Each one is process 1 of the same virtual machine and starts the same services: 
 
 ## How it is measured
 
-- `bench/vm/first.c` starts the machine, mounts the disk and leaves a witness behind. It is the same for all. The witness hears from each service with the kernel's clock, asks the SSH server until it answers, and measures the rest from outside.
+- `bench/vm/image.py` builds the disk image, `bench/inits.py` runs each init system in QEMU/KVM, and `bench/vm/first.c` starts the machine, mounts the disk and leaves a witness behind. It is the same for all. The witness hears from each service with the kernel's clock, asks the SSH server until it answers, and measures the rest from outside.
 - All do the same before the first service: `/dev/pts`, `/dev/shm`, control groups, a writable root folder, a name, the loopback network. systemd and bsys read the same unit files, and neither looks at devices here. The others use what their manuals show, built from source with their usual settings. OpenRC starts services in parallel.
 - 4 processors, 2 GB of memory, Debian 13's cloud kernel 6.12, a virtual disk without a cache of its own. Each number is the median of 7 rounds, of 15 for the starts with 20 and with 200 services, and of 3 for the system calls. In a start all nine take turns. What happens while the services run was measured in three groups at the same time: bsys and systemd, then dinit, runit and rustysd, then the rest. The starts ran on one machine and the rest on a second one of the same size, and each row has all nine on the same machine. Nobody has started from a warm cache.
 - Each virtual machine gets its memory before it starts. Without that, whole machines stood still for up to 0.4 s while the host looked for it. Handles on the services are opened before the order to stop them. Both were wrong in earlier versions of this page, so its numbers don't compare with those.
 - The kernel's own start takes about 440 ms here and varies by more than 100 ms between boots, so "after the kernel" is the better one to compare.
-- A start disk, udev, D-Bus and logins are left out here, because dinit, runit, s6 and busybox don't bring them. Debian with all of it is compared with systemd in [STATUS.md](../STATUS.md#numbers).
+- A start disk, udev, D-Bus and logins are left out here, because dinit, runit, s6, OpenRC, busybox, rustysd and Horust don't bring them. Debian with all of it is compared with systemd in [STATUS.md](../STATUS.md#numbers).
+- How the 86-test summary is counted (`bench/picture.py`): each test counts once. Boot times count the "after the kernel" tables rather than double-counting "from the kernel's start", and process count and configured crash-restart delay are excluded. Bold marks the best value and anything within the spread of the best: 42 fastest or smallest, 31 tied, 13 behind.
 
 ## What to keep in mind
 
@@ -34,6 +35,12 @@ Each one is process 1 of the same virtual machine and starts the same services: 
 - **The very first start makes keys for SSH.** That takes a random 0.15 to 0.3 s of computing, the same for all. The row below it has the keys made beforehand.
 - **The end of the machine** comes right after the start in most rows. Two rows turn it off after it has run for a while.
 - "never" means that the machine was still on after 90 s.
+
+## Where bsys is behind (13 of 86)
+
+- **Memory and disk:** runit (897 KB) and busybox (1,508 KB) use less memory with 20 services than bsys (2,150 KB); busybox (1,524 KB) uses less with 200 services (with or without kept output) than bsys (3,218–3,226 KB). On disk, runit (330 KB), dinit (480 KB), busybox (2,440 KB) and OpenRC (2,530 KB) are smaller than bsys (2,691 KB).
+- **Start and runtime operations:** busybox makes fewer system calls during a 20-service start (2,207 vs 4,378), finishes the last of 20 services sooner on a slow disk (75 vs 122 ms after the kernel), and answers SSH sooner on a very first start with pre-generated keys (200 ms; dinit 226 ms, runit 229 ms vs bsys 287 ms). runit stops a single service faster with 20 services (4.2 vs 5.5 ms), and dinit restarts 200 services at once faster (155 vs 177 ms).
+- **Real servers (earlier version):** on 2 processors, busybox (189 ms), dinit (193 ms) and runit (199 ms) answer SSH sooner than bsys (221 ms), dinit finishes all servers sooner (619 vs 877 ms), and systemd powers off faster (462 vs 625 ms). On the very first start, busybox (291 ms), dinit (326 ms) and runit (396 ms) answer SSH sooner than bsys (511 ms).
 
 ## Results
 
@@ -189,7 +196,7 @@ bsys is all of it: process 1, manager, log, search, logins with their module for
 
 ## The second set: real servers
 
-These numbers are from an earlier version and have not been measured again. Everything above was also used to find out where bsys loses time, so it may fit those tests too well. This set is only looked at after a round of changes. Twelve servers of Debian start: SSH, nginx, redis, memcached, HAProxy, PostgreSQL and MariaDB, which count when they answer over their port, and cron, atd, chrony and rsyslog, which only run along. bsys and systemd read Debian's own unit files. rustysd and Horust are not in it yet. The others run the same commands, helper scripts and users from small scripts (`bench/vm/real.sh`), but without the protection that the unit files ask for, because they have none. Five rounds, all in turns, no server missing in any. The very first start was measured twice: the first time the disk had no keys for SSH and nothing that makes them, so SSH never came up under any of the seven, and that result is thrown away.
+These numbers are from an earlier version and have not been measured again. Everything above was also used to find out where bsys loses time, so it may fit those tests too well. This set is only looked at after a round of changes. Eleven servers of Debian start: SSH, nginx, redis, memcached, HAProxy, PostgreSQL and MariaDB, which count when they answer over their port, and cron, atd, chrony and rsyslog, which only run along. bsys and systemd read Debian's own unit files. rustysd and Horust are not in it yet. The others run the same commands, helper scripts and users from small scripts (`bench/vm/real.sh`), but without the protection that the unit files ask for, because they have none. Five rounds, all in turns, no server missing in any. The very first start was measured twice: the first time the disk had no keys for SSH and nothing that makes them, so SSH never came up under any of the seven, and that result is thrown away.
 
 MariaDB is nearly always the last to answer, and its time varies by hundreds of milliseconds. Where the best lie within that, the order says nothing.
 
@@ -197,35 +204,35 @@ What it shows: the lead that bsys has at SSH in the small tests is gone here wit
 
 | Real servers: until SSH answers, ms from the kernel's start | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| twelve servers of Debian | **481** | 1499 | **460** | **485** | 539 | 1578 | 497 |
+| eleven servers of Debian | **481** | 1499 | **460** | **485** | 539 | 1578 | 497 |
 | the same, slow disk | **2066** | 3620 | 2456 | 2566 | 2888 | 2635 | 2671 |
 | the same, very first start | 835 | 1861 | **657** | **726** | **731** | 1710 | **616** |
 | the same, 2 processors | 564 | 1650 | **513** | **514** | 564 | 1521 | **529** |
 
 | Real servers: until SSH answers, ms after the kernel | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| twelve servers of Debian | **129** | 1186 | **126** | 150 | 183 | 1228 | **132** |
+| eleven servers of Debian | **129** | 1186 | **126** | 150 | 183 | 1228 | **132** |
 | the same, slow disk | **1701** | 3283 | 2120 | 2205 | 2551 | 2301 | 2163 |
 | the same, very first start | 511 | 1515 | **326** | **396** | 410 | 1387 | **291** |
 | the same, 2 processors | 221 | 1296 | **193** | **199** | 234 | 1204 | **189** |
 
 | Real servers: until all of them answer, ms from the kernel's start | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| twelve servers of Debian | **1254** | 2450 | **1188** | **1180** | **1216** | 1658 | **1316** |
+| eleven servers of Debian | **1254** | 2450 | **1188** | **1180** | **1216** | 1658 | **1316** |
 | the same, slow disk | **4804** | 6285 | **4679** | **4877** | 5233 | 4959 | 5251 |
 | the same, very first start | **1380** | 2877 | **1375** | **1332** | **1239** | 1793 | 1695 |
 | the same, 2 processors | **1221** | 2318 | **907** | 1287 | 1283 | 1789 | 1261 |
 
 | Real servers: until all of them answer, ms after the kernel | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| twelve servers of Debian | **927** | 2115 | **853** | **840** | **844** | 1288 | **940** |
+| eleven servers of Debian | **927** | 2115 | **853** | **840** | **844** | 1288 | **940** |
 | the same, slow disk | **4423** | 5918 | **4380** | **4506** | 4917 | 4632 | 4789 |
 | the same, very first start | **970** | 2532 | **1031** | **986** | **880** | 1446 | 1372 |
 | the same, 2 processors | 877 | 1958 | **619** | 944 | 977 | 1433 | 911 |
 
 | Real servers: until the machine is off, ms | bsys | systemd | dinit | runit | s6 | openrc | busybox |
 |---|---|---|---|---|---|---|---|
-| twelve servers of Debian | **455** | 510 | 1737 | 1929 | 3405 | 936 | 2081 |
+| eleven servers of Debian | **455** | 510 | 1737 | 1929 | 3405 | 936 | 2081 |
 | the same, slow disk | **391** | 1280 | 1431 | 1543 | 3339 | 1101 | 2150 |
 | the same, very first start | **520** | **579** | 1467 | 1935 | 3588 | 906 | 2091 |
 | the same, 2 processors | 625 | **462** | 1632 | 1531 | 3490 | 1723 | 2087 |

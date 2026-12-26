@@ -42,7 +42,7 @@
 
 Medians, slowest in brackets, interleaved on the same machine.
 
-**As process 1, beside systemd, dinit, runit, s6, OpenRC and busybox:** [docs/numbers.md](docs/numbers.md) has all rows, also those that bsys loses.
+**As process 1, beside systemd, dinit, runit, s6, OpenRC, busybox, rustysd and Horust:** [docs/numbers.md](docs/numbers.md) has all rows, also those that bsys loses.
 
 A whole Debian 13 with its own start disk, devices, D-Bus, network, web server, SSH and T3 Code. 10 starts of each kind, in random order (`bench/boot.py`). "Later" is a machine that has started once before, "first" is the very first start of the image. The two rows with T3 Code are from an earlier version, and the others were measured without it:
 
@@ -75,7 +75,7 @@ Search in 884 MB of log, 8 million lines, against journalctl 263 with its usual 
 
 An earlier version of this page had 67 ms against 78 s. That was journalctl 255, which is much slower than today's.
 
-**Where others win:** busybox and runit need less memory and disk. On a slow disk busybox has the last service up sooner (75 and 122 ms after the kernel), and on the very first start SSH, when its keys are there already (200 and 287). dinit restarts 200 services at once sooner (155 and 177). busybox keeps no output and makes no control groups. dinit and runit start a crashed service again at once, while unit files ask for 100 ms.
+**Where others win:** runit, dinit, busybox and OpenRC are smaller on disk, and runit and busybox use less memory. BusyBox makes fewer start syscalls (2,207 vs 4,378), finishes 20 services sooner on a slow disk (75 vs 122 ms after the kernel), and answers SSH sooner on a first start with pre-generated keys (200 vs 287 ms). runit stops one service faster with 20 services (4.2 vs 5.5 ms), dinit restarts 200 services at once faster (155 vs 177 ms), and on 2-processor real-server runs dinit, runit, busybox and systemd take individual rows. BusyBox keeps no output and makes no control groups. dinit and runit start a crashed service again at once, while unit files ask for 100 ms.
 
 **Not measured:** NixOS and a no-change sync (not built).
 

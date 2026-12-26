@@ -28,13 +28,32 @@ def test(title, unit, table, row):
 
 
 debian = re.search(r"\| Kernel start until SSH answers \| \**([\d.]+) s\S* \S+ \| \**([\d.]+) s", (here / "STATUS.md").read_text()).groups()
+status = (here / "STATUS.md").read_text()
+
+
+def pair(prefix, unit, factor, other="systemd"):
+    line = next(line for line in status.splitlines() if line.startswith("| " + prefix))
+    cells = line.split("|")[2:4]
+    data = {}
+    for name, cell in zip(("bsys", other), cells):
+        amount, scale = cell.replace("**", "").split()[:2]
+        assert scale == unit
+        data[name] = float(amount) * factor
+    return data
+
+
 tests = [
     test("Start until SSH answers", "ms", "Until SSH answers, ms from", "20 services"),
     ("The same in a whole Debian 13", "ms", {w: 1000 * float(v) for w, v in zip(("bsys", "systemd"), debian)}),
+    ("Whole Debian 13 memory", "MB", pair("Memory of everything each brings", "MB", 1)),
+    ("Search 884 MB of log, warm", "ms", pair("a word |", "s", 1000, "journalctl")),
     test("Turn the machine off", "ms", "Until the machine is off", "20 services"),
     test("Last of 200 services, after the kernel", "ms", "Until the last service runs, ms after", "200 services"),
     test("Memory with 20 services", "KB", "While running, 20 services", "memory of its processes, KB"),
     test("Size on disk", "KB", "On disk", "what a machine with it needs"),
+    test("Last of 20 services on a slow disk", "ms", "Until the last service runs, ms after",
+         "20 services, slow disk (25 MB/s, 400 requests/s)"),
+    test("Restart 200 services at once", "ms", "While running, 200 services", "restart all, ms"),
 ]
 for mode, svg in races("bsys", tests).items():
     (here / f"docs/numbers-{mode}.svg").write_text(svg)
