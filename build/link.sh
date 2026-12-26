@@ -12,6 +12,11 @@ cflags=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt" | sed 's/-fPIC/-fno-pic/')
 sed -i '/^@llvm.global_ctors = /d' "$w"/ir/*.ll
 # Blood's block cache maps 2 MiB before the first allocation. Settle it as BLOOD_RT_NOCACHE=1 would,
 # so blocks are malloc's.
+# Blood 0.0.23 emits the same 512 bytes as a zeroed byte array. The flags
+# still occupy the first eight bytes. Restore the word initializer before setting them.
+if [[ $(blood --version) == "blood 0.0.23 "* ]]; then
+  sed -i "s/^@__blood_rt_tls = hidden thread_local(initialexec) global \[512 x i8\] zeroinitializer, align 16$/@__blood_rt_tls = hidden thread_local(initialexec) global { i64, [63 x i64] } { i64 4294967296, [63 x i64] zeroinitializer }, align 16/" "$w"/ir/*-rt.ll
+fi
 grep -q '^@__blood_rt_tls = .*{ i64 4294967296, ' "$w"/ir/*-rt.ll || { echo "the runtime's thread state moved; check link.sh" >&2; exit 1; }
 sed -i '/^@__blood_rt_tls = /s/{ i64 4294967296, /{ i64 6979321856, /' "$w"/ir/*-rt.ll
 python3 "$(dirname "$0")/small.py" "$w/ir" $([ "$(basename "$dir")" = src ] || echo all)

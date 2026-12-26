@@ -92,7 +92,7 @@ priv fn read_rule(l: str, from: str, f: Facts, root: str) -> Option<Rule> needs 
     let k: [u8] = words_[0]
     let path = expand_tmp(words_[1], f, root)
     if !path.starts_with("/") { complain("$from: the path '${words_[1]}' does not begin with /"); return .None }
-    let r = Rule { kind: k[0], mods: words_[0][1..].clone(), path: clean_path(path), mode: .None, mode_mask: false, mode_new: false, user: .None, user_new: false, group: .None, group_new: false, age: .None, age_by: "", keep_first: false, text: rest.clone(), from: from.clone() }
+    let r = Rule { kind: k[0], mods: words_[0][1..].clone(), path: clean_path(path), mode: .None, mode_mask: false, mode_new: false, user: .None, user_new: false, group: .None, group_new: false, age: .None, age_by: "", keep_first: false, text: "", from: from.clone() }
     if words_.len() > 2 && words_[2] != "-" && words_[2].len() > 0 {
         let m = words_[2].clone()
         while m.starts_with("~") || m.starts_with(":") { if m.starts_with("~") { r.mode_mask = true } else { r.mode_new = true }; m = m[1..].clone() }
@@ -115,8 +115,7 @@ priv fn read_rule(l: str, from: str, f: Facts, root: str) -> Option<Rule> needs 
         if c < a.len() { r.age_by = a[0..c].clone(); a = a[c + 1..].clone() }
         r.age = .Some(span(a, SEC) ?? { complain("$from: '${words_[5]}' is no age"); return .None })
     }
-    if rest.len() > 0 { r.text = if "fwLCaAtThH".contains(words_[0][0..1].clone()) || "cb".contains(words_[0][0..1].clone()) { expand_tmp(rest, f, root) } else { rest } }
-    if rest == "-" { r.text = "" }
+    if rest.len() > 0 && rest != "-" { r.text = if "fwLCaAtThH".contains(words_[0][0..1].clone()) || "cb".contains(words_[0][0..1].clone()) { expand_tmp(rest, f, root) } else { rest } }
     if (r.kind == 'f' || r.kind == 'w') && !has_mod(r, '~') { r.text = unescape_text(r.text) }
     if has_mod(r, '~') || has_mod(r, '^') {
         if has_mod(r, '~') { complain("$from: base64 text is not supported yet"); return .None }
