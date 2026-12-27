@@ -20,3 +20,9 @@ Fastest or smallest in 42 of 86 tests, tied in 31, behind in 13. bsys is behind 
 | `build/` | `build/build.sh` makes everything in `out/`. Needs Blood 0.0.22, clang, lld, musl-dev and libpam0g-dev |
 | `check/` | comparisons with systemd, and machines that are broken on purpose |
 | `bench/` | the measurements |
+
+## Checking failed units
+
+With no unit name, `systemctl is-failed` prints the manager state and exits with 0 only for `degraded`. For example, it prints `running` and exits with 1 when the system is running normally. In maintenance mode the answer is `maintenance` and 1 even if a unit failed. Use `--quiet` to keep just the exit status.
+
+With unit names, the command prints each unit's state and exits with 0 if any of them failed. `systemctl is-active` still requires a unit name or pattern.

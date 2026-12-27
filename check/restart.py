@@ -67,10 +67,30 @@ def report_exit(pid):
     raise AssertionError("service did not exit")
 
 
+def ctl(code, stdout, *args, stderr=""):
+    result = subprocess.run(
+        [sys.argv[1], "systemctl", "--user", *args], capture_output=True, text=True, timeout=3,
+        env=dict(HOME=root, XDG_RUNTIME_DIR=root, BSYS_RUN=root / "run", PATH=root))
+    actual = result.returncode, result.stdout, result.stderr
+    assert actual == (code, stdout, stderr), (args, actual)
+
+
+def check_state(unit):
+    failed = unit == "failed"
+    state = "degraded\n" if failed else "running\n"
+    ctl(0 if failed else 1, state, "is-failed")
+    ctl(0 if failed else 1, "", "is-failed", "--quiet")
+    ctl(1 if failed else 0, state, "is-system-running")
+    ctl(0 if failed else 1, unit + "\n", "is-failed", "probe")
+    ctl(0 if unit == "active" else 3, unit + "\n", "is-active", "probe")
+
+
 def check():
     first = manager()
     pid, count = wait_for("running")
     assert count == 0
+    check_state("active")
+    ctl(1, "", "is-active", stderr="Too few arguments.\n")
     os.kill(pid, signal.SIGKILL)
     report_exit(pid)
     pid, count = wait_for("running", pid)
@@ -106,6 +126,15 @@ def check():
     wait_for("failed")
     result = request("show")["Result"]
     assert result == "start-limit-hit", result
+    check_state("failed")
+    ctl(0, "", "reset-failed", "probe")
+    check_state("inactive")
+    request("restart")
+    pid, _ = wait_for("running")
+    check_state("active")
+    request("stop", "--no-block")
+    report_exit(pid)
+    wait_for("dead")
     second.kill()
     second.wait()
 

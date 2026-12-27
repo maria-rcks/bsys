@@ -170,6 +170,7 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
     match verb {
         "start" | "stop" | "restart" | "reload" | "try-restart" | "condrestart" | "reload-or-restart" | "try-reload-or-restart" | "force-reload" => c.change(if verb == "force-reload" { "reload-or-restart" } else { verb }, names)
         "is-active" => c.is_state(names, ["active", "reloading"])
+        "is-failed" if names.len() == 0 => c.check_system_state("degraded")
         "is-failed" => c.is_state(names, ["failed"])
         "is-enabled" => c.is_enabled(names)
         "show" => c.show(names)
@@ -186,7 +187,7 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
         "daemon-reload" | "daemon-reexec" => if c.root.len() > 0 { 0 } else { c.simple("daemon-reload", names) }
         "reset-failed" => c.simple("reset-failed", full_names(names, "service"))
         "kill" => { let a: Vec<str> = [c.signal.clone(), if c.whom == "main" || c.whom == "control" { c.whom.clone() } else { "all" }]; a.append_move(full_names(names, "service")); c.simple("kill", a) }
-        "is-system-running" => c.running_state()
+        "is-system-running" => c.check_system_state("running")
         "poweroff" | "reboot" | "halt" | "kexec" | "exit" => c.simple(verb, [])
         "get-default" => { let x = c.index(); say("${real_name(x, "default.target")}\n"); 0 }
         "set-default" => c.set_default(names)
@@ -804,10 +805,11 @@ fn Ctl.state_word(c: Ctl) -> str needs { Sys, std.os.Libc } {
     "running"
 }
 
-fn Ctl.running_state(c: Ctl) -> u8 needs { Sys, std.os.Libc } {
+fn Ctl.check_system_state(c: Ctl, expected: str) -> u8 needs { Sys, std.os.Libc } {
     let w = c.state_word()
+    if w == "offline" && expected == "degraded" { return no_manager() }
     if !c.quiet { say("$w\n") }
-    if w == "running" { 0 } else { 1 }
+    if w == expected { 0 } else { 1 }
 }
 
 /// `reboot`, `poweroff`, `halt` and `shutdown`, `telinit 6`, `runlevel`.
