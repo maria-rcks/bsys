@@ -311,6 +311,21 @@ if __name__ == "__main__":
         assert result.returncode == 0 and not mask.is_symlink(), result
         assert result.stderr == f"Removed '{mask}'.\n", result
 
+        vendor = root / "usr/lib/systemd/system"
+        vendor.mkdir(parents=True)
+        (vendor / "original.service").write_text("[Unit]\nDescription=original\n")
+        (vendor / "app.service").write_text("[Install]\nAlias=app-alias.service\n")
+        app_alias = units / "app-alias.service"
+        app_alias.symlink_to(original)
+        enable = [sys.argv[1], "systemctl", f"--root={root}", "enable", "app.service"]
+        result = subprocess.run([*enable, "--quiet"], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 1 and str(app_alias) in result.stderr, result
+        assert os.readlink(app_alias) == original
+        result = subprocess.run([*enable, "--force"], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and os.readlink(app_alias) == "/usr/lib/systemd/system/app.service", result
+        result = subprocess.run(enable, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and not result.stderr, result
+
         os.mkfifo(root / "logout")
         logout = os.open(root / "logout", os.O_RDWR)
         (root / "probe.service").write_text(
