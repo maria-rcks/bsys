@@ -67,6 +67,18 @@ ln -s /missing/dangling.service "$requires/dangling.service"
 is "non-links do not enable units" "$(systemctl --root=/mnt/r is-enabled install.service folder.service | xargs)" "disabled disabled"
 is "dangling links still enable units" "$(systemctl --root=/mnt/r is-enabled dangling.service)" "enabled-runtime"
 
+# Generated and transient states depend on the directory, not the unit name.
+for name in generator generator-test transient transient-test generator-enabled; do
+    cp "$units/install.service" "$units/$name.service"
+done
+ln -s /usr/lib/systemd/system/generator-enabled.service "$wants/generator-enabled.service"
+is "ordinary unit names" "$(systemctl --root=/mnt/r is-enabled generator.service generator-test.service transient.service transient-test.service generator-enabled.service | xargs)" "disabled disabled disabled disabled enabled"
+for dir in generator generator.early generator.late transient; do
+    mkdir -p "/mnt/r/run/systemd/$dir"
+    cp "$units/install.service" "/mnt/r/run/systemd/$dir/control-$dir.service"
+done
+is "generated and transient units" "$(systemctl --root=/mnt/r is-enabled control-generator.service control-generator.early.service control-generator.late.service control-transient.service | xargs)" "generated generated generated transient"
+
 # Clock times.
 h=$(date -d '+3 hours' +%H:%M); shutdown -r "$h" >/tmp/o 2>&1; is "shutdown -r $h" "$? $(systemctl is-active cron)" "0 active"
 [ -z "$bsys" ] || is "and it is planned for that time" "$(shutdown --show | grep -c "$h:00")" 1

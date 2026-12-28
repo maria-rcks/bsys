@@ -367,8 +367,8 @@ pub fn file_state(x: Index, f: Facts, name: str, root: str) -> str needs { Sys, 
     } else if info(path) is .Some(i) && i.size == 0 {
         return if local.contains("/run/") { "masked-runtime" } else { "masked" }
     }
-    if local.contains("/generator") { return "generated" }
-    if local.contains("/transient") { return "transient" }
+    if local.starts_with("/run/systemd/generator/") || local.starts_with("/run/systemd/generator.early/") || local.starts_with("/run/systemd/generator.late/") { return "generated" }
+    if local.starts_with("/run/systemd/transient/") { return "transient" }
     for p in x.paths {
         let dir = p[root.len()..].clone()
         if dir.contains("/usr/") && !dir.contains("/etc/") { continue }
