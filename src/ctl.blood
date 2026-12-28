@@ -585,17 +585,27 @@ fn Ctl.matches_state(c: Ctl, p: Props, active: str) -> bool {
 
 fn Ctl.list_units(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     let .Some(all) = c.fetch([]) else { return no_manager() }
-    all.sort_by { a, b => a.get("Id").cmp(b.get("Id")) }
     let json = c.output.starts_with("json")
-    let rows: Vec<Vec<str>> = [["UNIT", "LOAD", "ACTIVE", "SUB", "DESCRIPTION"]]
-    for p in all {
+    let units: Vec<(str, str, u64)> = []
+    for i in 0..all.len() {
+        let p: view Props = all[i]
         let id = p.get("Id")
         let a = p.get("ActiveState")
-        if c.types.len() > 0 && !has(c.types, type_of(id)) { continue }
+        let kind = type_of(id)
+        if c.types.len() > 0 && !has(c.types, kind) { continue }
         if c.states.len() > 0 && !c.matches_state(p, a) { continue }
         if !c.all && c.states.len() == 0 && a == "inactive" && p.get("Job").len() == 0 { continue }
         if !matches_unit(names, id) { continue }
-        rows.push([id, p.get("LoadState"), a, p.get("SubState"), p.get("Description")])
+        units.push((kind, lower(id), i))
+    }
+    // Group by suffix, keeping fetch order for names that differ only in case.
+    units.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    let rows: Vec<Vec<str>> = [["UNIT", "LOAD", "ACTIVE", "SUB", "DESCRIPTION"]]
+    for unit in units {
+        let p: view Props = all[unit.2]
+        rows.push([p.get("Id"), p.get("LoadState"), p.get("ActiveState"), p.get("SubState"), p.get("Description")])
     }
     if json { say(json_rows(rows, c.output == "json-pretty")); return 0 }
     let n = rows.len() - 1

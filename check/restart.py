@@ -3,6 +3,7 @@
 A private manager starts the service. We are the parent of both, so we can
 report real wait statuses on fd 3 even while replacing the manager.
 """
+import json
 import os
 from pathlib import Path
 import signal
@@ -165,16 +166,27 @@ def check_lists():
         request("stop", unit=alpha)
 
     # Load the extra listeners without binding them. One shares a stopped unit's address.
-    request("show", unit="multi.socket")
+    request("show", unit="Multi.socket")
     result = run_ctl("list-sockets", "--no-legend", "--state=inactive")
     assert result.returncode == 0 and not result.stderr, result
     assert [line.rsplit(None, 2) for line in result.stdout.splitlines()] == [
-        [str(root / "a (local) path.sock"), "multi.socket", "probe.service"],
+        [str(root / "a (local) path.sock"), "Multi.socket", "probe.service"],
         [str(root / "alpha.sock"), "alpha.socket", "probe.service"],
-        [str(root / "alpha.sock"), "multi.socket", "probe.service"],
+        [str(root / "alpha.sock"), "Multi.socket", "probe.service"],
         [str(root / "beta.sock"), "beta.socket", "probe.service"],
-        [str(root / "z.sock"), "multi.socket", "probe.service"],
+        [str(root / "z.sock"), "Multi.socket", "probe.service"],
     ], result
+
+    # Sort by type first, then by name without regard to case, in both formats.
+    expected = ["alpha.socket", "beta.socket", "Multi.socket", "alpha.timer", "beta.timer"]
+    for output in ("--plain", "--output=json"):
+        result = run_ctl("list-units", "--all", "--no-legend", output, "*.socket", "alpha.timer", "beta.timer")
+        assert result.returncode == 0 and not result.stderr, result
+        if output == "--plain":
+            units = [line.split()[0] for line in result.stdout.splitlines()]
+        else:
+            units = [row["unit"] for row in json.loads(result.stdout)]
+        assert units == expected, (output, units)
 
     # Aardvark and alpha tie. Beta is one microsecond earlier, in the same displayed second.
     for unit in ("alpha.timer", "beta.timer", "aardvark.timer"):
@@ -278,7 +290,7 @@ if __name__ == "__main__":
         for name in ("alpha", "beta"):
             (root / f"{name}.socket").write_text(
                 f"[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream={root}/{name}.sock\nService=probe.service\n")
-        (root / "multi.socket").write_text(
+        (root / "Multi.socket").write_text(
             "[Unit]\nDefaultDependencies=no\n[Socket]\nService=probe.service\n"
             f"ListenStream={root}/z.sock\nListenStream={root}/alpha.sock\n"
             f"ListenDatagram={root}/a (local) path.sock\n")
