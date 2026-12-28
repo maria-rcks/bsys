@@ -579,6 +579,10 @@ priv fn matches_unit(names: Vec<str>, id: str) -> bool {
     names.len() == 0
 }
 
+fn Ctl.matches_state(c: Ctl, p: Props, active: str) -> bool {
+    has(c.states, active) || has(c.states, p.get("SubState")) || has(c.states, p.get("LoadState"))
+}
+
 fn Ctl.list_units(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     let .Some(all) = c.fetch([]) else { return no_manager() }
     all.sort_by { a, b => a.get("Id").cmp(b.get("Id")) }
@@ -588,7 +592,7 @@ fn Ctl.list_units(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
         let id = p.get("Id")
         let a = p.get("ActiveState")
         if c.types.len() > 0 && !has(c.types, type_of(id)) { continue }
-        if c.states.len() > 0 && !has(c.states, a) && !has(c.states, p.get("SubState")) && !has(c.states, p.get("LoadState")) { continue }
+        if c.states.len() > 0 && !c.matches_state(p, a) { continue }
         if !c.all && c.states.len() == 0 && a == "inactive" && p.get("Job").len() == 0 { continue }
         if !matches_unit(names, id) { continue }
         rows.push([id, p.get("LoadState"), a, p.get("SubState"), p.get("Description")])
@@ -624,13 +628,20 @@ fn Ctl.list_files(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.s
     if n == 0 && names.len() > 0 { 1 } else { 0 }
 }
 
+/// A state filter also selects inactive timers and sockets, even without --all.
+fn Ctl.show_trigger(c: Ctl, p: Props) -> bool {
+    let active = p.get("ActiveState")
+    if c.states.len() > 0 { return c.matches_state(p, active) }
+    c.all || active == "active"
+}
+
 fn Ctl.list_timers(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     let .Some(all) = c.fetch([]) else { return no_manager() }
     let rows: Vec<Vec<str>> = [["NEXT", "LEFT", "LAST", "PASSED", "UNIT", "ACTIVATES"]]
     let now = mono()
     for p in all {
         let id = p.get("Id")
-        if !id.ends_with(".timer") || !matches_unit(names, id) || (p.get("ActiveState") != "active" && !c.all) { continue }
+        if !id.ends_with(".timer") || !matches_unit(names, id) || !c.show_trigger(p) { continue }
         let due = number(p.get("NextElapseUSecMonotonic")) ?? 0
         let last = p.get("LastTriggerUSecMonotonic")
         rows.push([if due > 0 { day_time("$due") } else { "-" }, if due > now { show_short(due - now) } else { "-" }, if last != "0" { day_time(last) } else { "-" }, if last != "0" { ago(last) } else { "-" }, id, p.get("Unit")])
@@ -647,7 +658,7 @@ fn Ctl.list_sockets(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     let rows: Vec<Vec<str>> = [["LISTEN", "UNIT", "ACTIVATES"]]
     for p in all {
         let id = p.get("Id")
-        if !id.ends_with(".socket") || !matches_unit(names, id) || p.get("ActiveState") != "active" { continue }
+        if !id.ends_with(".socket") || !matches_unit(names, id) || !c.show_trigger(p) { continue }
         for k in 0..p.keys.len() { if p.keys[k] == "Listen" { let v = p.values[k].clone(); rows.push([v[0..at_byte(v, ' ')].clone(), id.clone(), p.get("Triggers")]) } }
     }
     let n = rows.len() - 1

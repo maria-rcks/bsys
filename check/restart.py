@@ -125,6 +125,11 @@ def check_status():
 
 
 def check_lists():
+    def listed(verb, *args):
+        result = run_ctl(verb, "--no-legend", *args)
+        assert result.returncode == 0 and not result.stderr, result
+        return sorted(line.split()[-2] for line in result.stdout.splitlines())
+
     for kind in ("timer", "socket"):
         verb = f"list-{kind}s"
         alpha, beta = f"alpha.{kind}", f"beta.{kind}"
@@ -139,12 +144,25 @@ def check_lists():
             (["absent*"], []),
             (["probe.service"], []),
         ]:
-            result = run_ctl(verb, "--no-legend", *patterns)
-            assert result.returncode == 0 and not result.stderr, result
-            units = sorted(line.split()[-2] for line in result.stdout.splitlines())
-            assert units == expected, result
-        for unit in (alpha, beta):
-            request("stop", unit=unit)
+            units = listed(verb, *patterns)
+            assert units == expected, (verb, patterns, units)
+        request("stop", unit=beta)
+        for args, expected in [
+            ([], [alpha]),
+            (["beta"], []),
+            (["--all"], [alpha, beta]),
+            (["--all", "b*"], [beta]),
+            (["--state=inactive", "b*"], [beta]),
+            (["--state=inactive", "alpha"], []),
+            (["--all", "--state=active"], [alpha]),
+            (["--state=dead"], [beta]),
+            (["--state=loaded"], [alpha, beta]),
+            (["--state=active,inactive"], [alpha, beta]),
+            (["--failed"], []),
+        ]:
+            units = listed(verb, *args)
+            assert units == expected, (verb, args, units)
+        request("stop", unit=alpha)
 
 
 def check():
