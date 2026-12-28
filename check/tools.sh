@@ -27,6 +27,10 @@ ln -s beta.service "$units/Alias.service"
 is "unit file order" "$(systemctl --root=/mnt/r list-unit-files --plain --no-legend | awk '{print $1}' | xargs)" "Alias.service beta.service Zulu.service a.timer"
 is "filtered unit file order in json" "$(systemctl --root=/mnt/r list-unit-files --state=static -o json | grep -o '"unit_file":"[^"]*"' | cut -d '"' -f4 | xargs)" "beta.service Zulu.service a.timer"
 
+printf '[Install]\nWantedBy=multi-user.target\n' > "$units/install.service"
+is "missing presets are null in json" "$(systemctl --root=/mnt/r list-unit-files -o json Alias.service beta.service install.service | grep -o '"preset":[^,}]*' | cut -d : -f2 | paste -sd " " -)" 'null null "enabled"'
+is "missing presets stay dashes in text" "$(systemctl --root=/mnt/r list-unit-files --no-legend beta.service | awk '{print $3}')" "-"
+
 # Clock times.
 h=$(date -d '+3 hours' +%H:%M); shutdown -r "$h" >/tmp/o 2>&1; is "shutdown -r $h" "$? $(systemctl is-active cron)" "0 active"
 [ -z "$bsys" ] || is "and it is planned for that time" "$(shutdown --show | grep -c "$h:00")" 1

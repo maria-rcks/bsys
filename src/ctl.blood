@@ -566,7 +566,8 @@ priv fn json_rows(rows: Vec<Vec<str>>, pretty: bool) -> str {
         out.push(if pretty { "\n\t{\n" } else { "{" })
         for k in 0..rows[0].len() {
             if k > 0 { out.push(if pretty { ",\n" } else { "," }) }
-            out.push("${if pretty { "\t\t" } else { "" }}${json_word(lower(rows[0][k]))}${if pretty { " : " } else { ":" }}${json_word(rows[i][k])}")
+            let value = if rows[0][k] == "preset" && rows[i][k] == "-" { "null" } else { json_word(rows[i][k]) }
+            out.push("${if pretty { "\t\t" } else { "" }}${json_word(lower(rows[0][k]))}${if pretty { " : " } else { ":" }}$value")
         }
         out.push(if pretty { "\n\t}" } else { "}" })
     }
