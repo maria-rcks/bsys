@@ -38,6 +38,16 @@ ln -s /dev/null "$units/link.service"
 is "masked units keep their presets" "$(systemctl --root=/mnt/r list-unit-files --no-legend --state=masked,masked-runtime | xargs)" "empty.service masked-runtime disabled link.service masked enabled"
 is "masked presets in json" "$(systemctl --root=/mnt/r list-unit-files -o json empty.service link.service | grep -o '"preset":[^,}]*' | cut -d : -f2 | paste -sd " " -)" '"disabled" "enabled"'
 
+mkdir -p /mnt/r/opt /mnt/r/etc/systemd/system /mnt/r/run/systemd/system/multi-user.target.wants
+for name in external.service relative.service active.service; do cp "$units/install.service" "/mnt/r/opt/$name"; done
+ln -s /opt/external.service /mnt/r/etc/systemd/system/external.service
+ln -s ../../../opt/relative.service /mnt/r/run/systemd/system/relative.service
+ln -s /opt/active.service /mnt/r/run/systemd/system/active.service
+ln -s /opt/active.service /mnt/r/run/systemd/system/multi-user.target.wants/active.service
+echo 'disable relative.service' >> /mnt/r/etc/systemd/system-preset/00-test.preset
+is "external links and enablement" "$(systemctl --root=/mnt/r list-unit-files --no-legend external.service relative.service active.service | xargs)" "active.service enabled-runtime enabled external.service linked enabled relative.service linked-runtime disabled"
+is "linked presets in json" "$(systemctl --root=/mnt/r list-unit-files --state=linked,linked-runtime -o json | grep -o '"preset":[^,}]*' | cut -d : -f2 | paste -sd " " -)" '"enabled" "disabled"'
+
 # Clock times.
 h=$(date -d '+3 hours' +%H:%M); shutdown -r "$h" >/tmp/o 2>&1; is "shutdown -r $h" "$? $(systemctl is-active cron)" "0 active"
 [ -z "$bsys" ] || is "and it is planned for that time" "$(shutdown --show | grep -c "$h:00")" 1

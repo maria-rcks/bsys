@@ -256,7 +256,7 @@ fn Bus.hear(mut b: Bus, m: Msg) needs { Sys, std.os.Libc, std.sys.Env } {
             o.text(path_of_unit(u))
             b.answer(m, "o", o)
         }
-        "GetUnitFileState" => { let f = facts(true, b.run); o.text(file_state(read_index(unit_paths(true, f)), f, s.text(d) ?? "")); b.answer(m, "s", o) }
+        "GetUnitFileState" => { let f = facts(true, b.run); o.text(file_state(read_index(unit_paths(true, f)), f, s.text(d) ?? "", "")); b.answer(m, "s", o) }
         "ListUnits" => {
             let a = o.open(8)
             for p in read_props(if ask(b.run, "show", []) is .Some(x) { x.text } else { "" }) {

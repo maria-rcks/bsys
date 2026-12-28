@@ -344,7 +344,7 @@ fn Ctl.index(c: Ctl) -> Index needs { Sys, std.os.Libc, std.sys.Env } {
 }
 
 /// What the files say about a unit's start at boot.
-pub fn file_state(x: Index, f: Facts, name: str) -> str needs { Sys, std.os.Libc } {
+pub fn file_state(x: Index, f: Facts, name: str, root: str) -> str needs { Sys, std.os.Libc } {
     let path = x.files.lookup(name) ?? ""
     let inst = false
     if path.len() == 0 {
@@ -352,11 +352,20 @@ pub fn file_state(x: Index, f: Facts, name: str) -> str needs { Sys, std.os.Libc
         path = x.files.lookup(t) ?? return "not-found"
         inst = true
     }
+    let linked = ""
     if readlink(path) is .Some(to) {
-        if to == "/dev/null" { return if path.contains("/run/") { "masked-runtime" } else { "masked" } }
+        let local = path[root.len()..].clone()
+        if to == "/dev/null" { return if local.contains("/run/") { "masked-runtime" } else { "masked" } }
         if base_of(to) != base_of(path) { return "alias" }
+        // Resolve absolute and relative links inside --root, before inspecting the target.
+        let target = real_under(root, local)
+        if target == "" || has(x.paths, dir_of("$root$target")) { return "bad" }
+        let .Some(i) = link_info("$root$target") else { return "not-found" }
+        if i.size == 0 { return if target.starts_with("/run/") { "masked-runtime" } else { "masked" } }
+        linked = if local.contains("/run/") { "linked-runtime" } else { "linked" }
+    } else if info(path) is .Some(i) && i.size == 0 {
+        return if path.contains("/run/") { "masked-runtime" } else { "masked" }
     }
-    if info(path) is .Some(i) && i.size == 0 { return if path.contains("/run/") { "masked-runtime" } else { "masked" } }
     if path.contains("/generator") { return "generated" }
     if path.contains("/transient") { return "transient" }
     for p in x.paths {
@@ -365,9 +374,11 @@ pub fn file_state(x: Index, f: Facts, name: str) -> str needs { Sys, std.os.Libc
             if !d.ends_with(".wants") && !d.ends_with(".requires") { continue }
             if link_info("$p/$d/$name") is .Some(_) { return if p.contains("/run/") { "enabled-runtime" } else { "enabled" } }
         }
+        if linked != "" { continue }
         // An alias counts as enabled too.
         for n in list(p) { if n != name && kind_of(n) != .Other && readlink("$p/$n") is .Some(to) && base_of(to) == name { return "enabled" } }
     }
+    if linked != "" { return linked }
     let u = load_unit(x, f, name)
     if u.wanted_by.len() > 0 || u.required_by.len() > 0 || u.alias.len() > 0 { return "disabled" }
     if u.also.len() > 0 { return "indirect" }
@@ -381,7 +392,7 @@ fn Ctl.is_enabled(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.s
     let x = c.index()
     let any = false
     for n in full_names(names, "service") {
-        let s = file_state(x, f, n)
+        let s = file_state(x, f, n, c.root)
         if !c.quiet { say("$s\n") }
         if has(["enabled", "enabled-runtime", "static", "alias", "indirect", "generated"], s) { any = true }
         if s == "not-found" && names.len() == 1 { return 4 }
@@ -446,7 +457,7 @@ fn Ctl.show(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env
         if i > 0 { out.push_byte('\n') }
         let p = all[i].clone()
         for k in ["StateChange", "ActiveEnter", "ActiveExit", "InactiveEnter", "InactiveExit"] { p.add("${k}Timestamp", day_time(p.get("${k}TimestampMonotonic"))) }
-        if c.props.len() == 0 || has(c.props, "UnitFileState") { let s = file_state(x, f, p.get("Id")); p.add("UnitFileState", if s == "not-found" { "" } else { s }) }
+        if c.props.len() == 0 || has(c.props, "UnitFileState") { let s = file_state(x, f, p.get("Id"), c.root); p.add("UnitFileState", if s == "not-found" { "" } else { s }) }
         if p.get("ControlGroup").len() > 0 {
             let g = "$CG_TOP${p.get("ControlGroup")}"
             for m in [("MemoryCurrent", "memory.current"), ("MemoryPeak", "memory.peak"), ("TasksCurrent", "pids.current")] { p.add(m.0, if read_text("$g/${m.1}") is .Some(v) { v.trim() } else { "[not set]" }) }
@@ -487,7 +498,7 @@ fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.E
         if p.get("LoadState") == "not-found" && active == "inactive" { complain("Unit $id could not be found."); if code == 0 { code = 4 }; continue }
         let dot = match active { "active" | "reloading" | "activating" => "●", "failed" => "×", _ => "○" }
         let out = "$dot $id - ${p.get("Description")}\n"
-        let st = file_state(x, f, id)
+        let st = file_state(x, f, id, c.root)
         let load = p.get("LoadState")
         if load == "loaded" { out.push("     Loaded: loaded (${p.get("FragmentPath")}; $st)\n") } else { out.push("     Loaded: $load ${if p.get("LoadError").len() > 0 { "(Reason: ${p.get("LoadError")})" } else { "" }}\n") }
         if p.get("DropInPaths").len() > 0 { out.push("    Drop-In: ${p.get("DropInPaths").replace(" ", "\n             ")}\n") }
@@ -631,9 +642,10 @@ fn Ctl.list_files(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.s
         if c.types.len() > 0 && !has(c.types, file.0) { continue }
         let n = file.2.clone()
         if !matches_unit(names, n) { continue }
-        let s = file_state(x, f, n)
+        let s = file_state(x, f, n, c.root)
+        if s == "not-found" { s = "bad" }
         if c.states.len() > 0 && !has(c.states, s) { continue }
-        let preset = if s == "enabled" || s == "disabled" || s == "masked" || s == "masked-runtime" {
+        let preset = if has(["enabled", "enabled-runtime", "disabled", "masked", "masked-runtime", "linked", "linked-runtime", "bad"], s) {
             if c.preset_says(n) { "enabled" } else { "disabled" }
         } else { "-" }
         rows.push([n.clone(), s.clone(), preset])
