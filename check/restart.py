@@ -273,21 +273,40 @@ if __name__ == "__main__":
         sys.exit("fd 3 must be free")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
-        # Exercise denied unlinks as an ordinary user before starting the manager.
+        # Exercise mask conflicts and denied writes as an ordinary user before starting the manager.
         units = root / "etc/systemd/system"
         units.mkdir(parents=True)
+        alias = units / "example.service"
+        original = "/usr/lib/systemd/system/original.service"
+        alias.symlink_to(original)
+        plain = units / "plain.service"
+        plain.write_text("keep")
         mask = units / "blocked.service"
-        mask.symlink_to("/dev/null")
+        command = [sys.argv[1], "systemctl", f"--root={root}", "mask"]
+        result = subprocess.run([*command, alias.name, mask.name], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 1 and str(alias) in result.stderr, result
+        assert os.readlink(alias) == original and os.readlink(mask) == "/dev/null"
+        result = subprocess.run([*command, "--quiet", mask.name], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and not result.stderr, result
         unmask = [sys.argv[1], "systemctl", f"--root={root}", "unmask", mask.name, "missing.service"]
         units.chmod(0o555)
         try:
             for flags in ([], ["--quiet"]):
+                result = subprocess.run([*command, "--force", alias.name, "new.service", *flags],
+                                        env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+                assert result.returncode == 1 and str(alias) in result.stderr and "new.service" in result.stderr, result
+                assert "Created" not in result.stderr and "Removed" not in result.stderr, result
+                assert os.readlink(alias) == original and not (units / "new.service").is_symlink()
                 result = subprocess.run([*unmask, *flags], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
                 assert result.returncode == 1 and not result.stdout, result
                 assert str(mask) in result.stderr and "Removed" not in result.stderr, result
                 assert os.readlink(mask) == "/dev/null"
         finally:
             units.chmod(0o755)
+        result = subprocess.run([*command, "--force", plain.name, alias.name],
+                                env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 1 and plain.read_text() == "keep", result
+        assert os.readlink(alias) == "/dev/null"
         result = subprocess.run(unmask, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
         assert result.returncode == 0 and not mask.is_symlink(), result
         assert result.stderr == f"Removed '{mask}'.\n", result

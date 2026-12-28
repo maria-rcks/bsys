@@ -811,7 +811,37 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
         at += 1
         if has(done, n) { continue }
         done.push(n.clone())
-        if verb == "mask" { let _ = mkdirs(top, 493); if link_info("$top/$n") is .Some(i) && !i.is_link() { complain("Failed to mask unit: File '$top/$n' already exists."); code = 1; continue }; c.link_to("/dev/null", "$top/$n"); continue }
+        if verb == "mask" {
+            let mask = "$top/$n"
+            let _ = mkdirs(top, 493)
+            let r = symlink("/dev/null", mask)
+            if r == 0 - EEXIST {
+                let .Some(to) = readlink(mask) else {
+                    complain("Failed to mask unit: File '$mask' already exists.")
+                    code = 1
+                    continue
+                }
+                if to == "/dev/null" { continue }
+                if !c.force {
+                    complain("Failed to mask unit: File '$mask' already exists and is a symlink to $to")
+                    code = 1
+                    continue
+                }
+                // Keep the alias intact until its replacement is ready.
+                let tmp = "$top/.#mask-${Sys.c_getpid()}"
+                r = symlink("/dev/null", tmp)
+                if r == 0 {
+                    r = try { Sys.c_rename(cstr(tmp).view_of(), cstr(mask).view_of())? } catch { std.os.Errno { code } => 0 - code }
+                    if r != 0 { let _ = unlink(tmp) }
+                    else if !c.quiet { complain("Removed '$mask'.") }
+                }
+            }
+            if r != 0 {
+                complain("Failed to mask unit $mask (error ${0 - r})")
+                code = 1
+            } else if !c.quiet { complain("Created symlink '$mask' → '/dev/null'.") }
+            continue
+        }
         if verb == "unmask" {
             let mask = "$top/$n"
             if readlink(mask) != .Some("/dev/null") { continue }
