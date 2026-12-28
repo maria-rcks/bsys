@@ -87,6 +87,15 @@ def check_state(unit):
     ctl(1 if failed else 0, state, "is-system-running")
     ctl(0 if failed else 1, unit + "\n", "is-failed", "probe")
     ctl(0 if unit == "active" else 3, unit + "\n", "is-active", "probe")
+    for verb, code in [("is-active", 0 if unit == "active" else 3),
+                       ("is-failed", 0 if failed else 1)]:
+        # No matches must not turn into a query for every loaded unit.
+        ctl(4, "", verb, "absent*.service")
+        ctl(4, "", verb, "--quiet", "absent*.service")
+        ctl(4, "inactive\n", verb, "missing", "absent*.service")
+        ctl(code, f"inactive\n{unit}\n", verb, "missing", "absent*.service", "probe")
+        ctl(code, "", verb, "--quiet", "probe", "absent*.service", "missing")
+        ctl(code, unit + "\n", verb, "pro*.service")
 
 
 def check_status():

@@ -224,23 +224,23 @@ fn Ctl.simple(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc
 }
 
 /// Names with `*` stand for the loaded units they match.
-fn Ctl.matched(c: Ctl, names: Vec<str>) -> Vec<str> needs { Sys, std.os.Libc } {
+fn Ctl.matched(c: Ctl, names: Vec<str>) -> Option<Vec<str>> needs { Sys, std.os.Libc } {
     let list = full_names(names, "service")
     let wide = false
     for n in list { if is_glob(n) { wide = true } }
-    if !wide { return list }
+    if !wide { return .Some(move list) }
     let out: Vec<str> = []
-    let all = if ask(c.run, "show", []) is .Some(a) { read_props(a.text) } else { [] }
+    let all = c.fetch([]) ?? return .None
     for n in list {
         if !is_glob(n) { out.push(n.clone()); continue }
         for p in all { let id = p.get("Id"); if glob(n, id) { add_new(mut out, id) } }
     }
-    out
+    .Some(move out)
 }
 
 fn Ctl.change(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     if names.len() == 0 { complain("Too few arguments."); return 1 }
-    let args = c.matched(names)
+    let args = c.matched(names) ?? return no_manager()
     if args.len() == 0 { return 0 }
     if c.no_block { args.push("--no-block") }
     let .Some(a) = ask(c.run, verb, args) else { return no_manager() }
@@ -315,7 +315,10 @@ fn Ctl.fetch(c: Ctl, names: Vec<str>) -> Option<Vec<Props>> needs { Sys, std.os.
 
 fn Ctl.is_state(c: Ctl, names: Vec<str>, good: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     if names.len() == 0 { complain("Too few arguments."); return 1 }
-    let .Some(all) = c.fetch(c.matched(names)) else { return no_manager() }
+    let args = c.matched(names) ?? return no_manager()
+    // An empty show request asks for every unit, even those the pattern excluded.
+    if args.len() == 0 { return 4 }
+    let .Some(all) = c.fetch(args) else { return no_manager() }
     let any = false
     for p in all {
         let s = p.get("ActiveState")
@@ -431,7 +434,7 @@ fn Ctl.show(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env
         for p in all { if c.props.len() == 0 || has(c.props, p.0) { say(if c.value { "${p.1}\n" } else { "${p.0}=${p.1}\n" }) } }
         return 0
     }
-    let .Some(all) = c.fetch(if names.len() == 0 { [] } else { c.matched(names) }) else { return no_manager() }
+    let .Some(all) = c.fetch(c.matched(names) ?? return no_manager()) else { return no_manager() }
     let x = c.index()
     let out = std.bytes.Bytes.new()
     for i in 0..all.len() {
@@ -467,7 +470,7 @@ fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.E
         say("● ${f.host}\n    State: ${c.state_word()}\n    Units: ${all.len()} loaded\n   Failed: $failed units\n    Since: ${show_time(wall() - std.num.min(mono(), wall()))}; ${show_short(mono())} ago\n  systemd: 257 (bsys)\n")
         return 0
     }
-    let .Some(all) = c.fetch(c.matched(names)) else { return no_manager() }
+    let .Some(all) = c.fetch(c.matched(names) ?? return no_manager()) else { return no_manager() }
     let x = c.index()
     let code: u8 = 0
     for i in 0..all.len() {
