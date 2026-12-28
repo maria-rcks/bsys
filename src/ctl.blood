@@ -637,14 +637,22 @@ fn Ctl.show_trigger(c: Ctl, p: Props) -> bool {
 
 fn Ctl.list_timers(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     let .Some(all) = c.fetch([]) else { return no_manager() }
-    let rows: Vec<Vec<str>> = [["NEXT", "LEFT", "LAST", "PASSED", "UNIT", "ACTIVATES"]]
-    let now = mono()
-    for p in all {
+    // Keep the full deadline: two timers in the same displayed second can fire in either order.
+    let timers: Vec<(u64, str, u64)> = []
+    for i in 0..all.len() {
+        let p: view Props = all[i]
         let id = p.get("Id")
         if !id.ends_with(".timer") || !matches_unit(names, id) || !c.show_trigger(p) { continue }
-        let due = number(p.get("NextElapseUSecMonotonic")) ?? 0
+        timers.push((number(p.get("NextElapseUSecMonotonic")) ?? 0, id, i))
+    }
+    timers.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let rows: Vec<Vec<str>> = [["NEXT", "LEFT", "LAST", "PASSED", "UNIT", "ACTIVATES"]]
+    let now = mono()
+    for t in timers {
+        let due = t.0
+        let p: view Props = all[t.2]
         let last = p.get("LastTriggerUSecMonotonic")
-        rows.push([if due > 0 { day_time("$due") } else { "-" }, if due > now { show_short(due - now) } else { "-" }, if last != "0" { day_time(last) } else { "-" }, if last != "0" { ago(last) } else { "-" }, id, p.get("Unit")])
+        rows.push([if due > 0 { day_time("$due") } else { "-" }, if due > now { show_short(due - now) } else { "-" }, if last != "0" { day_time(last) } else { "-" }, if last != "0" { ago(last) } else { "-" }, t.1.clone(), p.get("Unit")])
     }
     let n = rows.len() - 1
     if c.no_legend { rows = rows.slice(1, rows.len()) }

@@ -128,7 +128,7 @@ def check_lists():
     def listed(verb, *args):
         result = run_ctl(verb, "--no-legend", *args)
         assert result.returncode == 0 and not result.stderr, result
-        return sorted(line.split()[-2] for line in result.stdout.splitlines())
+        return [line.split()[-2] for line in result.stdout.splitlines()]
 
     for kind in ("timer", "socket"):
         verb = f"list-{kind}s"
@@ -144,7 +144,7 @@ def check_lists():
             (["absent*"], []),
             (["probe.service"], []),
         ]:
-            units = listed(verb, *patterns)
+            units = sorted(listed(verb, *patterns))
             assert units == expected, (verb, patterns, units)
         request("stop", unit=beta)
         for args, expected in [
@@ -160,9 +160,19 @@ def check_lists():
             (["--state=active,inactive"], [alpha, beta]),
             (["--failed"], []),
         ]:
-            units = listed(verb, *args)
+            units = sorted(listed(verb, *args))
             assert units == expected, (verb, args, units)
         request("stop", unit=alpha)
+
+    # Aardvark and alpha tie. Beta is one microsecond earlier, in the same displayed second.
+    for unit in ("alpha.timer", "beta.timer", "aardvark.timer"):
+        request("start", unit=unit)
+    assert listed("list-timers") == ["beta.timer", "aardvark.timer", "alpha.timer"]
+    request("stop", unit="aardvark.timer")
+    assert listed("list-timers", "--all") == ["aardvark.timer", "beta.timer", "alpha.timer"]
+    assert listed("list-timers", "--state=active", "*.timer") == ["beta.timer", "alpha.timer"]
+    for unit in ("alpha.timer", "beta.timer"):
+        request("stop", unit=unit)
 
 
 def check():
@@ -249,9 +259,11 @@ if __name__ == "__main__":
             "[Unit]\nDefaultDependencies=no\nStartLimitBurst=2\nStartLimitIntervalSec=30s\n"
             f"[Service]\nWorkingDirectory={root}\nExecStart=/bin/sh -c 'read line < logout; exit 42'\n"
             "RuntimeMaxSec=500ms\nRestart=on-failure\nRestartSec=1s\n")
-        for name in ("alpha", "beta"):
+        deadline = (int(time.monotonic()) + 3600) * 1_000_000
+        for name, offset in (("alpha", 1), ("beta", 0), ("aardvark", 1)):
             (root / f"{name}.timer").write_text(
-                "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=1h\nUnit=probe.service\n")
+                f"[Unit]\nDefaultDependencies=no\n[Timer]\nOnBootSec={deadline + offset}us\nUnit=probe.service\n")
+        for name in ("alpha", "beta"):
             (root / f"{name}.socket").write_text(
                 f"[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream={root}/{name}.sock\nService=probe.service\n")
         try:
