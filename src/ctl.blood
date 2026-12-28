@@ -177,8 +177,8 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
         "status" => c.status(names)
         "list-units" => c.list_units(names)
         "list-unit-files" => c.list_files(names)
-        "list-timers" => c.list_timers()
-        "list-sockets" => c.list_sockets()
+        "list-timers" => c.list_timers(full_names(names, "timer"))
+        "list-sockets" => c.list_sockets(full_names(names, "socket"))
         "list-jobs" => { let .Some(a) = ask(c.run, "jobs", []) else { return no_manager() }; say(if a.text.len() == 0 { "No jobs running.\n" } else { a.text }); 0 }
         "list-dependencies" => c.dependencies(names)
         "cat" => c.cat(names)
@@ -574,6 +574,11 @@ priv fn json_rows(rows: Vec<Vec<str>>, pretty: bool) -> str {
     out
 }
 
+priv fn matches_unit(names: Vec<str>, id: str) -> bool {
+    for n in names { if glob(n, id) { return true } }
+    names.len() == 0
+}
+
 fn Ctl.list_units(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     let .Some(all) = c.fetch([]) else { return no_manager() }
     all.sort_by { a, b => a.get("Id").cmp(b.get("Id")) }
@@ -585,7 +590,7 @@ fn Ctl.list_units(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
         if c.types.len() > 0 && !has(c.types, type_of(id)) { continue }
         if c.states.len() > 0 && !has(c.states, a) && !has(c.states, p.get("SubState")) && !has(c.states, p.get("LoadState")) { continue }
         if !c.all && c.states.len() == 0 && a == "inactive" && p.get("Job").len() == 0 { continue }
-        if names.len() > 0 { let hit = false; for n in names { if glob(n, id) { hit = true } }; if !hit { continue } }
+        if !matches_unit(names, id) { continue }
         rows.push([id, p.get("LoadState"), a, p.get("SubState"), p.get("Description")])
     }
     if json { say(json_rows(rows, c.output == "json-pretty")); return 0 }
@@ -606,7 +611,7 @@ fn Ctl.list_files(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.s
     let rows: Vec<Vec<str>> = [["UNIT FILE", "STATE", "PRESET"]]
     for n in all {
         if c.types.len() > 0 && !has(c.types, type_of(n)) { continue }
-        if names.len() > 0 { let hit = false; for w in names { if glob(w, n) { hit = true } }; if !hit { continue } }
+        if !matches_unit(names, n) { continue }
         let s = file_state(x, f, n)
         if c.states.len() > 0 && !has(c.states, s) { continue }
         rows.push([n.clone(), s.clone(), if s == "enabled" || s == "disabled" { if c.preset_says(n) { "enabled" } else { "disabled" } } else { "-" }])
@@ -619,15 +624,16 @@ fn Ctl.list_files(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.s
     if n == 0 && names.len() > 0 { 1 } else { 0 }
 }
 
-fn Ctl.list_timers(c: Ctl) -> u8 needs { Sys, std.os.Libc } {
+fn Ctl.list_timers(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     let .Some(all) = c.fetch([]) else { return no_manager() }
     let rows: Vec<Vec<str>> = [["NEXT", "LEFT", "LAST", "PASSED", "UNIT", "ACTIVATES"]]
     let now = mono()
     for p in all {
-        if !p.get("Id").ends_with(".timer") || (p.get("ActiveState") != "active" && !c.all) { continue }
+        let id = p.get("Id")
+        if !id.ends_with(".timer") || !matches_unit(names, id) || (p.get("ActiveState") != "active" && !c.all) { continue }
         let due = number(p.get("NextElapseUSecMonotonic")) ?? 0
         let last = p.get("LastTriggerUSecMonotonic")
-        rows.push([if due > 0 { day_time("$due") } else { "-" }, if due > now { show_short(due - now) } else { "-" }, if last != "0" { day_time(last) } else { "-" }, if last != "0" { ago(last) } else { "-" }, p.get("Id"), p.get("Unit")])
+        rows.push([if due > 0 { day_time("$due") } else { "-" }, if due > now { show_short(due - now) } else { "-" }, if last != "0" { day_time(last) } else { "-" }, if last != "0" { ago(last) } else { "-" }, id, p.get("Unit")])
     }
     let n = rows.len() - 1
     if c.no_legend { rows = rows.slice(1, rows.len()) }
@@ -636,12 +642,13 @@ fn Ctl.list_timers(c: Ctl) -> u8 needs { Sys, std.os.Libc } {
     0
 }
 
-fn Ctl.list_sockets(c: Ctl) -> u8 needs { Sys, std.os.Libc } {
+fn Ctl.list_sockets(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     let .Some(all) = c.fetch([]) else { return no_manager() }
     let rows: Vec<Vec<str>> = [["LISTEN", "UNIT", "ACTIVATES"]]
     for p in all {
-        if !p.get("Id").ends_with(".socket") || p.get("ActiveState") != "active" { continue }
-        for k in 0..p.keys.len() { if p.keys[k] == "Listen" { let v = p.values[k].clone(); rows.push([v[0..at_byte(v, ' ')].clone(), p.get("Id"), p.get("Triggers")]) } }
+        let id = p.get("Id")
+        if !id.ends_with(".socket") || !matches_unit(names, id) || p.get("ActiveState") != "active" { continue }
+        for k in 0..p.keys.len() { if p.keys[k] == "Listen" { let v = p.values[k].clone(); rows.push([v[0..at_byte(v, ' ')].clone(), id.clone(), p.get("Triggers")]) } }
     }
     let n = rows.len() - 1
     if c.no_legend { rows = rows.slice(1, rows.len()) }

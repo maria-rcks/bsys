@@ -124,6 +124,29 @@ def check_status():
     assert result.returncode == 3 and "Active: failed (Result: exit-code)" in result.stdout, result
 
 
+def check_lists():
+    for kind in ("timer", "socket"):
+        verb = f"list-{kind}s"
+        alpha, beta = f"alpha.{kind}", f"beta.{kind}"
+        for unit in (alpha, beta):
+            request("start", unit=unit)
+        for patterns, expected in [
+            ([], [alpha, beta]),
+            (["alpha"], [alpha]),
+            (["absent*", beta], [beta]),
+            (["a*", "alp?a.*"], [alpha]),
+            (["[ab]eta.*"], [beta]),
+            (["absent*"], []),
+            (["probe.service"], []),
+        ]:
+            result = run_ctl(verb, "--no-legend", *patterns)
+            assert result.returncode == 0 and not result.stderr, result
+            units = sorted(line.split()[-2] for line in result.stdout.splitlines())
+            assert units == expected, result
+        for unit in (alpha, beta):
+            request("stop", unit=unit)
+
+
 def check():
     first = manager()
     pid, count = wait_for("running")
@@ -185,6 +208,7 @@ def check():
     report_exit(pid)
     wait_for("dead")
     check_status()
+    check_lists()
     second.kill()
     second.wait()
 
@@ -207,6 +231,11 @@ if __name__ == "__main__":
             "[Unit]\nDefaultDependencies=no\nStartLimitBurst=2\nStartLimitIntervalSec=30s\n"
             f"[Service]\nWorkingDirectory={root}\nExecStart=/bin/sh -c 'read line < logout; exit 42'\n"
             "RuntimeMaxSec=500ms\nRestart=on-failure\nRestartSec=1s\n")
+        for name in ("alpha", "beta"):
+            (root / f"{name}.timer").write_text(
+                "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=1h\nUnit=probe.service\n")
+            (root / f"{name}.socket").write_text(
+                f"[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream={root}/{name}.sock\nService=probe.service\n")
         try:
             check()
         finally:
