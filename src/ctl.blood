@@ -313,12 +313,16 @@ fn Ctl.fetch(c: Ctl, names: Vec<str>) -> Option<Vec<Props>> needs { Sys, std.os.
     .Some(read_props(a.text))
 }
 
+/// An empty show request means all units. An empty pattern result means none.
+fn Ctl.fetch_matched(c: Ctl, names: Vec<str>) -> Option<Vec<Props>> needs { Sys, std.os.Libc } {
+    let args = c.matched(names) ?? return .None
+    if args.len() == 0 { return .Some([]) }
+    c.fetch(args)
+}
+
 fn Ctl.is_state(c: Ctl, names: Vec<str>, good: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     if names.len() == 0 { complain("Too few arguments."); return 1 }
-    let args = c.matched(names) ?? return no_manager()
-    // An empty show request asks for every unit, even those the pattern excluded.
-    if args.len() == 0 { return 4 }
-    let .Some(all) = c.fetch(args) else { return no_manager() }
+    let .Some(all) = c.fetch_matched(names) else { return no_manager() }
     let any = false
     for p in all {
         let s = p.get("ActiveState")
@@ -429,12 +433,13 @@ priv fn show_short(us: u64) -> str {
 
 fn Ctl.show(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let f = c.machine()
-    if names.len() == 0 && !c.all {
+    if names.len() == 0 {
         let all: Vec<(str, str)> = [("Version", "257 (bsys)"), ("Architecture", "x86-64"), ("Virtualization", if virtual_kind().1 == "none" { "" } else { virtual_kind().1 }), ("ControlGroup", ""), ("DefaultTimeoutStartUSec", "1min 30s"), ("SystemState", c.state_word())]
         for p in all { if c.props.len() == 0 || has(c.props, p.0) { say(if c.value { "${p.1}\n" } else { "${p.0}=${p.1}\n" }) } }
         return 0
     }
-    let .Some(all) = c.fetch(c.matched(names) ?? return no_manager()) else { return no_manager() }
+    let .Some(all) = c.fetch_matched(names) else { return no_manager() }
+    if all.len() == 0 { return 0 }
     let x = c.index()
     let out = std.bytes.Bytes.new()
     for i in 0..all.len() {
@@ -470,7 +475,8 @@ fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.E
         say("● ${f.host}\n    State: ${c.state_word()}\n    Units: ${all.len()} loaded\n   Failed: $failed units\n    Since: ${show_time(wall() - std.num.min(mono(), wall()))}; ${show_short(mono())} ago\n  systemd: 257 (bsys)\n")
         return 0
     }
-    let .Some(all) = c.fetch(c.matched(names) ?? return no_manager()) else { return no_manager() }
+    let .Some(all) = c.fetch_matched(names) else { return no_manager() }
+    if all.len() == 0 { return 0 }
     let x = c.index()
     let code: u8 = 0
     for i in 0..all.len() {

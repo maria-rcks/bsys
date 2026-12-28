@@ -128,6 +128,16 @@ def check():
     first = manager()
     pid, count = wait_for("running")
     assert count == 0
+    # No arguments describe the manager. A pattern that matched nothing describes nothing.
+    ctl(0, "SystemState=running\n", "show", "--all", "--property=SystemState")
+    ctl(0, "", "show", "--all", "--property=Id")
+    ctl(0, "", "show", "absent*.service")
+    ctl(0, "", "show", "--property=Id", "absent*.service")
+    ctl(0, "Id=probe.service\n", "show", "--property=Id", "absent*.service", "probe")
+    ctl(0, "", "status", "-n", "0", "absent*.service")
+    ctl(0, "", "status", "-n", "0", "--property=Id", "absent*.service")
+    summary = run_ctl("status", "-n", "0")
+    assert summary.returncode == 0 and "State: running" in summary.stdout, summary
     check_state("active")
     ctl(1, "", "is-active", stderr="Too few arguments.\n")
     os.kill(pid, signal.SIGKILL)
