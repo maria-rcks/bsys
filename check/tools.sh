@@ -67,6 +67,15 @@ ln -s /missing/dangling.service "$requires/dangling.service"
 is "non-links do not enable units" "$(systemctl --root=/mnt/r is-enabled install.service folder.service | xargs)" "disabled disabled"
 is "dangling links still enable units" "$(systemctl --root=/mnt/r is-enabled dangling.service)" "enabled-runtime"
 
+upholds=systemd/system/multi-user.target.upholds
+mkdir -p "/mnt/r/etc/$upholds" "/mnt/r/run/$upholds" "/mnt/r/usr/lib/$upholds"
+for name in held runtime vendor decoy; do cp "$units/install.service" "$units/$name.service"; done
+ln -s /usr/lib/systemd/system/held.service "/mnt/r/etc/$upholds/held.service"
+ln -s /missing/runtime.service "/mnt/r/run/$upholds/runtime.service"
+ln -s ../vendor.service "/mnt/r/usr/lib/$upholds/vendor.service"
+cp "$units/decoy.service" "/mnt/r/etc/$upholds/decoy.service"
+is "upholds enablement" "$(systemctl --root=/mnt/r is-enabled held.service runtime.service vendor.service decoy.service | xargs)" "enabled enabled-runtime disabled disabled"
+
 # Generated and transient states depend on the directory, not the unit name.
 for name in generator generator-test transient transient-test generator-enabled; do
     cp "$units/install.service" "$units/$name.service"

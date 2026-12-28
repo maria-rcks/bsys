@@ -373,7 +373,7 @@ pub fn file_state(x: Index, f: Facts, name: str, root: str) -> str needs { Sys, 
         let dir = p[root.len()..].clone()
         if dir.contains("/usr/") && !dir.contains("/etc/") { continue }
         for d in list(p) {
-            if !d.ends_with(".wants") && !d.ends_with(".requires") { continue }
+            if !d.ends_with(".wants") && !d.ends_with(".requires") && !d.ends_with(".upholds") { continue }
             if link_info("$p/$d/$name") is .Some(i) && i.is_link() { return if dir.contains("/run/") { "enabled-runtime" } else { "enabled" } }
         }
         if linked != "" { continue }
