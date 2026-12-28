@@ -57,6 +57,16 @@ for prefix in generator transient run usr etc; do
     is "unit file states under $prefix" "$(systemctl --root="/mnt/check/$prefix/root" list-unit-files --no-legend)" "$expected"
 done
 
+# Only symlinks enable units, even if their targets are missing.
+wants=/mnt/r/etc/systemd/system/multi-user.target.wants
+requires=/mnt/r/run/systemd/system/multi-user.target.requires
+mkdir -p "$wants" "$requires/folder.service"
+for name in folder.service dangling.service; do cp "$units/install.service" "$units/$name"; done
+cp "$units/install.service" "$wants/install.service"
+ln -s /missing/dangling.service "$requires/dangling.service"
+is "non-links do not enable units" "$(systemctl --root=/mnt/r is-enabled install.service folder.service | xargs)" "disabled disabled"
+is "dangling links still enable units" "$(systemctl --root=/mnt/r is-enabled dangling.service)" "enabled-runtime"
+
 # Clock times.
 h=$(date -d '+3 hours' +%H:%M); shutdown -r "$h" >/tmp/o 2>&1; is "shutdown -r $h" "$? $(systemctl is-active cron)" "0 active"
 [ -z "$bsys" ] || is "and it is planned for that time" "$(shutdown --show | grep -c "$h:00")" 1
