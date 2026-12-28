@@ -812,7 +812,16 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
         if has(done, n) { continue }
         done.push(n.clone())
         if verb == "mask" { let _ = mkdirs(top, 493); if link_info("$top/$n") is .Some(i) && !i.is_link() { complain("Failed to mask unit: File '$top/$n' already exists."); code = 1; continue }; c.link_to("/dev/null", "$top/$n"); continue }
-        if verb == "unmask" { if readlink("$top/$n") == .Some("/dev/null") { let _ = unlink("$top/$n"); if !c.quiet { complain("Removed '$top/$n'.") } }; continue }
+        if verb == "unmask" {
+            let mask = "$top/$n"
+            if readlink(mask) != .Some("/dev/null") { continue }
+            let r = unlink(mask)
+            if r != 0 {
+                complain("Failed to unmask unit $mask (error ${0 - r})")
+                code = 1
+            } else if !c.quiet { complain("Removed '$mask'.") }
+            continue
+        }
         if verb == "link" { c.link_to(names[at - 1], "$top/${base_of(n)}"); continue }
         let path = x.files.lookup(n) ?? ""
         if path.len() == 0 && template_of(n) is .Some(t) { path = x.files.lookup(t) ?? "" }

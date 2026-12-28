@@ -273,6 +273,25 @@ if __name__ == "__main__":
         sys.exit("fd 3 must be free")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
+        # Exercise denied unlinks as an ordinary user before starting the manager.
+        units = root / "etc/systemd/system"
+        units.mkdir(parents=True)
+        mask = units / "blocked.service"
+        mask.symlink_to("/dev/null")
+        unmask = [sys.argv[1], "systemctl", f"--root={root}", "unmask", mask.name, "missing.service"]
+        units.chmod(0o555)
+        try:
+            for flags in ([], ["--quiet"]):
+                result = subprocess.run([*unmask, *flags], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+                assert result.returncode == 1 and not result.stdout, result
+                assert str(mask) in result.stderr and "Removed" not in result.stderr, result
+                assert os.readlink(mask) == "/dev/null"
+        finally:
+            units.chmod(0o755)
+        result = subprocess.run(unmask, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and not mask.is_symlink(), result
+        assert result.stderr == f"Removed '{mask}'.\n", result
+
         os.mkfifo(root / "logout")
         logout = os.open(root / "logout", os.O_RDWR)
         (root / "probe.service").write_text(
