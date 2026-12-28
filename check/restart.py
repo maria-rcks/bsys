@@ -345,6 +345,22 @@ if __name__ == "__main__":
         result = subprocess.run(enable, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
         assert result.returncode == 0 and os.readlink(requires) == "/usr/lib/systemd/system/dep.service", result
 
+        for verb, link in (("add-wants", wants), ("add-requires", requires)):
+            add = [sys.argv[1], "systemctl", f"--root={root}", verb, "multi-user.target"]
+            result = subprocess.run([*add, "dep.service"], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+            assert result.returncode == 0 and not result.stderr, result
+            assert os.readlink(link) == (relative if link == wants else "/usr/lib/systemd/system/dep.service")
+            other = link.parent / "original.service"
+            result = subprocess.run([*add, "original.service", "missing.service"],
+                                    env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+            assert result.returncode == 1 and not other.is_symlink(), result
+            link.unlink()
+            link.write_text("keep")
+            result = subprocess.run([*add, "--force", "dep.service", "original.service"],
+                                    env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+            assert result.returncode == 1 and link.read_text() == "keep", result
+            assert os.readlink(other) == original
+
         os.mkfifo(root / "logout")
         logout = os.open(root / "logout", os.O_RDWR)
         (root / "probe.service").write_text(
