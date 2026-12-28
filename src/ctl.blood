@@ -483,13 +483,20 @@ fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.E
         if load == "loaded" { out.push("     Loaded: loaded (${p.get("FragmentPath")}; $st)\n") } else { out.push("     Loaded: $load ${if p.get("LoadError").len() > 0 { "(Reason: ${p.get("LoadError")})" } else { "" }}\n") }
         if p.get("DropInPaths").len() > 0 { out.push("    Drop-In: ${p.get("DropInPaths").replace(" ", "\n             ")}\n") }
         let since = p.get(match active { "active" | "reloading" => "ActiveEnterTimestampMonotonic", "activating" => "InactiveExitTimestampMonotonic", "deactivating" => "ActiveExitTimestampMonotonic", _ => "InactiveEnterTimestampMonotonic" })
-        let how = if active == "failed" { " (Result: ${p.get("Result")})" } else { " (${p.get("SubState")})" }
+        let sub = p.get("SubState")
+        let result = p.get("Result")
+        let how = if active == "failed" { "" } else { " ($sub)" }
+        if active == "failed" || sub == "auto-restart" && result.len() > 0 && result != "success" { how.push(" (Result: $result)") }
         out.push("     Active: $active$how${if day_time(since).len() > 0 { " since ${day_time(since)}; ${ago(since)}" } else { "" }}\n")
         if p.get("Skipped").len() > 0 { out.push("  Condition: ${p.get("Skipped")} was not met\n") }
         if p.get("Documentation").len() > 0 { out.push("       Docs: ${p.get("Documentation").replace(" ", "\n             ")}\n") }
         let pid = number(p.get("MainPID")) ?? 0
         if pid > 0 { out.push("   Main PID: $pid (${(read_text("/proc/$pid/comm") ?? "").trim()})\n") }
-        else if (number(p.get("ExecMainPID")) ?? 0) > 0 { out.push("    Process: ${p.get("ExecMainPID")} (code=${match p.get("ExecMainCode") { "1" => "exited", "2" => "killed", "3" => "dumped", _ => "running" }}, status=${p.get("ExecMainStatus")})\n") }
+        else if (number(p.get("ExecMainPID")) ?? 0) > 0 {
+            let kind = (number(p.get("ExecMainCode")) ?? 0).to_i32()
+            let status = (number(p.get("ExecMainStatus")) ?? 0).to_i32()
+            if kind >= 1 && kind <= 3 { out.push("   Main PID: ${p.get("ExecMainPID")} (${exit_description(kind, status)})\n") }
+        }
         if p.get("StatusText").len() > 0 { out.push("     Status: \"${p.get("StatusText")}\"\n") }
         if p.get("NRestarts") != "0" && p.get("NRestarts").len() > 0 { out.push("   Restarts: ${p.get("NRestarts")}\n") }
         let cg = p.get("ControlGroup")

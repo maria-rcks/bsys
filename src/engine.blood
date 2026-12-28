@@ -1396,7 +1396,7 @@ priv fn verdict(kind: i32, code: i32, ok: Vec<str>, clean: bool) -> Result {
     if kind == 1 { .ExitCode } else if kind == 3 { .CoreDump } else { .Signal }
 }
 
-priv fn told(kind: i32, code: i32) -> str {
+pub fn exit_description(kind: i32, code: i32) -> str {
     if kind == 1 { "code=exited, status=$code" } else { "code=${if kind == 3 { "dumped" } else { "killed" }}, signal=${signal_name(code)}" }
 }
 
@@ -1405,7 +1405,7 @@ fn Engine.main_ended(mut e: Engine, i: u64, kind: i32, code: i32) needs { Sys, s
     let at = e.r[i].at
     let may_fail = if e.r[i].sub == .Start && e.command(i, at) is .Some(c) { c.may_fail } else if e.u[i].start.get_cloned(0) is .Some(c) { c.may_fail } else { false }
     let res = if may_fail { Result.Success } else { verdict(kind, code, e.u[i].ok_status, how != .Oneshot) }
-    if res != .Success { e.note(i, 5, "Main process exited, ${told(kind, code)}") }
+    if res != .Success { e.note(i, 5, "Main process exited, ${exit_description(kind, code)}") }
     if res != .Success && kind == 2 && code == 9 && oom_killed(e.r[i].group) { res = .OomKill; e.note(i, 4, "It was killed because it used up its memory.") }
     if e.r[i].result == .Success { e.r[i].result = res }
     match e.r[i].sub {
@@ -1439,7 +1439,7 @@ fn Engine.control_ended(mut e: Engine, i: u64, kind: i32, code: i32) needs { Sys
     let sub = e.r[i].sub
     let may_fail = if e.command(i, at) is .Some(c) { c.may_fail } else { true }
     let res = if may_fail { Result.Success } else { verdict(kind, code, [], false) }
-    if res != .Success && sub != .Condition { e.note(i, 5, "Control process exited, ${told(kind, code)}") }
+    if res != .Success && sub != .Condition { e.note(i, 5, "Control process exited, ${exit_description(kind, code)}") }
     match sub {
         .Condition => {
             if kind == 1 && code == 0 { e.r[i].at = at + 1; e.run_next(i); return }

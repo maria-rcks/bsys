@@ -14,21 +14,21 @@ import tempfile
 import time
 
 
-def request(verb, *args):
+def request(verb, *args, unit="probe.service"):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(2)
         client.connect(str(root / "run/control"))
-        client.sendall("\0".join([verb, "probe.service", *args]).encode())
+        client.sendall("\0".join([verb, unit, *args]).encode())
         client.shutdown(socket.SHUT_WR)
         reply = client.makefile().read()
         assert reply.startswith("0\n"), reply
         return dict(line.split("=", 1) for line in reply.splitlines() if "=" in line)
 
 
-def wait_for(state, previous=0):
+def wait_for(state, previous=0, unit="probe.service"):
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
-        info = request("show")
+        info = request("show", unit=unit)
         pid = int(info["MainPID"])
         if info["SubState"] == state and (not previous or pid != previous):
             if state == "running" and str(pid) not in Path("/proc/thread-self/children").read_text().split():
@@ -67,10 +67,14 @@ def report_exit(pid):
     raise AssertionError("service did not exit")
 
 
-def ctl(code, stdout, *args, stderr=""):
-    result = subprocess.run(
+def run_ctl(*args):
+    return subprocess.run(
         [sys.argv[1], "systemctl", "--user", *args], capture_output=True, text=True, timeout=3,
-        env=dict(HOME=root, XDG_RUNTIME_DIR=root, BSYS_RUN=root / "run", PATH=root))
+        env=dict(HOME=root, XDG_RUNTIME_DIR=root, BSYS_RUN=root / "run", SYSTEMD_UNIT_PATH=root, PATH=root))
+
+
+def ctl(code, stdout, *args, stderr=""):
+    result = run_ctl(*args)
     actual = result.returncode, result.stdout, result.stderr
     assert actual == (code, stdout, stderr), (args, actual)
 
@@ -83,6 +87,32 @@ def check_state(unit):
     ctl(1 if failed else 0, state, "is-system-running")
     ctl(0 if failed else 1, unit + "\n", "is-failed", "probe")
     ctl(0 if unit == "active" else 3, unit + "\n", "is-active", "probe")
+
+
+def check_status():
+    unit = "timeout.service"
+    request("start", unit=unit)
+    # Let the first attempt time out. The second exits with a normal exit code.
+    for attempt, reason, code, status, description in [
+        (0, "timeout", 2, 15, "code=killed, signal=TERM"),
+        (1, "exit-code", 1, 42, "code=exited, status=42"),
+    ]:
+        pid, count = wait_for("running", unit=unit)
+        assert count == attempt
+        if attempt:
+            os.write(logout, b"exit\n")
+        observed = report_exit(pid)
+        assert observed == (-signal.SIGTERM if not attempt else 42)
+        wait_for("auto-restart", unit=unit)
+        result = run_ctl("status", "-n", "0", unit)
+        assert result.returncode == 3 and not result.stderr, result
+        assert f"Active: activating (auto-restart) (Result: {reason})" in result.stdout, result
+        assert f"Main PID: {pid} ({description})" in result.stdout, result
+        ctl(0, f"Result={reason}\nExecMainCode={code}\nExecMainStatus={status}\nNRestarts={count}\n",
+            "show", "-p", "Result,ExecMainCode,ExecMainStatus,NRestarts", unit)
+    wait_for("failed", unit=unit)
+    result = run_ctl("status", "-n", "0", unit)
+    assert result.returncode == 3 and "Active: failed (Result: exit-code)" in result.stdout, result
 
 
 def check():
@@ -135,6 +165,7 @@ def check():
     request("stop", "--no-block")
     report_exit(pid)
     wait_for("dead")
+    check_status()
     second.kill()
     second.wait()
 
@@ -153,6 +184,10 @@ if __name__ == "__main__":
             "[Unit]\nDefaultDependencies=no\nStartLimitBurst=2\nStartLimitIntervalSec=30s\n"
             f"[Service]\nWorkingDirectory={root}\nExecStart=/bin/sh -c 'read line < logout'\n"
             "Restart=always\nRestartSec=40ms\n")
+        (root / "timeout.service").write_text(
+            "[Unit]\nDefaultDependencies=no\nStartLimitBurst=2\nStartLimitIntervalSec=30s\n"
+            f"[Service]\nWorkingDirectory={root}\nExecStart=/bin/sh -c 'read line < logout; exit 42'\n"
+            "RuntimeMaxSec=500ms\nRestart=on-failure\nRestartSec=1s\n")
         try:
             check()
         finally:
