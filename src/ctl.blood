@@ -817,7 +817,7 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
         let path = x.files.lookup(n) ?? ""
         if path.len() == 0 && template_of(n) is .Some(t) { path = x.files.lookup(t) ?? "" }
         if path.len() == 0 {
-            if verb == "disable" { c.unlink_all(top, n); continue }
+            if verb == "disable" { if !c.unlink_all(top, n) { code = 1 }; continue }
             complain("Failed to $verb unit: Unit $n does not exist")
             code = 1
             continue
@@ -827,7 +827,7 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
         let on = if verb == "preset" { c.preset_says(n) } else { verb != "disable" }
         // Debian enables a new service this way, and nothing that is enabled may go off with it.
         if verb == "preset" && (c.preset_mode == "enable-only" && !on || c.preset_mode == "disable-only" && on) { continue }
-        if verb == "disable" || verb == "reenable" || !on { c.unlink_all(top, n) }
+        if (verb == "disable" || verb == "reenable" || !on) && !c.unlink_all(top, n) { code = 1 }
         for a in u.also { if !has(todo, a) { todo.push(a.clone()) } }
         if !on { continue }
         if path.starts_with(c.root) && c.root.len() > 0 { path = path[c.root.len()..].clone() }
@@ -860,18 +860,38 @@ fn Ctl.link_to(c: Ctl, target: str, path: str) needs { Sys, std.os.Libc } {
 }
 
 /// Removes every link that enables a unit.
-fn Ctl.unlink_all(c: Ctl, top: str, name: str) needs { Sys, std.os.Libc } {
+fn Ctl.unlink_all(c: Ctl, top: str, name: str) -> bool needs { Sys, std.os.Libc } {
     let template = instance_of(name) == .Some("")
+    let ok = true
     for d in list(top) {
         let p = "$top/$d"
-        if d.ends_with(".wants") || d.ends_with(".requires") {
-            for n in list(p) { if n == name || template && (template_of(n) ?? "") == name { let _ = unlink("$p/$n"); if !c.quiet { complain("Removed '$p/$n'.") } } }
-            let _ = Sys.c_rmdir(cstr(p).view_of())
+        let paths: Vec<str> = []
+        let dependency = d.ends_with(".wants") || d.ends_with(".requires") || d.ends_with(".upholds")
+        if dependency {
+            let .Some(folder) = link_info(p) else { continue }
+            if !folder.is_dir() { continue }
+            for n in list(p) {
+                if n == name || template && (template_of(n) ?? "") == name { paths.push("$p/$n") }
+            }
         } else if readlink(p) is .Some(to) && base_of(to) == name && d != name {
-            let _ = unlink(p)
-            if !c.quiet { complain("Removed '$p'.") }
+            paths.push(p.clone())
         }
+        let removed = false
+        for path in paths {
+            let .Some(i) = link_info(path) else { continue }
+            if !i.is_link() { continue }
+            let r = unlink(path)
+            if r != 0 {
+                complain("Failed to disable unit $path (error ${0 - r})")
+                ok = false
+                continue
+            }
+            removed = true
+            if !c.quiet { complain("Removed '$path'.") }
+        }
+        if dependency && removed { let _ = Sys.c_rmdir(cstr(p).view_of()) }
     }
+    ok
 }
 
 fn Ctl.set_default(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {

@@ -88,6 +88,19 @@ for dir in generator generator.early generator.late transient; do
 done
 is "generated and transient units" "$(systemctl --root=/mnt/r is-enabled control-generator.service control-generator.early.service control-generator.late.service control-transient.service | xargs)" "generated generated generated transient"
 
+# Disabling removes enablement links only, including instances of a template.
+cp "$units/install.service" "$units/worker@.service"
+ln -s /usr/lib/systemd/system/worker@.service "$wants/worker@one.service"
+echo keep > "$wants/worker@two.service"
+echo keep > "$requires/install.service"
+messages=$(systemctl --root=/mnt/r --quiet disable install.service held.service decoy.service worker@.service 2>&1)
+is "quiet disable" "$? $messages" "0 "
+is "disable preserves ordinary files" "$(cmp -s "$units/install.service" "$wants/install.service" && cmp -s "$units/decoy.service" "/mnt/r/etc/$upholds/decoy.service" && cat "$wants/worker@two.service")" keep
+is "disable removes upholds and template links" "$([ ! -L "/mnt/r/etc/$upholds/held.service" ] && [ ! -L "$wants/worker@one.service" ] && echo removed)" removed
+messages=$(systemctl --root=/mnt/r --runtime disable folder.service install.service 2>&1)
+is "disable reports no false removals" "$? $messages" "0 "
+is "disable preserves requires entries" "$([ -d "$requires/folder.service" ] && cat "$requires/install.service")" keep
+
 # Clock times.
 h=$(date -d '+3 hours' +%H:%M); shutdown -r "$h" >/tmp/o 2>&1; is "shutdown -r $h" "$? $(systemctl is-active cron)" "0 active"
 [ -z "$bsys" ] || is "and it is planned for that time" "$(shutdown --show | grep -c "$h:00")" 1
