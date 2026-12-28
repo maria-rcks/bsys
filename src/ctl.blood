@@ -369,12 +369,22 @@ pub fn file_state(x: Index, f: Facts, name: str, root: str) -> str needs { Sys, 
     }
     if local.starts_with("/run/systemd/generator/") || local.starts_with("/run/systemd/generator.early/") || local.starts_with("/run/systemd/generator.late/") { return "generated" }
     if local.starts_with("/run/systemd/transient/") { return "transient" }
+    let template = instance_of(name) == .Some("")
+    let instances: Vec<(str, bool)> = []
     for p in x.paths {
         let dir = p[root.len()..].clone()
         if dir.contains("/usr/") && !dir.contains("/etc/") { continue }
         for d in list(p) {
             if !d.ends_with(".wants") && !d.ends_with(".requires") && !d.ends_with(".upholds") { continue }
             if link_info("$p/$d/$name") is .Some(i) && i.is_link() { return if dir.contains("/run/") { "enabled-runtime" } else { "enabled" } }
+            if template {
+                for n in list("$p/$d") {
+                    if (template_of(n) ?? "") != name { continue }
+                    if link_info("$p/$d/$n") is .Some(i) && i.is_link() {
+                        instances.push((instance_of(n) ?? "", dir.contains("/run/")))
+                    }
+                }
+            }
         }
         if linked != "" { continue }
         // An alias counts as enabled too.
@@ -382,7 +392,12 @@ pub fn file_state(x: Index, f: Facts, name: str, root: str) -> str needs { Sys, 
     }
     if linked != "" { return linked }
     let u = load_unit(x, f, name)
-    if u.wanted_by.len() > 0 || u.required_by.len() > 0 || u.alias.len() > 0 { return "disabled" }
+    // Only the default instance enables the template itself.
+    for entry in instances {
+        if entry.0 == u.default_instance { return if entry.1 { "enabled-runtime" } else { "enabled" } }
+    }
+    if instances.len() > 0 { return "indirect" }
+    if u.wanted_by.len() > 0 || u.required_by.len() > 0 || u.upheld_by.len() > 0 || u.alias.len() > 0 { return "disabled" }
     if u.also.len() > 0 { return "indirect" }
     let _ = inst
     "static"
@@ -941,12 +956,13 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
             if u.default_instance.len() == 0 { if verb != "preset" { complain("Failed to $verb unit: $n is a template and needs an instance") ; code = 1 }; continue }
             as_ = "${prefix_of(n)}@${u.default_instance}.${type_of(n)}"
         }
-        if u.wanted_by.len() + u.required_by.len() + u.alias.len() + u.also.len() == 0 && verb == "enable" && !c.quiet {
+        if u.wanted_by.len() + u.required_by.len() + u.upheld_by.len() + u.alias.len() + u.also.len() == 0 && verb == "enable" && !c.quiet {
             complain("The unit files have no installation config (WantedBy=, RequiredBy=, UpheldBy=,\nAlias= settings in the [Install] section, and DefaultInstance= for template\nunits). This means they are not meant to be enabled or disabled using systemctl.")
         }
         for a in u.alias { if !c.install_link(verb, path, "$top/$a", true) { code = 1 } }
         for w in u.wanted_by { if !c.install_link(verb, path, "$top/$w.wants/$as_", false) { code = 1 } }
         for w in u.required_by { if !c.install_link(verb, path, "$top/$w.requires/$as_", false) { code = 1 } }
+        for w in u.upheld_by { if !c.install_link(verb, path, "$top/$w.upholds/$as_", false) { code = 1 } }
     }
     if c.root.len() > 0 || code != 0 { return code }
     if !c.no_reload { let _ = ask(c.run, "daemon-reload", []) }

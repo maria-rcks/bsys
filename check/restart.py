@@ -326,12 +326,16 @@ if __name__ == "__main__":
         result = subprocess.run(enable, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
         assert result.returncode == 0 and not result.stderr, result
 
-        (vendor / "dep.service").write_text("[Install]\nWantedBy=multi-user.target\nRequiredBy=multi-user.target\n")
+        (vendor / "dep.service").write_text(
+            "[Install]\nWantedBy=multi-user.target\nRequiredBy=multi-user.target\nUpheldBy=multi-user.target\n")
         (vendor / "multi-user.target").write_text("[Unit]\nDescription=test\n")
         wants = units / "multi-user.target.wants/dep.service"
         requires = units / "multi-user.target.requires/dep.service"
+        upholds = units / "multi-user.target.upholds/dep.service"
         wants.parent.mkdir()
         requires.parent.mkdir()
+        upholds.parent.mkdir()
+        upholds.symlink_to(original)
         relative = "../../../../usr/lib/systemd/system/dep.service"
         wants.symlink_to(relative)
         requires.write_text("keep")
@@ -340,6 +344,7 @@ if __name__ == "__main__":
             result = subprocess.run([*enable, *flags], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
             assert result.returncode == 1 and str(requires) in result.stderr, result
             assert requires.read_text() == "keep" and os.readlink(wants) == relative
+            assert os.readlink(upholds) == "/usr/lib/systemd/system/dep.service"
         requires.unlink()
         requires.symlink_to(original)
         result = subprocess.run(enable, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
@@ -384,8 +389,34 @@ if __name__ == "__main__":
             assert result.returncode == 1 and link.read_text() == "keep", result
             assert os.readlink(other) == original
 
-        # link protects existing aliases, while set-default replaces the old selection.
         offline = [sys.argv[1], "systemctl", f"--root={root}"]
+        (vendor / "watch@.service").write_text(
+            "[Install]\nDefaultInstance=blue\nUpheldBy=old.target\nUpheldBy=\nUpheldBy=multi-user.target\n")
+        watch = upholds.parent / "watch@blue.service"
+        for verb, status, output in (("is-enabled", 1, "disabled"), ("preset", 0, ""),
+                                     ("is-enabled", 0, "enabled"), ("disable", 0, ""),
+                                     ("is-enabled", 1, "disabled")):
+            result = subprocess.run([*offline, verb, "watch@.service"], env=dict(HOME=root),
+                                    capture_output=True, text=True, timeout=3)
+            assert result.returncode == status and result.stdout.strip() == output, result
+            if verb == "preset":
+                assert os.readlink(watch) == "/usr/lib/systemd/system/watch@.service"
+                assert not (units / "old.target.upholds").exists()
+            if verb == "disable":
+                assert not watch.is_symlink()
+        result = subprocess.run([*offline, "enable", "watch@red.service"], env=dict(HOME=root),
+                                capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and not watch.is_symlink(), result
+        result = subprocess.run([*offline, "is-enabled", "watch@.service"], env=dict(HOME=root),
+                                capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and result.stdout.strip() == "indirect", result
+        watch.write_text("keep")
+        for flags in ([], ["--force", "--quiet"]):
+            result = subprocess.run([*offline, *flags, "enable", watch.name], env=dict(HOME=root),
+                                    capture_output=True, text=True, timeout=3)
+            assert result.returncode == 1 and str(watch) in result.stderr and watch.read_text() == "keep", result
+
+        # link protects existing aliases, while set-default replaces the old selection.
         (root / "outside").mkdir(exist_ok=True)
         (root / "outside/new.timer").write_text("[Timer]\nOnBootSec=1\n")
         (vendor / "new.target").write_text("[Unit]\nDescription=new\n")

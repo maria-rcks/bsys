@@ -51,7 +51,8 @@ pub struct Unit {
     required: Vec<str> = [], wants: Vec<str> = [], binds_to: Vec<str> = [], part_of: Vec<str> = [], requisite: Vec<str> = []
     conflicts: Vec<str> = [], before: Vec<str> = [], after: Vec<str> = [], on_failure: Vec<str> = [], failure_mode: str = "", isolable: bool = false, stays: Option<bool> = .None, on_success: Vec<str> = []
     upholds: Vec<str> = [], mounts_for: Vec<str> = [], also: Vec<str> = []
-    wanted_by: Vec<str> = [], required_by: Vec<str> = [], alias: Vec<str> = [], default_instance: str = ""
+    wanted_by: Vec<str> = [], required_by: Vec<str> = [], upheld_by: Vec<str> = []
+    alias: Vec<str> = [], default_instance: str = ""
     default_deps: bool = true, checks: Vec<Check> = [], no_manual_start: bool = false, no_manual_stop: bool = false, unneeded_stops: bool = false, on_good_end: str = "", on_bad_end: str = ""
     limit_span: u64 = 10_000_000, limit_count: u64 = 5, job_timeout: u64 = 18446744073709551615
     // Service
@@ -454,6 +455,7 @@ priv fn apply(mut u: Unit, s: Setting, f: Facts) {
         "Install" => match s.key {
             "WantedBy" => names(mut u.wanted_by, v, n, f)
             "RequiredBy" => names(mut u.required_by, v, n, f)
+            "UpheldBy" => names(mut u.upheld_by, v, n, f)
             "Alias" => names(mut u.alias, v, n, f)
             "Also" => names(mut u.also, v, n, f)
             "DefaultInstance" => u.default_instance = move v
