@@ -384,6 +384,44 @@ if __name__ == "__main__":
             assert result.returncode == 1 and link.read_text() == "keep", result
             assert os.readlink(other) == original
 
+        # link protects existing aliases, while set-default replaces the old selection.
+        offline = [sys.argv[1], "systemctl", f"--root={root}"]
+        (root / "outside").mkdir(exist_ok=True)
+        (root / "outside/new.timer").write_text("[Timer]\nOnBootSec=1\n")
+        (vendor / "new.target").write_text("[Unit]\nDescription=new\n")
+        timer = units / "new.timer"
+        default = units / "default.target"
+        timer.symlink_to("/dev/null")
+        default.symlink_to("/missing.target")
+        link_timer = [*offline, "link", "/outside/new.timer"]
+        select = [*offline, "set-default", "new.target"]
+        result = subprocess.run(link_timer, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 1 and os.readlink(timer) == "/dev/null", result
+        result = subprocess.run([*link_timer, "--force", "/outside/missing.service"],
+                                env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 1 and os.readlink(timer) == "/dev/null", result
+        for args, dest, target in (([*link_timer, "--force"], timer, "/outside/new.timer"),
+                                   (select, default, "/usr/lib/systemd/system/new.target")):
+            old = os.readlink(dest)
+            units.chmod(0o555)
+            try:
+                result = subprocess.run([*args, "--quiet"], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+                assert result.returncode == 1 and str(dest) in result.stderr and os.readlink(dest) == old, result
+            finally:
+                units.chmod(0o755)
+            result = subprocess.run(args, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+            assert result.returncode == 0 and os.readlink(dest) == target, result
+            dest.unlink()
+            relative = os.path.relpath(root / target.lstrip("/"), units)
+            dest.symlink_to(relative)
+            result = subprocess.run(args, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+            assert result.returncode == 0 and not result.stderr and os.readlink(dest) == relative, result
+            dest.unlink()
+            dest.write_text("keep")
+            result = subprocess.run(args, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+            assert result.returncode == 1 and dest.read_text() == "keep", result
+            dest.unlink()
+
         os.mkfifo(root / "logout")
         logout = os.open(root / "logout", os.O_RDWR)
         (root / "probe.service").write_text(

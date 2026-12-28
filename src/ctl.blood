@@ -798,6 +798,32 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
     let top = if c.runtime { if c.system { "/run/systemd/system" } else { "${f.run_dir}/systemd/user" } } else if c.system { "/etc/systemd/system" } else if c.global { "/etc/systemd/user" } else { "${f.conf_dir}/systemd/user" }
     if env("SYSTEMD_UNIT_PATH") is .Some(_) && x.paths.len() > 0 { top = x.paths[0].clone() } else { top = "${c.root}$top" }
     let code: u8 = 0
+    if verb == "link" {
+        // Validate all sources first. Destination conflicts only fail their own link.
+        let sources: Vec<str> = []
+        for name in names {
+            let path = name.clone()
+            if !path.starts_with("/") {
+                if c.root != "" { complain("Non-absolute paths are not allowed when --root= is used: $name"); return 1 }
+                let .Some(cwd) = readlink("/proc/self/cwd") else { complain("Cannot determine working directory"); return 1 }
+                path = "$cwd/$name"
+            }
+            path = clean_path(path)
+            let n = base_of(path)
+            if !good_name(n) { complain("Failed to link unit: Invalid argument."); return 1 }
+            let dir = real_under(c.root, dir_of(path))
+            if dir == "" { complain("Failed to link unit $path: Too many levels of symbolic links"); return 1 }
+            let .Some(i) = link_info("${c.root}$dir/$n") else { complain("Failed to link unit: Unit $path does not exist"); return 1 }
+            if i.is_link() { complain("Failed to link unit: Refusing to operate on linked unit file $path"); return 1 }
+            if i.is_dir() { complain("Failed to link unit $path: Is a directory"); return 1 }
+            if !i.is_file() { complain("Failed to link unit: Invalid argument."); return 1 }
+            sources.push(move path)
+        }
+        for path in sources {
+            if !c.install_link("link", path, "$top/${base_of(path)}", true) { code = 1 }
+        }
+        return code
+    }
     let todo = full_names(names, "service")
     if verb == "add-wants" || verb == "add-requires" {
         if todo.len() < 2 { complain("Too few arguments."); return 1 }
@@ -893,7 +919,6 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
             } else if !c.quiet { complain("Removed '$mask'.") }
             continue
         }
-        if verb == "link" { c.link_to(names[at - 1], "$top/${base_of(n)}"); continue }
         let path = x.files.lookup(n) ?? ""
         if path.len() == 0 && template_of(n) is .Some(t) { path = x.files.lookup(t) ?? "" }
         if path.len() == 0 {
@@ -947,7 +972,11 @@ fn Ctl.install_link(c: Ctl, verb: str, path: str, dest: str, is_alias: bool) -> 
             if clean_path(if to.starts_with("/") { to.clone() } else { "${dir[c.root.len()..]}/$to" }) == path { return true }
         } else if current != "" && current == real_under(c.root, path) { return true }
         if is_alias && !c.force {
-            // Replace dangling aliases, but never mistake an inaccessible target for one.
+            // Explicit link requests protect even dangling aliases and offline masks.
+            if verb == "link" {
+                complain("Failed to link unit: File '$dest' already exists and is a symlink to $to")
+                return false
+            }
             let fd = open("${c.root}$current", 0x200000, 0) // O_PATH
             if fd >= 0 { close(fd) }
             if current == "" || fd != 0 - ENOENT {
@@ -969,15 +998,6 @@ fn Ctl.install_link(c: Ctl, verb: str, path: str, dest: str, is_alias: bool) -> 
         return false
     } else if !c.quiet { complain("Created symlink '$dest' → '$path'.") }
     true
-}
-
-fn Ctl.link_to(c: Ctl, target: str, path: str) needs { Sys, std.os.Libc } {
-    if (readlink(path) ?? "") == target { return }
-    let _ = mkdirs(dir_of(path), 493)
-    if link_info(path) is .Some(i) && i.is_link() { let _ = unlink(path) }
-    let r = symlink(target, path)
-    if r != 0 { complain("Failed to make the link $path (error ${0 - r})"); return }
-    if !c.quiet { complain("Created symlink '$path' → '$target'.") }
 }
 
 /// Removes every link that enables a unit.
@@ -1018,11 +1038,17 @@ fn Ctl.unlink_all(c: Ctl, top: str, name: str) -> bool needs { Sys, std.os.Libc 
 fn Ctl.set_default(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     if names.len() != 1 { complain("Too few arguments."); return 1 }
     let n = full_names(names, "target")[0].clone()
+    if n == "default.target" || kind_of(n) != .Target { complain("Failed to set default unit: Invalid argument."); return 1 }
     let x = c.index()
     let p = x.files.lookup(n) ?? ""
-    if p.len() == 0 { complain("Failed to set default target: Unit $n does not exist"); return 1 }
-    c.link_to(p, "${c.root}/etc/systemd/system/default.target")
-    0
+    if p == "" { complain("Failed to set default unit: Unit $n does not exist"); return 1 }
+    let path = real_under(c.root, p[c.root.len()..].clone())
+    if path == "/dev/null" { complain("Failed to set default unit: Unit $p is masked"); return 1 }
+    if path == "" || kind_of(path) != .Target { complain("Failed to set default unit: Invalid argument."); return 1 }
+    let .Some(i) = link_info("${c.root}$path") else { complain("Failed to set default unit: Unit $n does not exist"); return 1 }
+    if i.is_dir() { complain("Failed to set default unit $n: Is a directory"); return 1 }
+    if i.size == 0 { complain("Failed to set default unit: Unit ${c.root}$path is masked"); return 1 }
+    if c.install_link("set default", path, "${c.root}/etc/systemd/system/default.target", false) { 0 } else { 1 }
 }
 
 fn Ctl.state_word(c: Ctl) -> str needs { Sys, std.os.Libc } {
