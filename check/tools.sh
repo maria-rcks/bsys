@@ -19,6 +19,14 @@ is "sysctl --prefix" "$(cat /proc/sys/vm/swappiness) $(cat /proc/sys/kernel/pani
 for t in systemd-escape systemd-sysusers systemd-tmpfiles systemd-machine-id-setup; do $t --no-such-thing x >/dev/null 2>&1; is "$t refuses what it doesn't know" "$([ $? -ne 0 ] && echo yes)" yes; done
 for v in "stop cron" "restart cron" "kill cron" "start cron" "poweroff"; do timeout 5 systemctl --root=/mnt/r $v >/dev/null 2>&1; r=$?; is "systemctl --root $v touches nothing here" "$([ $r -ne 0 ] && echo refused) $(systemctl is-active cron)" "refused active"; done
 
+# Offline listings group by type, then compare names without regard to case.
+units=/mnt/r/usr/lib/systemd/system
+mkdir -p "$units"
+for name in a.timer Zulu.service beta.service; do printf '[Unit]\nDescription=test\n' > "$units/$name"; done
+ln -s beta.service "$units/Alias.service"
+is "unit file order" "$(systemctl --root=/mnt/r list-unit-files --plain --no-legend | awk '{print $1}' | xargs)" "Alias.service beta.service Zulu.service a.timer"
+is "filtered unit file order in json" "$(systemctl --root=/mnt/r list-unit-files --state=static -o json | grep -o '"unit_file":"[^"]*"' | cut -d '"' -f4 | xargs)" "beta.service Zulu.service a.timer"
+
 # Clock times.
 h=$(date -d '+3 hours' +%H:%M); shutdown -r "$h" >/tmp/o 2>&1; is "shutdown -r $h" "$? $(systemctl is-active cron)" "0 active"
 [ -z "$bsys" ] || is "and it is planned for that time" "$(shutdown --show | grep -c "$h:00")" 1

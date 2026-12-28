@@ -619,12 +619,16 @@ fn Ctl.list_units(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
 fn Ctl.list_files(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let f = c.machine()
     let x = c.index()
-    let all: Vec<str> = []
-    x.files.for_each { n, p => all.push(n.clone()) }
-    all.sort()
+    let all: Vec<(str, str, str)> = []
+    x.files.for_each { n, p => all.push((type_of(n), lower(n), n.clone())) }
+    // Keep the original spelling as a deterministic tie-breaker for case-only variants.
+    all.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
     let rows: Vec<Vec<str>> = [["UNIT FILE", "STATE", "PRESET"]]
-    for n in all {
-        if c.types.len() > 0 && !has(c.types, type_of(n)) { continue }
+    for file in all {
+        if c.types.len() > 0 && !has(c.types, file.0) { continue }
+        let n = file.2.clone()
         if !matches_unit(names, n) { continue }
         let s = file_state(x, f, n)
         if c.states.len() > 0 && !has(c.states, s) { continue }
