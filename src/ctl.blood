@@ -356,7 +356,7 @@ pub fn file_state(x: Index, f: Facts, name: str) -> str needs { Sys, std.os.Libc
         if to == "/dev/null" { return if path.contains("/run/") { "masked-runtime" } else { "masked" } }
         if base_of(to) != base_of(path) { return "alias" }
     }
-    if info(path) is .Some(i) && i.size == 0 { return "masked" }
+    if info(path) is .Some(i) && i.size == 0 { return if path.contains("/run/") { "masked-runtime" } else { "masked" } }
     if path.contains("/generator") { return "generated" }
     if path.contains("/transient") { return "transient" }
     for p in x.paths {
@@ -633,7 +633,10 @@ fn Ctl.list_files(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.s
         if !matches_unit(names, n) { continue }
         let s = file_state(x, f, n)
         if c.states.len() > 0 && !has(c.states, s) { continue }
-        rows.push([n.clone(), s.clone(), if s == "enabled" || s == "disabled" { if c.preset_says(n) { "enabled" } else { "disabled" } } else { "-" }])
+        let preset = if s == "enabled" || s == "disabled" || s == "masked" || s == "masked-runtime" {
+            if c.preset_says(n) { "enabled" } else { "disabled" }
+        } else { "-" }
+        rows.push([n.clone(), s.clone(), preset])
     }
     if c.output.starts_with("json") { rows[0] = ["unit_file", "state", "preset"]; say(json_rows(rows, c.output == "json-pretty")); return 0 }
     let n = rows.len() - 1

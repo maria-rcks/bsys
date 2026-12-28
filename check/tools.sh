@@ -31,6 +31,13 @@ printf '[Install]\nWantedBy=multi-user.target\n' > "$units/install.service"
 is "missing presets are null in json" "$(systemctl --root=/mnt/r list-unit-files -o json Alias.service beta.service install.service | grep -o '"preset":[^,}]*' | cut -d : -f2 | paste -sd " " -)" 'null null "enabled"'
 is "missing presets stay dashes in text" "$(systemctl --root=/mnt/r list-unit-files --no-legend beta.service | awk '{print $3}')" "-"
 
+mkdir -p /mnt/r/etc/systemd/system-preset /mnt/r/run/systemd/system
+printf 'disable empty.service\nenable link.service\n' > /mnt/r/etc/systemd/system-preset/00-test.preset
+ln -s /dev/null "$units/link.service"
+: > /mnt/r/run/systemd/system/empty.service
+is "masked units keep their presets" "$(systemctl --root=/mnt/r list-unit-files --no-legend --state=masked,masked-runtime | xargs)" "empty.service masked-runtime disabled link.service masked enabled"
+is "masked presets in json" "$(systemctl --root=/mnt/r list-unit-files -o json empty.service link.service | grep -o '"preset":[^,}]*' | cut -d : -f2 | paste -sd " " -)" '"disabled" "enabled"'
+
 # Clock times.
 h=$(date -d '+3 hours' +%H:%M); shutdown -r "$h" >/tmp/o 2>&1; is "shutdown -r $h" "$? $(systemctl is-active cron)" "0 active"
 [ -z "$bsys" ] || is "and it is planned for that time" "$(shutdown --show | grep -c "$h:00")" 1
