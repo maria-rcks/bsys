@@ -803,7 +803,7 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
         if todo.len() < 2 { complain("Too few arguments."); return 1 }
         todo[0] = full_names([names[0].clone()], "target")[0].clone()
         let kind = if verb == "add-wants" { "wants" } else { "requires" }
-        let pending: Vec<(str, str)> = []
+        let pending: Vec<(str, str, str)> = []
         let target = ""
         // Resolve the entire request before making any changes. A missing unit aborts the batch.
         for k in 0..todo.len() {
@@ -811,19 +811,36 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
             let path = x.files.lookup(n) ?? ""
             if path == "" && template_of(n) is .Some(t) { path = x.files.lookup(t) ?? "" }
             if path == "" { complain("Failed to add dependency on unit: Unit $n does not exist"); return 1 }
-            if readlink(path) == .Some("/dev/null") || (link_info(path) is .Some(i) && i.size == 0) {
+            let source = path[c.root.len()..].clone()
+            let install = ""
+            if readlink(path) is .Some(_) {
+                let resolved = real_under(c.root, source)
+                if resolved == "" || has(x.paths, dir_of("${c.root}$resolved")) {
+                    complain("Failed to add dependency on unit: Refusing to operate on linked unit file $n")
+                    return 1
+                }
+                if resolved == "/dev/null" { complain("Failed to add dependency on unit: Unit $path is masked"); return 1 }
+                install = "$top/${base_of(source)}"
+                source = move resolved
+                path = "${c.root}$source"
+            }
+            let .Some(i) = link_info(path) else { complain("Failed to add dependency on unit: Unit $n does not exist"); return 1 }
+            if i.is_dir() { complain("Failed to add dependency on unit $n: Is a directory"); return 1 }
+            if i.size == 0 {
                 complain("Failed to add dependency on unit: Unit $path is masked")
                 return 1
             }
-            if k == 0 { target = n.clone(); continue }
+            if k == 0 { target = n.clone(); pending.push((source, install, "")); continue }
             if instance_of(n) == .Some("") && instance_of(target) != .Some("") {
                 complain("Failed to add dependency on unit: Refusing to operate on template unit $n when destination unit $target is a non-template unit")
                 return 1
             }
-            pending.push((path[c.root.len()..].clone(), "$top/$target.$kind/$n"))
+            pending.push((source, install, "$top/$target.$kind/$n"))
         }
         for dep in pending {
-            if !c.install_link("add dependency on", dep.0, dep.1, false) { code = 1 }
+            // External units also need a link in the selected permanent or runtime directory.
+            if dep.1 != "" && !c.install_link("add dependency on", dep.0, dep.1, true) { code = 1; continue }
+            if dep.2 != "" && !c.install_link("add dependency on", dep.0, dep.2, false) { code = 1 }
         }
         return code
     }
@@ -924,7 +941,10 @@ fn Ctl.install_link(c: Ctl, verb: str, path: str, dest: str, is_alias: bool) -> 
         }
         if to == path { return true }
         let current = real_under(c.root, dest[c.root.len()..].clone())
-        if current != "" && current == real_under(c.root, path) { return true }
+        if verb == "add dependency on" {
+            // An indirect link through the unit search path must point to the external file itself.
+            if clean_path(if to.starts_with("/") { to.clone() } else { "${dir[c.root.len()..]}/$to" }) == path { return true }
+        } else if current != "" && current == real_under(c.root, path) { return true }
         if is_alias && !c.force {
             // Replace dangling aliases, but never mistake an inaccessible target for one.
             let fd = open("${c.root}$current", 0x200000, 0) // O_PATH

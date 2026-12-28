@@ -345,8 +345,19 @@ if __name__ == "__main__":
         result = subprocess.run(enable, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
         assert result.returncode == 0 and os.readlink(requires) == "/usr/lib/systemd/system/dep.service", result
 
+        (root / "opt").mkdir()
+        (root / "opt/external.service").write_text("[Unit]\nDescription=external\n")
+        (units / "external.service").symlink_to("../../../opt/external.service")
+        (units / "dangling.service").symlink_to("/opt/dangling.service")
         for verb, link in (("add-wants", wants), ("add-requires", requires)):
             add = [sys.argv[1], "systemctl", f"--root={root}", verb, "multi-user.target"]
+            external = link.parent / "external.service"
+            result = subprocess.run([*add, external.name, "dangling.service"],
+                                    env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+            assert result.returncode == 1 and not external.is_symlink(), result
+            assert not (link.parent / "dangling.service").is_symlink()
+            result = subprocess.run([*add, external.name], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+            assert result.returncode == 0 and os.readlink(external) == "/opt/external.service", result
             result = subprocess.run([*add, "dep.service"], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
             assert result.returncode == 0 and not result.stderr, result
             assert os.readlink(link) == (relative if link == wants else "/usr/lib/systemd/system/dep.service")
