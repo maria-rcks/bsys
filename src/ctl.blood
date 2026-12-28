@@ -352,9 +352,10 @@ pub fn file_state(x: Index, f: Facts, name: str, root: str) -> str needs { Sys, 
         path = x.files.lookup(t) ?? return "not-found"
         inst = true
     }
+    // Classify paths inside the selected root, keeping the full paths for filesystem calls.
+    let local = path[root.len()..].clone()
     let linked = ""
     if readlink(path) is .Some(to) {
-        let local = path[root.len()..].clone()
         if to == "/dev/null" { return if local.contains("/run/") { "masked-runtime" } else { "masked" } }
         if base_of(to) != base_of(path) { return "alias" }
         // Resolve absolute and relative links inside --root, before inspecting the target.
@@ -364,15 +365,16 @@ pub fn file_state(x: Index, f: Facts, name: str, root: str) -> str needs { Sys, 
         if i.size == 0 { return if target.starts_with("/run/") { "masked-runtime" } else { "masked" } }
         linked = if local.contains("/run/") { "linked-runtime" } else { "linked" }
     } else if info(path) is .Some(i) && i.size == 0 {
-        return if path.contains("/run/") { "masked-runtime" } else { "masked" }
+        return if local.contains("/run/") { "masked-runtime" } else { "masked" }
     }
-    if path.contains("/generator") { return "generated" }
-    if path.contains("/transient") { return "transient" }
+    if local.contains("/generator") { return "generated" }
+    if local.contains("/transient") { return "transient" }
     for p in x.paths {
-        if p.contains("/usr/") && !p.contains("/etc/") { continue }
+        let dir = p[root.len()..].clone()
+        if dir.contains("/usr/") && !dir.contains("/etc/") { continue }
         for d in list(p) {
             if !d.ends_with(".wants") && !d.ends_with(".requires") { continue }
-            if link_info("$p/$d/$name") is .Some(_) { return if p.contains("/run/") { "enabled-runtime" } else { "enabled" } }
+            if link_info("$p/$d/$name") is .Some(_) { return if dir.contains("/run/") { "enabled-runtime" } else { "enabled" } }
         }
         if linked != "" { continue }
         // An alias counts as enabled too.

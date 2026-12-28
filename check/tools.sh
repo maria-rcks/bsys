@@ -48,6 +48,15 @@ echo 'disable relative.service' >> /mnt/r/etc/systemd/system-preset/00-test.pres
 is "external links and enablement" "$(systemctl --root=/mnt/r list-unit-files --no-legend external.service relative.service active.service | xargs)" "active.service enabled-runtime enabled external.service linked enabled relative.service linked-runtime disabled"
 is "linked presets in json" "$(systemctl --root=/mnt/r list-unit-files --state=linked,linked-runtime -o json | grep -o '"preset":[^,}]*' | cut -d : -f2 | paste -sd " " -)" '"enabled" "disabled"'
 
+# The same offline tree must report the same states and presets under any host prefix.
+: > /mnt/r/etc/systemd/system/permanent.service
+expected=$(systemctl --root=/mnt/r list-unit-files --no-legend)
+for prefix in generator transient run usr etc; do
+    mkdir -p "/mnt/check/$prefix"
+    ln -s ../../r "/mnt/check/$prefix/root"
+    is "unit file states under $prefix" "$(systemctl --root="/mnt/check/$prefix/root" list-unit-files --no-legend)" "$expected"
+done
+
 # Clock times.
 h=$(date -d '+3 hours' +%H:%M); shutdown -r "$h" >/tmp/o 2>&1; is "shutdown -r $h" "$? $(systemctl is-active cron)" "0 active"
 [ -z "$bsys" ] || is "and it is planned for that time" "$(shutdown --show | grep -c "$h:00")" 1
