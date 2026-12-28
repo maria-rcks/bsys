@@ -326,6 +326,25 @@ if __name__ == "__main__":
         result = subprocess.run(enable, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
         assert result.returncode == 0 and not result.stderr, result
 
+        (vendor / "dep.service").write_text("[Install]\nWantedBy=multi-user.target\nRequiredBy=multi-user.target\n")
+        (vendor / "multi-user.target").write_text("[Unit]\nDescription=test\n")
+        wants = units / "multi-user.target.wants/dep.service"
+        requires = units / "multi-user.target.requires/dep.service"
+        wants.parent.mkdir()
+        requires.parent.mkdir()
+        relative = "../../../../usr/lib/systemd/system/dep.service"
+        wants.symlink_to(relative)
+        requires.write_text("keep")
+        enable = [sys.argv[1], "systemctl", f"--root={root}", "enable", "dep.service"]
+        for flags in ([], ["--force", "--quiet"]):
+            result = subprocess.run([*enable, *flags], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+            assert result.returncode == 1 and str(requires) in result.stderr, result
+            assert requires.read_text() == "keep" and os.readlink(wants) == relative
+        requires.unlink()
+        requires.symlink_to(original)
+        result = subprocess.run(enable, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and os.readlink(requires) == "/usr/lib/systemd/system/dep.service", result
+
         os.mkfifo(root / "logout")
         logout = os.open(root / "logout", os.O_RDWR)
         (root / "probe.service").write_text(

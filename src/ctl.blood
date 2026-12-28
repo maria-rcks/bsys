@@ -878,45 +878,50 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
         if u.wanted_by.len() + u.required_by.len() + u.alias.len() + u.also.len() == 0 && verb == "enable" && !c.quiet {
             complain("The unit files have no installation config (WantedBy=, RequiredBy=, UpheldBy=,\nAlias= settings in the [Install] section, and DefaultInstance= for template\nunits). This means they are not meant to be enabled or disabled using systemctl.")
         }
-        for a in u.alias {
-            let alias = "$top/$a"
-            let _ = mkdirs(top, 493)
-            let r = symlink(path, alias)
+        // Dependency links may replace another target. Live aliases require --force.
+        let links: Vec<(str, bool)> = []
+        for a in u.alias { links.push(("$top/$a", true)) }
+        for w in u.wanted_by { links.push(("$top/$w.wants/$as_", false)) }
+        for w in u.required_by { links.push(("$top/$w.requires/$as_", false)) }
+        for link in links {
+            let dest = link.0.clone()
+            let is_alias = link.1
+            let dir = dir_of(dest)
+            let _ = mkdirs(dir, 493)
+            let r = symlink(path, dest)
             if r == 0 - EEXIST {
-                let .Some(to) = readlink(alias) else {
-                    complain("Failed to $verb unit: File '$alias' already exists")
+                let .Some(to) = readlink(dest) else {
+                    complain("Failed to $verb unit: File '$dest' already exists")
                     code = 1
                     continue
                 }
                 if to == path { continue }
-                let current = real_under(c.root, alias[c.root.len()..].clone())
+                let current = real_under(c.root, dest[c.root.len()..].clone())
                 if current != "" && current == real_under(c.root, path) { continue }
-                if !c.force {
+                if is_alias && !c.force {
                     // Replace dangling aliases, but never mistake an inaccessible target for one.
                     let fd = open("${c.root}$current", 0x200000, 0) // O_PATH
                     if fd >= 0 { close(fd) }
                     if current == "" || fd != 0 - ENOENT {
-                        complain("Failed to $verb unit: File '$alias' already exists and is a symlink to $to")
+                        complain("Failed to $verb unit: File '$dest' already exists and is a symlink to $to")
                         code = 1
                         continue
                     }
                 }
                 // As with masks, leave the old link in place until the new one is ready.
-                let tmp = "$top/.#alias-${Sys.c_getpid()}"
+                let tmp = "$dir/.#enable-${Sys.c_getpid()}"
                 r = symlink(path, tmp)
                 if r == 0 {
-                    r = try { Sys.c_rename(cstr(tmp).view_of(), cstr(alias).view_of())? } catch { std.os.Errno { code } => 0 - code }
+                    r = try { Sys.c_rename(cstr(tmp).view_of(), cstr(dest).view_of())? } catch { std.os.Errno { code } => 0 - code }
                     if r != 0 { let _ = unlink(tmp) }
-                    else if !c.quiet { complain("Removed '$alias'.") }
+                    else if !c.quiet { complain("Removed '$dest'.") }
                 }
             }
             if r != 0 {
-                complain("Failed to $verb unit $alias (error ${0 - r})")
+                complain("Failed to $verb unit $dest (error ${0 - r})")
                 code = 1
-            } else if !c.quiet { complain("Created symlink '$alias' → '$path'.") }
+            } else if !c.quiet { complain("Created symlink '$dest' → '$path'.") }
         }
-        for w in u.wanted_by { c.link_to(path, "$top/$w.wants/$as_") }
-        for w in u.required_by { c.link_to(path, "$top/$w.requires/$as_") }
     }
     if c.root.len() > 0 || code != 0 { return code }
     if !c.no_reload { let _ = ask(c.run, "daemon-reload", []) }
