@@ -164,6 +164,18 @@ def check_lists():
             assert units == expected, (verb, args, units)
         request("stop", unit=alpha)
 
+    # Load the extra listeners without binding them. One shares a stopped unit's address.
+    request("show", unit="multi.socket")
+    result = run_ctl("list-sockets", "--no-legend", "--state=inactive")
+    assert result.returncode == 0 and not result.stderr, result
+    assert [line.rsplit(None, 2) for line in result.stdout.splitlines()] == [
+        [str(root / "a (local) path.sock"), "multi.socket", "probe.service"],
+        [str(root / "alpha.sock"), "alpha.socket", "probe.service"],
+        [str(root / "alpha.sock"), "multi.socket", "probe.service"],
+        [str(root / "beta.sock"), "beta.socket", "probe.service"],
+        [str(root / "z.sock"), "multi.socket", "probe.service"],
+    ], result
+
     # Aardvark and alpha tie. Beta is one microsecond earlier, in the same displayed second.
     for unit in ("alpha.timer", "beta.timer", "aardvark.timer"):
         request("start", unit=unit)
@@ -266,6 +278,10 @@ if __name__ == "__main__":
         for name in ("alpha", "beta"):
             (root / f"{name}.socket").write_text(
                 f"[Unit]\nDefaultDependencies=no\n[Socket]\nListenStream={root}/{name}.sock\nService=probe.service\n")
+        (root / "multi.socket").write_text(
+            "[Unit]\nDefaultDependencies=no\n[Socket]\nService=probe.service\n"
+            f"ListenStream={root}/z.sock\nListenStream={root}/alpha.sock\n"
+            f"ListenDatagram={root}/a (local) path.sock\n")
         try:
             check()
         finally:
