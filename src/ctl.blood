@@ -814,12 +814,13 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
             let source = path[c.root.len()..].clone()
             let install = ""
             if readlink(path) is .Some(_) {
-                let resolved = real_under(c.root, source)
+                let last = ""
+                let resolved = real_under_with_link(c.root, source, mut last)
                 if resolved == "" || has(x.paths, dir_of("${c.root}$resolved")) {
                     complain("Failed to add dependency on unit: Refusing to operate on linked unit file $n")
                     return 1
                 }
-                if resolved == "/dev/null" { complain("Failed to add dependency on unit: Unit $path is masked"); return 1 }
+                if resolved == "/dev/null" { complain("Failed to add dependency on unit: Unit ${c.root}$last is masked"); return 1 }
                 install = "$top/${base_of(source)}"
                 source = move resolved
                 path = "${c.root}$source"

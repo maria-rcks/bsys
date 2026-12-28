@@ -349,9 +349,21 @@ if __name__ == "__main__":
         (root / "opt/external.service").write_text("[Unit]\nDescription=external\n")
         (units / "external.service").symlink_to("../../../opt/external.service")
         (units / "dangling.service").symlink_to("/opt/dangling.service")
+        direct = units / "direct.service"
+        indirect = root / "opt/indirect.service"
+        direct.symlink_to("/dev/null")
+        indirect.symlink_to("/dev/null")
+        (units / indirect.name).symlink_to("/opt/indirect.service")
         for verb, link in (("add-wants", wants), ("add-requires", requires)):
             add = [sys.argv[1], "systemctl", f"--root={root}", verb, "multi-user.target"]
             external = link.parent / "external.service"
+            for blocked in (direct, indirect):
+                result = subprocess.run([*add, external.name, blocked.name],
+                                        env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+                assert result.returncode == 1 and not result.stdout, result
+                assert result.stderr == f"Failed to add dependency on unit: Unit {blocked} is masked\n", result
+                assert not external.is_symlink() and not (link.parent / blocked.name).is_symlink()
+                assert os.readlink(blocked) == "/dev/null"
             result = subprocess.run([*add, external.name, "dangling.service"],
                                     env=dict(HOME=root), capture_output=True, text=True, timeout=3)
             assert result.returncode == 1 and not external.is_symlink(), result

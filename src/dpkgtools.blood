@@ -511,6 +511,12 @@ pub fn dpkg_realpath(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env
 
 /// Where a path leads when all links on the way are followed, inside `root`.
 fn real_under(root: str, path: str) -> str needs { Sys } {
+    let last = ""
+    real_under_with_link(root, path, mut last)
+}
+
+/// Also remember the last link at the end of the path, for diagnostics.
+fn real_under_with_link(root: str, path: str, mut last: str) -> str needs { Sys } {
     let at = ""
     let left = clean_path(path)
     let hops: u64 = 0
@@ -522,6 +528,7 @@ fn real_under(root: str, path: str) -> str needs { Sys } {
         if readlink("$root$next") is .Some(t) {
             hops += 1
             if hops > 40 { return "" }
+            if left.len() == 0 { last = move next }
             left = clean_path(if t.starts_with("/") { "$t$left" } else { "$at/$t$left" })
             at = ""
             continue
