@@ -301,7 +301,7 @@ fn Server.pressed(mut s: Server, fd: i32) needs { Sys, std.os.Libc } {
             // A desktop may want to ask first.
             for h in list("/run/systemd/inhibit") { let t = read_text("/run/systemd/inhibit/$h") ?? ""; if t.contains("handle-power-key") && t.contains("MODE=block") { what = "ignore" } }
             s.e.log_line(5, "$key was pressed: $what")
-            if has(["poweroff", "reboot", "halt", "kexec"], what) { s.end_all(what); return }
+            if has_word("poweroff reboot halt kexec", what) { s.end_all(what); return }
         }
         continue()
     }
@@ -327,7 +327,7 @@ pub fn usual_settings(system: bool, home: str) -> Vec<Setting> needs { Sys, std.
         let k = at_byte(d, '=')
         if k == d.len() { continue }
         let key = d[0..k].trim().clone()
-        let known = key.starts_with("Limit") || has(["TasksMax", "TimeoutStartSec", "TimeoutStopSec", "RestartSec", "Environment", "OOMPolicy"], key)
+        let known = key.starts_with("Limit") || has_word("TasksMax TimeoutStartSec TimeoutStopSec RestartSec Environment OOMPolicy", key)
         let start = key.starts_with("StartLimit")
         if known || start { out.push(Setting { section: if start { "Unit" } else { "" }, key, value: d[k + 1..].trim().clone() }) }
     } }
@@ -1005,7 +1005,7 @@ fn Server.end_all(mut s: Server, how: str) needs { Sys, std.os.Libc } {
         if s.e.r[i].job != .Idle && s.e.r[i].job != .Stop { s.e.finish(i, .Canceled) }
         if s.e.r[i].job == .Stop { continue }
         // What everything else lies on goes last, by hand.
-        if s.e.u[i].kind == .Mount && has(["/", "/usr", "/etc", "/var", "/run", "/tmp", "/run/lock"], s.e.u[i].where_) { s.e.r[i].job = .Idle; s.e.set(i, .Dead); continue }
+        if s.e.u[i].kind == .Mount && has_word("/ /usr /etc /var /run /tmp /run/lock", s.e.u[i].where_) { s.e.r[i].job = .Idle; s.e.set(i, .Dead); continue }
         s.e.r[i].asked_stop = true
         s.e.r[i].job = .Stop
         s.e.r[i].began = a == .Deactivating

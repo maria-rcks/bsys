@@ -328,7 +328,7 @@ fn Bus.inhibit(mut b: Bus, m: Msg) needs { Sys, std.os.Libc } {
     let t: Vec<str> = []
     for _ in 0..4 { t.push(s.text(d) ?? return) }
     let uid = b.user_of(m) ?? return
-    for w in t[0].split(":") { if !has(["shutdown", "sleep", "idle", "handle-power-key", "handle-suspend-key", "handle-hibernate-key", "handle-lid-switch", "handle-reboot-key"], w) { b.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs", "Nothing is called '$w' here."); return } }
+    for w in t[0].split(":") { if !has_word("shutdown sleep idle handle-power-key handle-suspend-key handle-hibernate-key handle-lid-switch handle-reboot-key", w) { b.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs", "Nothing is called '$w' here."); return } }
     if t[3] != "block" && t[3] != "delay" && t[3] != "block-weak" { b.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs", "The mode is block or delay."); return }
     if b.l.going { b.refuse(m, "org.freedesktop.login1.OperationInProgress", "The machine is stopping."); return }
     if uid != 0 && t[3] == "block" && !b.is_here(uid) { b.refuse(m, "org.freedesktop.DBus.Error.AccessDenied", "Only root, and who sits at the machine, may hold it up."); return }

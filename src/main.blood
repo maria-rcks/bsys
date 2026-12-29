@@ -21,7 +21,7 @@ priv fn words_given() -> Call needs { std.sys.Env } {
     // On the start disk it is `/init`, and gets words of the kernel's command line.
     if me == "init" && std.os.argv0_bytes() is .Some(w) && std.text.from_utf8_lossy(w) == "/init" { return Call { verb: "start-machine", args } }
     // Names under which other programs know its parts.
-    if me != "bsys" && me != "init" && (me.ends_with("ctl") || me.starts_with("systemd-") || me == "udevadm" || me.starts_with("dpkg") || has(["reboot", "poweroff", "halt", "shutdown", "telinit", "runlevel"], me)) { return Call { verb: me, args } }
+    if me != "bsys" && me != "init" && (me.ends_with("ctl") || me.starts_with("systemd-") || me == "udevadm" || me.starts_with("dpkg") || has_word("reboot poweroff halt shutdown telinit runlevel", me)) { return Call { verb: me, args } }
     if args.len() == 0 { return Call { verb: "--help", args } }
     let verb = args[0].clone()
     Call { verb, args: args.slice(1, args.len()) }

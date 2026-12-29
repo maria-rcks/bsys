@@ -131,7 +131,7 @@ priv fn Keeper.walk(mut k: Keeper, at: str, done: Set<str>) needs { Sys, std.os.
     let l = sys_folders("/sys$at", mut is_device)
     if is_device && !done.contains(at) && readlink("/sys$at/subsystem") is .Some(_) && dev_at(at, "add") is .Some(d) { k.handle(mut d) }
     for n in l {
-        if has(["power", "queues", "statistics", "trace", "mq", "integrity", "queue", "msi_irqs", "capabilities", "holders", "slaves", "iommu"], n) { continue }
+        if has_word("power queues statistics trace mq integrity queue msi_irqs capabilities holders slaves iommu", n) { continue }
         k.walk("$at/$n", done)
     }
 }

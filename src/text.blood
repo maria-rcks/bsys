@@ -98,6 +98,19 @@ pub fn has(list: Vec<str>, x: str) -> bool {
     false
 }
 
+/// Search a fixed list of space-separated words without building a vector at each call.
+pub fn has_word(list: str, x: str) -> bool {
+    let bytes: [u8] = list
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = start
+        while end < bytes.len() && bytes[end] != ' ' { end += 1 }
+        if end - start == x.len() && list[start..end] == x { return true }
+        start = end + 1
+    }
+    false
+}
+
 pub fn add_new(mut list: Vec<str>, x: str) { if !has(list, x) { list.push(x.clone()) } }
 
 /// A time span as systemd writes them: `90`, `1min 30s`, `500ms`, `infinity`. In microseconds;
@@ -346,6 +359,9 @@ test "spans and sizes read as systemd reads them" {
 }
 
 test "patterns and escapes" {
+    let choices = "nfs nfs4 fuse.sshfs"
+    assert has_word(choices, "nfs") && has_word(choices, "nfs4") && has_word(choices, "fuse.sshfs")
+    assert !has_word(choices, "fs") && !has_word(choices, "nfs nfs4") && !has_word(choices, "")
     assert glob("ssh*.service", "sshd.service") && !glob("a?c", "ac") && glob("[a-c]x", "bx") && !glob("[!a]x", "ax")
     assert escape_name("/dev/disk by", true) == "dev-disk\\x20by"
     assert unescape_name("dev-disk\\x20by") == "dev/disk by"

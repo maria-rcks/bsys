@@ -73,7 +73,7 @@ pub fn run_generators() needs { Sys, std.os.Libc, std.sys.Env } {
             if has(seen, n) { continue }
             seen.push(n.clone())
             // These parts of systemd are bsys's own work below, or have nothing to say here.
-            if d.starts_with("/usr/lib/") && has(["systemd-fstab-generator", "systemd-getty-generator", "systemd-sysv-generator", "systemd-rc-local-generator", "systemd-debug-generator", "systemd-run-generator", "systemd-ssh-generator", "systemd-gpt-auto-generator", "systemd-hibernate-resume-generator", "systemd-system-update-generator", "systemd-tpm2-generator", "systemd-factory-reset-generator"], n) { continue }
+            if d.starts_with("/usr/lib/") && has_word("systemd-fstab-generator systemd-getty-generator systemd-sysv-generator systemd-rc-local-generator systemd-debug-generator systemd-run-generator systemd-ssh-generator systemd-gpt-auto-generator systemd-hibernate-resume-generator systemd-system-update-generator systemd-tpm2-generator systemd-factory-reset-generator", n) { continue }
             if n == "systemd-cryptsetup-generator" && !exists("/etc/crypttab") { continue }
             let p = "$d/$n"
             if Sys.c_access(cstr(p).view_of(), 1) != 0 || (readlink(p) ?? "") == "/dev/null" { continue }

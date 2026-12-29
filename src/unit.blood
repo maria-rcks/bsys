@@ -522,19 +522,19 @@ priv fn lock_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool {
         "PrivateIPC" => strict(mut u.locks.ipc, mut u.unsafe_, key, v)
         "PrivateMounts" => strict(mut u.locks.mounts, mut u.unsafe_, key, v)
         "PrivateUsers" => u.locks.users = match yes_no(v) { .Some(true) => "self", .Some(false) => "", _ => { if v.len() > 0 && v != "self" && v != "identity" { u.unsafe_.push("$key=$v") }; v.clone() } }
-        "ProtectProc" => { if v.len() > 0 && !has(["default", "noaccess", "invisible", "ptraceable"], v) { u.unsafe_.push("$key=$v") }; u.locks.proc_ = if v == "default" { "" } else { v.clone() } }
+        "ProtectProc" => { if v.len() > 0 && !has_word("default noaccess invisible ptraceable", v) { u.unsafe_.push("$key=$v") }; u.locks.proc_ = if v == "default" { "" } else { v.clone() } }
         "ProcSubset" => { if v.len() > 0 && v != "all" && v != "pid" { u.unsafe_.push("$key=$v") }; u.locks.only_pids = v == "pid" }
         "BindPaths" => words(mut u.locks.binds, v, n, f)
         "BindReadOnlyPaths" => words(mut u.locks.binds_ro, v, n, f)
         "TemporaryFileSystem" => words(mut u.locks.temp, v, n, f)
         "NoExecPaths" => words(mut u.locks.no_exec, v, n, f)
         "ExecPaths" => words(mut u.locks.exec, v, n, f)
-        "DevicePolicy" => { if v.len() > 0 && !has(["auto", "closed", "strict"], v) { u.unsafe_.push("$key=$v") }; u.locks.policy = v.clone() }
+        "DevicePolicy" => { if v.len() > 0 && !has_word("auto closed strict", v) { u.unsafe_.push("$key=$v") }; u.locks.policy = v.clone() }
         "DeviceAllow" => if v.len() == 0 { u.locks.allow.clear() } else { u.locks.allow.push(expand(v, n, u.fragment, f)) }
         "IPAddressAllow" => { if v.len() == 0 { u.locks.ip_allow.clear() }; for w in fields(v) { u.locks.ip_allow.push(w.clone()) } }
         "IPAddressDeny" => { if v.len() == 0 { u.locks.ip_deny.clear() }; for w in fields(v) { u.locks.ip_deny.push(w.clone()) } }
         "RemoveIPC" => strict(mut u.locks.remove_ipc, mut u.unsafe_, key, v)
-        "KeyringMode" => { if !has(["inherit", "private", "shared"], v) { u.unsafe_.push("$key=$v") }; u.locks.keyring = v.clone() }
+        "KeyringMode" => { if !has_word("inherit private shared", v) { u.unsafe_.push("$key=$v") }; u.locks.keyring = v.clone() }
         "SecureBits" => {
             let bits: u32 = 0
             for w in fields(v) { let b: u32 = match w { "noroot" => 1, "noroot-locked" => 2, "no-setuid-fixup" => 4, "no-setuid-fixup-locked" => 8, "keep-caps" => 16, "keep-caps-locked" => 32, _ => { u.unsafe_.push("$key=$w"); 0 } }; bits = bits | b }
@@ -878,7 +878,7 @@ priv fn finish_mount(mut u: Unit, f: Facts) {
         add_new(mut u.after, d)
     }
     if !u.default_deps { return }
-    let net = has(["nfs", "nfs4", "cifs", "sshfs", "ceph", "glusterfs", "9p"], u.fs) || has(u.options.split(","), "_netdev")
+    let net = has_word("nfs nfs4 cifs sshfs ceph glusterfs 9p", u.fs) || has(u.options.split(","), "_netdev")
     if !swap { add_new(mut u.after, if net { "remote-fs-pre.target" } else { "local-fs-pre.target" }) }
     add_new(mut u.before, if swap { "swap.target" } else if net { "remote-fs.target" } else { "local-fs.target" })
     add_new(mut u.conflicts, "umount.target")

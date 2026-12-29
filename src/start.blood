@@ -89,7 +89,7 @@ pub fn make_start_disk(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
     for e in read_fstab("$top/etc/fstab") {
         if e.at != "/" && e.at != "/usr" { continue }
         if e.at == "/" && fs.len() == 0 { fs = e.fs.clone() }
-        if e.what.starts_with("/dev/mapper/") || e.what.starts_with("/dev/md") || e.what.starts_with("/dev/dm-") || has(["nfs", "nfs4", "zfs", "overlay"], e.fs) || e.what.contains(":/") { complain("bsys: ${e.at} is on ${e.what}, which this start disk can't open"); return 3 }
+        if e.what.starts_with("/dev/mapper/") || e.what.starts_with("/dev/md") || e.what.starts_with("/dev/dm-") || has_word("nfs nfs4 zfs overlay", e.fs) || e.what.contains(":/") { complain("bsys: ${e.at} is on ${e.what}, which this start disk can't open"); return 3 }
     }
     if top.len() == 0 { for x in kernel_words(read_text("/proc/cmdline") ?? "") { if after(x, "root=/dev/disk/by-id/") is .Some(_) || after(x, "root=/dev/disk/by-path/") is .Some(_) || after(x, "root=/dev/mapper/") is .Some(_) || after(x, "cryptdevice=") is .Some(_) { complain("bsys: the kernel is told $x, which this start disk doesn't know"); return 3 } } }
     if !anyway {

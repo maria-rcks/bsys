@@ -242,7 +242,7 @@ pub fn remount_fs() -> u8 needs { Sys, std.os.Libc } {
     let code: u8 = 0
     let seen = false
     for e in read_fstab("/etc/fstab") {
-        if e.at != "/" && e.at != "/usr" && !has(["/proc", "/sys", "/dev", "/dev/shm", "/dev/pts", "/run", "/run/lock"], e.at) { continue }
+        if e.at != "/" && e.at != "/usr" && !has_word("/proc /sys /dev /dev/shm /dev/pts /run /run/lock", e.at) { continue }
         if e.at == "/" { seen = true }
         if !is_mount(e.at) { continue }
         // The kernel gets all options anew. `mount` is only asked about those that it alone knows.

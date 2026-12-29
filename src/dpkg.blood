@@ -168,7 +168,7 @@ priv fn selections(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env }
     for l in read_input().split("\n") {
         let f = fields(l)
         if f.len() == 0 || f[0].starts_with("#") { continue }
-        if f.len() != 2 || !has(["install", "hold", "deinstall", "purge"], f[1]) { complain("dpkg: error: unexpected line in selections: $l"); return 2 }
+        if f.len() != 2 || !has_word("install hold deinstall purge", f[1]) { complain("dpkg: error: unexpected line in selections: $l"); return 2 }
         let i = db.find(f[0]) ?? { complain("dpkg: warning: package not in status nor available database: ${f[0]}"); continue }
         db.all[i].want = f[1].clone()
     }

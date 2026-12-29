@@ -35,7 +35,7 @@ pub fn read_interfaces(path: str, mut n: Interfaces, deep: u64) needs { Sys, std
                 in_iface = true
                 if f.len() != 4 { n.odd = "'$line'"; n.stanzas.push(Stanza { name: "", family: "", method: "", keys: [], values: [] }); continue }
                 if f[1].contains(".") || f[1].contains(":") || f[1].contains("/") { n.odd = "the interface ${f[1]}" }
-                let known = f[2] == "inet" && has(["loopback", "dhcp", "static", "manual"], f[3]) || f[2] == "inet6" && has(["auto", "static", "manual", "loopback"], f[3])
+                let known = f[2] == "inet" && has_word("loopback dhcp static manual", f[3]) || f[2] == "inet6" && has_word("auto static manual loopback", f[3])
                 if !known { n.odd = "${f[2]} ${f[3]}" }
                 n.stanzas.push(Stanza { name: f[1].clone(), family: f[2].clone(), method: f[3].clone(), keys: [], values: [] })
             }

@@ -193,7 +193,7 @@ pub fn filters_of(u: Unit, mut bad: Vec<str>) -> Vec<Vec<u64>> {
     if l.archs.len() > 0 {
         // Only programs of these kinds may make calls at all.
         let native = has(l.archs, "native") || has(l.archs, "x86-64")
-        for a in l.archs { if !has(["native", "x86-64", "x86", "x32", "arm", "arm64", "aarch64", "ppc", "ppc64", "ppc64-le", "s390", "s390x", "riscv64", "loongarch64", "mips", "mips64", "mips-le", "mips64-le", "mips64-n32", "mips64-le-n32", "parisc", "parisc64", "ia64"], a) { bad.push("SystemCallArchitectures=$a") } }
+        for a in l.archs { if !has_word("native x86-64 x86 x32 arm arm64 aarch64 ppc ppc64 ppc64-le s390 s390x riscv64 loongarch64 mips mips64 mips-le mips64-le mips64-n32 mips64-le-n32 parisc parisc64 ia64", a) { bad.push("SystemCallArchitectures=$a") } }
         out.push(only_kinds(!native, !has(l.archs, "x86")))
     }
     if l.calls.len() > 0 { if call_list(c, l.calls, l.call_error, mut bad) is .Some(p) { out.push(p) } }

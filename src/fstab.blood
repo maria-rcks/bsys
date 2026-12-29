@@ -78,9 +78,9 @@ pub fn units_from_fstab(dir: str) needs { Sys, std.os.Libc } {
             continue
         }
         if !l.at.starts_with("/") || l.fs == "ignore" || l.fs == "none" && !has(o, "bind") && !has(o, "rbind") { continue }
-        if has(["/proc", "/sys", "/dev", "/dev/shm", "/dev/pts", "/run"], l.at) { continue }
+        if has_word("/proc /sys /dev /dev/shm /dev/pts /run", l.at) { continue }
         let name = "${escape_name(l.at, true)}.mount"
-        let net = has(["nfs", "nfs4", "cifs", "smb3", "sshfs", "ceph", "glusterfs", "9p", "fuse.sshfs"], l.fs) || has(o, "_netdev")
+        let net = has_word("nfs nfs4 cifs smb3 sshfs ceph glusterfs 9p fuse.sshfs", l.fs) || has(o, "_netdev")
         let target = if net { "remote-fs.target" } else { "local-fs.target" }
         if auto && !may && l.at != "/" { text.push("Before=$target\n") }
         if l.check > 0 && l.what.starts_with("/dev/") {
