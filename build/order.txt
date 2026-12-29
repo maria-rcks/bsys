@@ -427,6 +427,12 @@ blood$std.Map.get_cloned
 blood$std.seek
 blood$bsys_bsys.Engine.ensure
 blood$bsys_bsys.load_unit
+blood$bsys_bsys.load_unit_settings
+blood$bsys_bsys.Ctl.links
+blood$bsys_bsys.Ctl.install_deps
+blood$bsys_bsys.Ctl.install_link
+blood$bsys_bsys.Ctl.install_link_in
+blood$bsys_bsys.Ctl.unlink_all
 blood$bsys_bsys.Index.text
 blood$std.Map.get_view
 blood$bsys_bsys.parse_settings

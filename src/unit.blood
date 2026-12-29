@@ -198,6 +198,10 @@ pub fn real_name(x: Index, name: str) -> str needs { Sys } {
 
 /// Loads one unit. It always answers: what is wrong with a unit is in `load` and `error`.
 pub fn load_unit(x: Index, f: Facts, name: str) -> Unit needs { Sys, std.os.Libc } {
+    load_unit_settings(x, f, name, false)
+}
+
+fn load_unit_settings(x: Index, f: Facts, name: str, install_only: bool) -> Unit needs { Sys, std.os.Libc } {
     let u = Unit { name: name.clone(), kind: kind_of(name) }
     let sets: Vec<Setting> = []
     let odd: Vec<str> = []
@@ -227,6 +231,12 @@ pub fn load_unit(x: Index, f: Facts, name: str) -> Unit needs { Sys, std.os.Libc
                 u.dropins.push(p.clone())
             }
         }
+    }
+    // Link operations need the merged [Install] section, including resets and
+    // specifiers, but never the runtime dependency graph or service defaults.
+    if install_only {
+        for s in sets { if s.section == "Install" { apply(mut u, s, f) } }
+        return u
     }
     // Folders of links say what a unit wants, needs and upholds.
     let extra: Vec<str> = linked(x, name, "wants")
