@@ -183,6 +183,7 @@ __blood_drop_t_Arr4_Str
 blood$bsys_bsys.tmpfiles
 blood$bsys_bsys.same_option
 blood$bsys_bsys.facts
+blood$bsys_bsys.boot_id
 blood$std.ffi.CStr.to_str
 gethostname
 uname
