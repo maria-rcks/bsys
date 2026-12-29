@@ -888,7 +888,23 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
     let done: Vec<str> = []
     let at: u64 = 0
     while at < todo.len() {
-        let n = todo[at].clone()
+        let removing = verb == "disable" || verb == "reenable"
+        let requested = todo[at].clone()
+        let n = requested.clone()
+        let path = x.files.lookup(n) ?? ""
+        if path == "" && template_of(n) is .Some(t) { path = x.files.lookup(t) ?? "" }
+        let link: Option<str> = if path == "" { .None } else { readlink(path) }
+        // Only links into the unit search path are aliases. A link to an external
+        // file is disabled under its own name, even if the file has another name.
+        if removing && link is .Some(to) {
+            let target = clean_path(if to.starts_with("/") { to.clone() } else { "${dir_of(path[c.root.len()..])}/$to" })
+            if has(x.paths, dir_of("${c.root}$target")) {
+                n = real_name(x, requested)
+                path = x.files.lookup(n) ?? ""
+                if path == "" && template_of(n) is .Some(t) { path = x.files.lookup(t) ?? "" }
+                link = readlink(path)
+            }
+        }
         at += 1
         if has(done, n) { continue }
         done.push(n.clone())
@@ -906,23 +922,62 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
             } else if !c.quiet { complain("Removed '$mask'.") }
             continue
         }
-        let path = x.files.lookup(n) ?? ""
-        if path.len() == 0 && template_of(n) is .Some(t) { path = x.files.lookup(t) ?? "" }
         if path.len() == 0 {
-            if verb == "disable" { if !c.unlink_all(top, n) { code = 1 }; continue }
+            if removing && !c.unlink_all(top, n) { code = 1 }
+            if verb == "disable" { continue }
             complain("Failed to $verb unit: Unit $n does not exist")
             code = 1
             continue
         }
-        if readlink(path) == .Some("/dev/null") { if verb == "preset" { continue }; complain("Failed to $verb unit: Unit $path is masked"); code = 1; continue }
+        // Read linked fragments inside the selected root before removing their local links.
+        let external = ""
+        let fragment = path.clone()
+        if removing && link is .Some(_) {
+            let source = real_under(c.root, path[c.root.len()..].clone())
+            if source == "" { complain("Failed to $verb unit: Cannot resolve $path"); code = 1; continue }
+            if dir_of(path) == top && !has(x.paths, dir_of("${c.root}$source")) {
+                external = if template_of(n) == .Some(base_of(source)) { n.clone() } else { base_of(source) }
+            }
+            path = "${c.root}$source"
+            x.files.insert(n.clone(), path.clone())
+        }
+        if link == .Some("/dev/null") || removing && (path == "${c.root}/dev/null" || link_info(path) is .Some(i) && i.size == 0) {
+            if verb == "preset" { continue }
+            if verb == "disable" { if !c.quiet { complain("Unit $fragment is masked, ignoring.") }; continue }
+            complain("Failed to $verb unit: Unit $fragment is masked")
+            code = 1
+            continue
+        }
+        // Removing a dangling local link can uncover a vendor copy.
+        if removing && link is .Some(_) && link_info(path) is .None {
+            complain("Failed to $verb unit: Unit $path does not exist")
+            if !c.unlink_all(top, n) { code = 1; continue }
+            if verb == "reenable" {
+                if link_info(fragment) is .Some(_) { code = 1; continue }
+                x = c.index(f)
+                done.truncate(done.len() - 1)
+                at -= 1
+            }
+            continue
+        }
         let u = load_unit(x, f, n)
         let on = if verb == "preset" { c.preset_says(n) } else { verb != "disable" }
         // Debian enables a new service this way, and nothing that is enabled may go off with it.
         if verb == "preset" && (c.preset_mode == "enable-only" && !on || c.preset_mode == "disable-only" && on) { continue }
-        if (verb == "disable" || verb == "reenable" || !on) && !c.unlink_all(top, n) { code = 1 }
+        if (removing || !on) && !c.unlink_all(top, n) { code = 1; continue }
+        if verb == "reenable" && requested != n && template_of(requested) is .Some(t) && readlink("$top/$t") is .Some(_) {
+            complain("Failed to reenable unit: Refusing to operate on linked unit file $requested")
+            code = 1
+            continue
+        }
         for a in u.also { if !has(todo, a) { todo.push(a.clone()) } }
         if !on { continue }
         if path.starts_with(c.root) && c.root.len() > 0 { path = path[c.root.len()..].clone() }
+        if external != "" {
+            if !good_name(external) { complain("Failed to reenable unit: Invalid unit name $external"); code = 1; continue }
+            if !c.install_link(verb, path, "$top/$external", true) { code = 1; continue }
+            n = external.clone()
+        }
         let as_ = n.clone()
         if instance_of(n) == .Some("") {
             if u.default_instance.len() == 0 { if verb != "preset" { complain("Failed to $verb unit: $n is a template and needs an instance") ; code = 1 }; continue }
@@ -1009,34 +1064,51 @@ fn Ctl.install_link_in(c: Ctl, verb: str, path: str, dest: str, is_alias: bool, 
 /// Removes every link that enables a unit.
 fn Ctl.unlink_all(c: Ctl, top: str, name: str) -> bool needs { Sys, std.os.Libc } {
     let template = instance_of(name) == .Some("")
-    let ok = true
+    let paths: Vec<str> = []
+    let aliases: Map<str, Vec<str>> = Map.new()
     for d in list(top) {
-        let p = "$top/$d"
-        let paths: Vec<str> = []
-        let dependency = d.ends_with(".wants") || d.ends_with(".requires") || d.ends_with(".upholds")
-        if dependency {
-            let .Some(folder) = link_info(p) else { continue }
+        let dir = top.clone()
+        let entries: Vec<str> = [d.clone()]
+        if d.ends_with(".wants") || d.ends_with(".requires") || d.ends_with(".upholds") {
+            dir = "$top/$d"
+            let .Some(folder) = link_info(dir) else { continue }
             if !folder.is_dir() { continue }
-            for n in list(p) {
-                if n == name || template && (template_of(n) ?? "") == name { paths.push("$p/$n") }
-            }
-        } else if readlink(p) is .Some(to) && base_of(to) == name && d != name {
-            paths.push(p.clone())
+            entries = list(dir)
         }
-        let removed = false
-        for path in paths {
-            let .Some(i) = link_info(path) else { continue }
-            if !i.is_link() { continue }
-            let r = unlink(path)
-            if r != 0 {
-                complain("Failed to disable unit $path (error ${0 - r})")
-                ok = false
+        for n in entries {
+            if !good_name(n) { continue }
+            let path = "$dir/$n"
+            let .Some(to) = readlink(path) else { continue }
+            if n == name || base_of(to) == name || template && (template_of(n) ?? "") == name {
+                paths.push(move path)
                 continue
             }
-            removed = true
-            if !c.quiet { complain("Removed '$path'.") }
+            // Only the exact path of a removed alias makes its dependants stale.
+            let target = clean_path(if to.starts_with("/") { to.clone() } else { "${dir[c.root.len()..]}/$to" })
+            let key = "${c.root}$target"
+            if !key.starts_with("$top/") { continue }
+            let refs: Vec<str> = aliases.remove(key) ?? []
+            refs.push(move path)
+            aliases.insert(move key, move refs)
         }
-        if dependency && removed { let _ = Sys.c_rmdir(cstr(p).view_of()) }
+    }
+    let ok = true
+    let at: u64 = 0
+    while at < paths.len() {
+        let path = paths[at].clone()
+        at += 1
+        let .Some(i) = link_info(path) else { continue }
+        if !i.is_link() { continue }
+        let r = unlink(path)
+        if r != 0 {
+            complain("Failed to disable unit $path (error ${0 - r})")
+            ok = false
+            continue
+        }
+        if !c.quiet { complain("Removed '$path'.") }
+        if aliases.remove(path) is .Some(refs) { paths.append_move(move refs) }
+        let dir = dir_of(path)
+        if dir != top { let _ = Sys.c_rmdir(cstr(dir).view_of()) }
     }
     ok
 }

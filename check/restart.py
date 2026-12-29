@@ -419,6 +419,64 @@ if __name__ == "__main__":
                                     capture_output=True, text=True, timeout=3)
             assert result.returncode == 1 and str(watch) in result.stderr and watch.read_text() == "keep", result
 
+        # An instance leaves its siblings and aliases to the shared template in place.
+        template = "/usr/lib/systemd/system/watch@.service"
+        shared = units / "worker@.service"
+        shared.symlink_to(template)
+        for folder in (wants.parent, requires.parent, upholds.parent):
+            (folder / "blue-alias.service").symlink_to("/usr/lib/systemd/system/watch@blue.service")
+            (folder / "shared.service").symlink_to(template)
+        result = subprocess.run([*offline, "--quiet", "disable", "worker@blue.service"],
+                                env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and not result.stderr and watch.read_text() == "keep", result
+        assert os.readlink(shared) == template and os.readlink(upholds.parent / "watch@red.service") == template
+        for folder in (wants.parent, requires.parent, upholds.parent):
+            assert not (folder / "blue-alias.service").is_symlink()
+            assert os.readlink(folder / "shared.service") == template
+        result = subprocess.run([*offline, "disable", "watch@.service"],
+                                env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and not shared.is_symlink() and watch.read_text() == "keep", result
+        assert not (upholds.parent / "watch@red.service").is_symlink()
+        for folder in (wants.parent, requires.parent, upholds.parent):
+            assert not (folder / "shared.service").is_symlink()
+
+        # Follow removed aliases by path, leaving unrelated names and non-unit links alone.
+        (units / "redirect.service").symlink_to("/usr/lib/systemd/system/dep.service")
+        (units / "second.service").symlink_to("redirect.service")
+        (units / "notes.txt").symlink_to("/usr/lib/systemd/system/dep.service")
+        for suffix in ("wants", "requires", "upholds"):
+            folder = units / f"old.target.{suffix}"
+            folder.mkdir()
+            (folder / "stale.service").symlink_to("../second.service")
+            (folder / "other.service").symlink_to("/opt/second.service")
+            (folder / "redirect.service").symlink_to(original)
+        result = subprocess.run([*offline, "reenable", "redirect.service"],
+                                env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 1 and str(wants) in result.stderr and str(requires) in result.stderr, result
+        assert wants.read_text() == requires.read_text() == "keep"
+        assert os.readlink(upholds) == "/usr/lib/systemd/system/dep.service"
+        assert not (units / "redirect.service").is_symlink() and not (units / "second.service").is_symlink()
+        assert os.readlink(units / "notes.txt") == "/usr/lib/systemd/system/dep.service"
+        for suffix in ("wants", "requires", "upholds"):
+            folder = units / f"old.target.{suffix}"
+            assert not (folder / "stale.service").is_symlink()
+            assert os.readlink(folder / "other.service") == "/opt/second.service"
+            assert os.readlink(folder / "redirect.service") == original
+        assert os.readlink(direct) == "/dev/null"
+
+        # A renamed external file is not an alias for a vendor unit of the same basename.
+        (root / "opt/original.service").write_text("[Install]\nUpheldBy=multi-user.target\n")
+        external = units / "linked.service"
+        external.symlink_to("/opt/original.service")
+        (upholds.parent / external.name).symlink_to("/opt/original.service")
+        result = subprocess.run([*offline, "reenable", external.name],
+                                env=dict(HOME=root), capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and not external.is_symlink(), result
+        assert not (upholds.parent / external.name).is_symlink()
+        assert os.readlink(wants.parent / "original.service") == original
+        assert os.readlink(upholds.parent / "original.service") == "/opt/original.service"
+        assert os.readlink(units / "original.service") == "/opt/original.service"
+
         # link protects existing aliases, while set-default replaces the old selection.
         (root / "outside").mkdir(exist_ok=True)
         (root / "outside/new.timer").write_text("[Timer]\nOnBootSec=1\n")
