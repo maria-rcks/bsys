@@ -13,10 +13,10 @@ pub struct Part { file: u64, from: u64, to: u64 }
 
 pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, std.tasks.Tasks } {
     let system = !has(args, "--user") && (Sys.c_getuid() == 0 || env("BSYS_RUN") is .None)
-    let f = facts(system, run_folder(system))
-    // Before the disk can be written, and in a start that got stuck there, the log is still in memory.
-    let early = env("BSYS_LOG") is .None && f.system && exists("/run/bsys/early") && !exists("/run/bsys/disk")
-    let dir = if early { "/run/bsys/early" } else { env("BSYS_LOG") ?? "${f.log_dir}/bsys" }
+    // A system journal needs neither account lookups nor the manager's unit defaults.
+    let dir = env("BSYS_LOG") ?? if !system { "${facts(false, run_folder(false)).log_dir}/bsys" }
+        else if exists("/run/bsys/early") && !exists("/run/bsys/disk") { "/run/bsys/early" }
+        else { "/var/log/bsys" }
     let w = Want { units: [], idents: [], text: "", nocase: true, prio: 7, since: 0, until: std.u64.MAX, boot: "", lines: 0, limited: false, reverse: false, out: "short", follow: false, utc: false, no_host: false, rx: .None }
     let quiet = false
     let case_said = false
@@ -62,7 +62,7 @@ pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, s
             }
             "-S" | "--since" => { w.since = moment(v) ?? bad_time(v); if w.since == 1 { return 1 } }
             "-U" | "--until" => { w.until = moment(v) ?? bad_time(v); if w.until == 1 { return 1 } }
-            "-b" | "--boot" => w.boot = if v.len() == 0 || v == "0" { f.boot.clone() } else if v == "all" { "" } else { let ids = boots(dir); let back = number(after(v, "-") ?? "x") ?? 0; if back > 0 && back < ids.len() { ids[ids.len() - 1 - back].clone() } else { v } }
+            "-b" | "--boot" => w.boot = if v.len() == 0 || v == "0" { boot_id() } else if v == "all" { "" } else { let ids = boots(dir); let back = number(after(v, "-") ?? "x") ?? 0; if back > 0 && back < ids.len() { ids[ids.len() - 1 - back].clone() } else { v } }
             "-n" | "--lines" => { if v != "all" { w.limited = true; w.lines = number(after(v, "+") ?? v) ?? 10 } }
             "-e" | "--pager-end" => if !w.limited { w.limited = true; w.lines = 1000 }
             "-r" | "--reverse" => w.reverse = true
@@ -92,7 +92,7 @@ pub fn journalctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, s
         w.text = sure_part(p)
     }
     if w.nocase { w.text = lower(w.text) }
-    let host = f.host.clone()
+    let host = name_of_machine()
     let files = log_files(dir)
     let shown = print_all(dir, files, w, host)
     if shown == 0 && !quiet && !w.follow { say("-- No entries --\n") }

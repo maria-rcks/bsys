@@ -453,6 +453,22 @@ if __name__ == "__main__":
             assert result.returncode == 1 and dest.read_text() == "keep", result
             dest.unlink()
 
+        # Read a journal without a manager, including the default user directory.
+        journal = [sys.argv[1], "journalctl"]
+        logs = root / "state/log/bsys"
+        logs.mkdir(parents=True)
+        (logs / "0000000001.log").write_text("2026-12-23T10:00:00.000001Z 6 u.service t[1]: hello\n")
+        for flags, env in ((["--user"], dict(XDG_STATE_HOME=root / "state")),
+                           ([], dict(BSYS_LOG=logs)), (["-D", str(logs)], dict(BSYS_LOG=root))):
+            result = subprocess.run([*journal, *flags, "-o", "json"], env=dict(HOME=root, **env),
+                                    capture_output=True, text=True, timeout=3)
+            assert result.returncode == 0 and not result.stderr, result
+            record = json.loads(result.stdout)
+            assert record["MESSAGE"] == "hello" and record["_HOSTNAME"] == socket.gethostname(), result
+        result = subprocess.run([*journal, "--priority", "invalid", "--version"], env=dict(HOME=root),
+                                capture_output=True, text=True, timeout=3)
+        assert result.returncode == 1 and "Unknown log level" in result.stderr and not result.stdout, result
+
         os.mkfifo(root / "logout")
         logout = os.open(root / "logout", os.O_RDWR)
         (root / "probe.service").write_text(

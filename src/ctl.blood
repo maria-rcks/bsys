@@ -183,13 +183,13 @@ pub fn systemctl(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env, st
         "list-dependencies" => c.dependencies(names)
         "cat" => c.cat(names)
         "enable" | "disable" | "reenable" | "mask" | "unmask" | "preset" | "link" | "add-wants" | "add-requires" => c.links(verb, names)
-        "preset-all" => { let x = c.index(); let all: Vec<str> = []; x.files.for_each { n, p => all.push(n.clone()) }; c.quiet = true; c.links("preset", all) }
+        "preset-all" => { let x = c.index(c.machine()); let all: Vec<str> = []; x.files.for_each { n, p => all.push(n.clone()) }; c.quiet = true; c.links("preset", all) }
         "daemon-reload" | "daemon-reexec" => if c.root.len() > 0 { 0 } else { c.simple("daemon-reload", names) }
         "reset-failed" => c.simple("reset-failed", full_names(names, "service"))
         "kill" => { let a: Vec<str> = [c.signal.clone(), if c.whom == "main" || c.whom == "control" { c.whom.clone() } else { "all" }]; a.append_move(full_names(names, "service")); c.simple("kill", a) }
         "is-system-running" => c.check_system_state("running")
         "poweroff" | "reboot" | "halt" | "kexec" | "exit" => c.simple(verb, [])
-        "get-default" => { let x = c.index(); say("${real_name(x, "default.target")}\n"); 0 }
+        "get-default" => { let x = c.index(c.machine()); say("${real_name(x, "default.target")}\n"); 0 }
         "set-default" => c.set_default(names)
         "show-environment" | "set-environment" | "unset-environment" => { let .Some(a) = ask(c.run, verb, names) else { return no_manager() }; say(a.text); a.code }
         "import-environment" => {
@@ -336,8 +336,7 @@ fn Ctl.is_state(c: Ctl, names: Vec<str>, good: Vec<str>) -> u8 needs { Sys, std.
     if !known { 4 } else if has(good, "failed") { 1 } else { 3 }
 }
 
-fn Ctl.index(c: Ctl) -> Index needs { Sys, std.os.Libc, std.sys.Env } {
-    let f = c.machine()
+fn Ctl.index(c: Ctl, f: Facts) -> Index needs { Sys, std.os.Libc, std.sys.Env } {
     let paths = unit_paths(c.system, f)
     if c.root.len() > 0 { paths = ["${c.root}$p" for p in paths] }
     read_index(paths)
@@ -406,7 +405,7 @@ pub fn file_state(x: Index, f: Facts, name: str, root: str) -> str needs { Sys, 
 fn Ctl.is_enabled(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let f = c.machine()
     if names.len() == 0 { complain("Too few arguments."); return 1 }
-    let x = c.index()
+    let x = c.index(f)
     let any = false
     for n in full_names(names, "service") {
         let s = file_state(x, f, n, c.root)
@@ -468,7 +467,7 @@ fn Ctl.show(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env
     }
     let .Some(all) = c.fetch_matched(names) else { return no_manager() }
     if all.len() == 0 { return 0 }
-    let x = c.index()
+    let x = c.index(f)
     let out = std.bytes.Bytes.new()
     for i in 0..all.len() {
         if i > 0 { out.push_byte('\n') }
@@ -505,7 +504,7 @@ fn Ctl.status(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.E
     }
     let .Some(all) = c.fetch_matched(names) else { return no_manager() }
     if all.len() == 0 { return 0 }
-    let x = c.index()
+    let x = c.index(f)
     let code: u8 = 0
     for i in 0..all.len() {
         if i > 0 { say("\n") }
@@ -647,7 +646,7 @@ fn Ctl.list_units(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
 
 fn Ctl.list_files(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let f = c.machine()
-    let x = c.index()
+    let x = c.index(f)
     let all: Vec<(str, str, str)> = []
     x.files.for_each { n, p => all.push((type_of(n), lower(n), n.clone())) }
     // Keep the original spelling as a deterministic tie-breaker for case-only variants.
@@ -767,7 +766,7 @@ priv fn branch(all: Vec<Props>, name: str, lead: str, mut seen: Vec<str>) needs 
 
 fn Ctl.cat(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let f = c.machine()
-    let x = c.index()
+    let x = c.index(f)
     let first = true
     for n in full_names(names, "service") {
         let u = load_unit(x, f, real_name(x, n))
@@ -809,7 +808,7 @@ fn Ctl.preset_says(c: Ctl, name: str) -> bool needs { Sys, std.os.Libc } {
 fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let f = c.machine()
     if names.len() == 0 { complain("Too few arguments."); return 1 }
-    let x = c.index()
+    let x = c.index(f)
     let top = if c.runtime { if c.system { "/run/systemd/system" } else { "${f.run_dir}/systemd/user" } } else if c.system { "/etc/systemd/system" } else if c.global { "/etc/systemd/user" } else { "${f.conf_dir}/systemd/user" }
     if env("SYSTEMD_UNIT_PATH") is .Some(_) && x.paths.len() > 0 { top = x.paths[0].clone() } else { top = "${c.root}$top" }
     let code: u8 = 0
@@ -1055,7 +1054,7 @@ fn Ctl.set_default(c: Ctl, names: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.
     if names.len() != 1 { complain("Too few arguments."); return 1 }
     let n = full_names(names, "target")[0].clone()
     if n == "default.target" || kind_of(n) != .Target { complain("Failed to set default unit: Invalid argument."); return 1 }
-    let x = c.index()
+    let x = c.index(c.machine())
     let p = x.files.lookup(n) ?? ""
     if p == "" { complain("Failed to set default unit: Unit $n does not exist"); return 1 }
     let path = real_under(c.root, p[c.root.len()..].clone())

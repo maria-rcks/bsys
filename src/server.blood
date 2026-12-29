@@ -34,12 +34,12 @@ pub fn facts(system: bool, run: str) -> Facts needs { Sys, std.os.Libc, std.sys.
     let uid = Sys.c_getuid()
     let me = find_user("$uid") ?? User { name: "$uid", uid, gid: Sys.c_getgid(), home: "/", shell: "/bin/sh" }
     let home = env("HOME") ?? me.home
-    let up = std.text.from_utf8_lossy(name_of_machine())
+    let up = name_of_machine()
     let uts = std.bytes.Bytes.zeroed(400)
     let _ = Sys.c_uname(mut uts.slice_mut(0, 400))
     let release = std.text.from_utf8_lossy(uts.view_range(130, std.bytes.find_byte(uts, 130, 195, 0)))
     let machine = (read_text("/etc/machine-id") ?? "").trim()
-    let id = (read_text("/proc/sys/kernel/random/boot_id") ?? "").trim().replace("-", "")
+    let id = boot_id()
     Facts {
         system, uid, gid: me.gid, user: me.name.clone(), group: group_name(me.gid), home: home.clone(), shell: me.shell.clone()
         run_dir: if system { "/run" } else { env("XDG_RUNTIME_DIR") ?? run.clone() }
@@ -66,12 +66,14 @@ priv fn most_tasks() -> u64 needs { Sys, std.os.Libc } {
     most
 }
 
-priv fn name_of_machine() -> std.bytes.Bytes needs { Sys } {
+pub fn boot_id() -> str needs { Sys, std.os.Libc } { (read_text("/proc/sys/kernel/random/boot_id") ?? "").trim().replace("-", "") }
+
+pub fn name_of_machine() -> str needs { Sys } {
     let b = std.bytes.Bytes.zeroed(256)
     let _ = Sys.c_gethostname(mut b.slice_mut(0, 255))
     let n = std.bytes.find_byte(b, 0, 256, 0)
     b.truncate(n)
-    b
+    std.text.from_utf8_lossy(b)
 }
 
 /// Where the sockets, the state and the log pipes are.
