@@ -893,34 +893,7 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
         if has(done, n) { continue }
         done.push(n.clone())
         if verb == "mask" {
-            let mask = "$top/$n"
-            let _ = mkdirs(top, 493)
-            let r = symlink("/dev/null", mask)
-            if r == 0 - EEXIST {
-                let .Some(to) = readlink(mask) else {
-                    complain("Failed to mask unit: File '$mask' already exists.")
-                    code = 1
-                    continue
-                }
-                if to == "/dev/null" { continue }
-                if !c.force {
-                    complain("Failed to mask unit: File '$mask' already exists and is a symlink to $to")
-                    code = 1
-                    continue
-                }
-                // Keep the alias intact until its replacement is ready.
-                let tmp = "$top/.#mask-${Sys.c_getpid()}"
-                r = symlink("/dev/null", tmp)
-                if r == 0 {
-                    r = try { Sys.c_rename(cstr(tmp).view_of(), cstr(mask).view_of())? } catch { std.os.Errno { code } => 0 - code }
-                    if r != 0 { let _ = unlink(tmp) }
-                    else if !c.quiet { complain("Removed '$mask'.") }
-                }
-            }
-            if r != 0 {
-                complain("Failed to mask unit $mask (error ${0 - r})")
-                code = 1
-            } else if !c.quiet { complain("Created symlink '$mask' → '/dev/null'.") }
+            if !c.install_link_in(verb, "/dev/null", "$top/$n", true, top) { code = 1 }
             continue
         }
         if verb == "unmask" {
@@ -959,9 +932,9 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
             complain("The unit files have no installation config (WantedBy=, RequiredBy=, UpheldBy=,\nAlias= settings in the [Install] section, and DefaultInstance= for template\nunits). This means they are not meant to be enabled or disabled using systemctl.")
         }
         for a in u.alias { if !c.install_link(verb, path, "$top/$a", true) { code = 1 } }
-        for w in u.wanted_by { if !c.install_link(verb, path, "$top/$w.wants/$as_", false) { code = 1 } }
-        for w in u.required_by { if !c.install_link(verb, path, "$top/$w.requires/$as_", false) { code = 1 } }
-        for w in u.upheld_by { if !c.install_link(verb, path, "$top/$w.upholds/$as_", false) { code = 1 } }
+        if !c.install_deps(verb, path, top, as_, u.wanted_by, "wants") { code = 1 }
+        if !c.install_deps(verb, path, top, as_, u.required_by, "requires") { code = 1 }
+        if !c.install_deps(verb, path, top, as_, u.upheld_by, "upholds") { code = 1 }
     }
     if c.root.len() > 0 || code != 0 { return code }
     if !c.no_reload { let _ = ask(c.run, "daemon-reload", []) }
@@ -970,37 +943,55 @@ fn Ctl.links(c: Ctl, verb: str, names: Vec<str>) -> u8 needs { Sys, std.os.Libc,
     code
 }
 
+fn Ctl.install_deps(c: Ctl, verb: str, path: str, top: str, name: str, targets: Vec<str>, kind: str) -> bool needs { Sys, std.os.Libc } {
+    let ok = true
+    for target in targets {
+        let dir = "$top/$target.$kind"
+        if !c.install_link_in(verb, path, "$dir/$name", false, dir) { ok = false }
+    }
+    ok
+}
+
 /// Dependency links may replace another target. Live aliases require --force.
 fn Ctl.install_link(c: Ctl, verb: str, path: str, dest: str, is_alias: bool) -> bool needs { Sys, std.os.Libc } {
-    let dir = dir_of(dest)
+    c.install_link_in(verb, path, dest, is_alias, dir_of(dest))
+}
+
+fn Ctl.install_link_in(c: Ctl, verb: str, path: str, dest: str, is_alias: bool, dir: str) -> bool needs { Sys, std.os.Libc } {
     let _ = mkdirs(dir, 493)
     let r = symlink(path, dest)
     if r == 0 - EEXIST {
         let .Some(to) = readlink(dest) else {
-            complain("Failed to $verb unit: File '$dest' already exists")
+            let end = if verb == "mask" { "." } else { "" }
+            complain("Failed to $verb unit: File '$dest' already exists$end")
             return false
         }
         if to == path { return true }
-        let current = real_under(c.root, dest[c.root.len()..].clone())
-        if verb == "add dependency on" {
-            // An indirect link through the unit search path must point to the external file itself.
-            if clean_path(if to.starts_with("/") { to.clone() } else { "${dir[c.root.len()..]}/$to" }) == path { return true }
-        } else if current != "" && current == real_under(c.root, path) { return true }
+        // Masks only accept a direct link to /dev/null. Other verbs accept equivalent paths.
+        let current = ""
+        if verb != "mask" {
+            current = real_under(c.root, dest[c.root.len()..].clone())
+            if verb == "add dependency on" {
+                // An indirect link through the unit search path must point to the external file itself.
+                if clean_path(if to.starts_with("/") { to.clone() } else { "${dir[c.root.len()..]}/$to" }) == path { return true }
+            } else if current != "" && current == real_under(c.root, path) { return true }
+        }
         if is_alias && !c.force {
-            // Explicit link requests protect even dangling aliases and offline masks.
-            if verb == "link" {
-                complain("Failed to link unit: File '$dest' already exists and is a symlink to $to")
-                return false
+            // Only implicit aliases may replace a dangling link.
+            let dangling = false
+            if verb != "mask" && verb != "link" && current != "" {
+                let fd = open("${c.root}$current", 0x200000, 0) // O_PATH
+                if fd >= 0 { close(fd) }
+                dangling = fd == 0 - ENOENT
             }
-            let fd = open("${c.root}$current", 0x200000, 0) // O_PATH
-            if fd >= 0 { close(fd) }
-            if current == "" || fd != 0 - ENOENT {
+            if !dangling {
                 complain("Failed to $verb unit: File '$dest' already exists and is a symlink to $to")
                 return false
             }
         }
-        // As with masks, leave the old link in place until the new one is ready.
-        let tmp = "$dir/.#enable-${Sys.c_getpid()}"
+        // Leave the old link in place until its replacement is ready.
+        let prefix = if verb == "mask" { "mask" } else { "enable" }
+        let tmp = "$dir/.#$prefix-${Sys.c_getpid()}"
         r = symlink(path, tmp)
         if r == 0 {
             r = try { Sys.c_rename(cstr(tmp).view_of(), cstr(dest).view_of())? } catch { std.os.Errno { code } => 0 - code }

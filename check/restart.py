@@ -306,6 +306,7 @@ if __name__ == "__main__":
         result = subprocess.run([*command, "--force", plain.name, alias.name],
                                 env=dict(HOME=root), capture_output=True, text=True, timeout=3)
         assert result.returncode == 1 and plain.read_text() == "keep", result
+        assert f"File '{plain}' already exists." in result.stderr, result
         assert os.readlink(alias) == "/dev/null"
         result = subprocess.run(unmask, env=dict(HOME=root), capture_output=True, text=True, timeout=3)
         assert result.returncode == 0 and not mask.is_symlink(), result
@@ -327,8 +328,9 @@ if __name__ == "__main__":
         assert result.returncode == 0 and not result.stderr, result
 
         (vendor / "dep.service").write_text(
-            "[Install]\nWantedBy=multi-user.target\nRequiredBy=multi-user.target\nUpheldBy=multi-user.target\n")
+            "[Install]\nWantedBy=multi-user.target\nRequiredBy=multi-user.target extra.target\nUpheldBy=multi-user.target\n")
         (vendor / "multi-user.target").write_text("[Unit]\nDescription=test\n")
+        (vendor / "extra.target").write_text("[Unit]\nDescription=extra\n")
         wants = units / "multi-user.target.wants/dep.service"
         requires = units / "multi-user.target.requires/dep.service"
         upholds = units / "multi-user.target.upholds/dep.service"
@@ -344,6 +346,7 @@ if __name__ == "__main__":
             result = subprocess.run([*enable, *flags], env=dict(HOME=root), capture_output=True, text=True, timeout=3)
             assert result.returncode == 1 and str(requires) in result.stderr, result
             assert requires.read_text() == "keep" and os.readlink(wants) == relative
+            assert os.readlink(units / "extra.target.requires/dep.service") == "/usr/lib/systemd/system/dep.service"
             assert os.readlink(upholds) == "/usr/lib/systemd/system/dep.service"
         requires.unlink()
         requires.symlink_to(original)
