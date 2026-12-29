@@ -1066,6 +1066,8 @@ fn Ctl.unlink_all(c: Ctl, top: str, name: str) -> bool needs { Sys, std.os.Libc 
     let template = instance_of(name) == .Some("")
     let paths: Vec<str> = []
     let aliases: Map<str, Vec<str>> = Map.new()
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let prefix = "$top/"
     for d in list(top) {
         let dir = top.clone()
         let entries: Vec<str> = [d.clone()]
@@ -1075,18 +1077,29 @@ fn Ctl.unlink_all(c: Ctl, top: str, name: str) -> bool needs { Sys, std.os.Libc 
             if !folder.is_dir() { continue }
             entries = list(dir)
         }
+        let outside = ""
         for n in entries {
             if !good_name(n) { continue }
             let path = "$dir/$n"
-            let .Some(to) = readlink(path) else { continue }
-            if n == name || base_of(to) == name || template && (template_of(n) ?? "") == name {
+            let size = Sys.c_readlink(cstr(path).view_of(), mut buf.slice_mut(0, 4096))
+            if size < 0 { continue }
+            let to = std.text.from_utf8_lossy(buf.view_range(0, size.to_u64()))
+            let start = if last_byte(to, '/') is .Some(k) { k + 1 } else { 0 }
+            if n == name || to[start..] == name || template && (template_of(n) ?? "") == name {
                 paths.push(move path)
                 continue
             }
-            // Only the exact path of a removed alias makes its dependants stale.
+            // Siblings usually point into the same vendor directory. Remember one
+            // non-local parent per source directory, since targets may be relative.
+            if start > 0 && start == outside.len() && to.starts_with(outside) { continue }
             let target = clean_path(if to.starts_with("/") { to.clone() } else { "${dir[c.root.len()..]}/$to" })
             let key = "${c.root}$target"
-            if !key.starts_with("$top/") { continue }
+            if !key.starts_with(prefix) {
+                if start > 0 && start < to.len() && !to.ends_with(".") {
+                    outside = to[0..start].clone()
+                }
+                continue
+            }
             let refs: Vec<str> = aliases.remove(key) ?? []
             refs.push(move path)
             aliases.insert(move key, move refs)
