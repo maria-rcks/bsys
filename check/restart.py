@@ -514,6 +514,51 @@ if __name__ == "__main__":
             assert result.returncode == 1 and dest.read_text() == "keep", result
             dest.unlink()
 
+        # Install uses only the unit and template drop-ins. Reenable installs the
+        # fragment itself, except when an instance still needs its drop-ins.
+        name = "job-run.service"
+        (vendor / name).write_text("[Install]\nWantedBy=multi-user.target\nAlias=first.service\n")
+        (vendor / "side.service").write_text("[Install]\nWantedBy=extra.target\n")
+        for parent, folder, settings in (
+            (vendor, name + ".d", "WantedBy=old.target"),
+            (units, name + ".d", "WantedBy=\nWantedBy=extra.target\nAlias=\nAlias=second-job.service\nAlso=side.service"),
+            (units, "job-.service.d", "RequiredBy=old.target"),
+            (units, "service.d", "UpheldBy=old.target"),
+        ):
+            (parent / folder).mkdir()
+            filename = "10-job.conf" if folder == name + ".d" else f"20-{folder}.conf"
+            (parent / folder / filename).write_text("[Install]\n" + settings + "\n")
+        result = subprocess.run([*offline, "cat", name], env=dict(HOME=root),
+                                capture_output=True, text=True, timeout=3)
+        assert result.returncode == 0 and "WantedBy=old.target" not in result.stdout, result
+        assert "RequiredBy=old.target" in result.stdout and "UpheldBy=old.target" in result.stdout, result
+        for verb in ("enable", "enable", "reenable", "disable"):
+            result = subprocess.run([*offline, "--quiet", verb, name], env=dict(HOME=root),
+                                    capture_output=True, text=True, timeout=3)
+            assert result.returncode == 0 and not result.stdout and not result.stderr, result
+            assert (units / "extra.target.wants" / name).is_symlink() == (verb == "enable")
+            assert (units / "extra.target.wants/side.service").is_symlink() == (verb == "enable")
+            assert (units / "second-job.service").is_symlink() == (verb == "enable")
+            assert (units / "first.service").is_symlink() == (verb == "reenable")
+            assert (wants.parent / name).is_symlink() == (verb == "reenable")
+            assert not any((folder / name).is_symlink() for folder in units.glob("old.target.*"))
+
+        (vendor / "job-run@.service").write_text("[Install]\nDefaultInstance=blue\nWantedBy=multi-user.target\n")
+        for parent, folder, settings in (
+            (units, "job-run@.service.d", "WantedBy=extra.target"),
+            (vendor, "job-run@blue.service.d", "RequiredBy=extra.target"),
+        ):
+            (parent / folder).mkdir()
+            (parent / folder / "10-same.conf").write_text("[Install]\n" + settings + "\n")
+        instance = "job-run@blue.service"
+        for verb, arg in (("enable", instance), ("reenable", instance), ("reenable", "job-run@.service")):
+            result = subprocess.run([*offline, "--quiet", verb, arg], env=dict(HOME=root),
+                                    capture_output=True, text=True, timeout=3)
+            assert result.returncode == 0 and not result.stdout and not result.stderr, result
+            assert os.readlink(wants.parent / instance) == "/usr/lib/systemd/system/job-run@.service"
+            assert not (units / "extra.target.wants" / instance).is_symlink()
+            assert (units / "extra.target.requires" / instance).is_symlink() == (arg == instance)
+
         # Read a journal without a manager, including the default user directory.
         journal = [sys.argv[1], "journalctl"]
         logs = root / "state/log/bsys"

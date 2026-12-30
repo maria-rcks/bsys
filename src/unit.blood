@@ -196,12 +196,15 @@ pub fn real_name(x: Index, name: str) -> str needs { Sys } {
     n
 }
 
+@derive(std.Eq)
+enum UnitSettings { Runtime, Install, Fragment }
+
 /// Loads one unit. It always answers: what is wrong with a unit is in `load` and `error`.
 pub fn load_unit(x: Index, f: Facts, name: str) -> Unit needs { Sys, std.os.Libc } {
-    load_unit_settings(x, f, name, false)
+    load_unit_settings(x, f, name, .Runtime)
 }
 
-fn load_unit_settings(x: Index, f: Facts, name: str, install_only: bool) -> Unit needs { Sys, std.os.Libc } {
+fn load_unit_settings(x: Index, f: Facts, name: str, scope: UnitSettings) -> Unit needs { Sys, std.os.Libc } {
     let u = Unit { name: name.clone(), kind: kind_of(name) }
     let sets: Vec<Setting> = []
     let odd: Vec<str> = []
@@ -221,8 +224,8 @@ fn load_unit_settings(x: Index, f: Facts, name: str, install_only: bool) -> Unit
             u.error = "the file can't be read"
         }
     }
-    if u.load != .Masked {
-        for p in drop_ins(x, name) {
+    if u.load != .Masked && scope != .Fragment {
+        for p in drop_ins(x, name, scope == .Install) {
             if x.text(p) is .Some(t) {
                 parse_settings(t, mut sets, mut odd)
                 // Only from a folder that names this unit, never from one for many units.
@@ -234,8 +237,12 @@ fn load_unit_settings(x: Index, f: Facts, name: str, install_only: bool) -> Unit
     }
     // Link operations need the merged [Install] section, including resets and
     // specifiers, but never the runtime dependency graph or service defaults.
-    if install_only {
-        for s in sets { if s.section == "Install" { apply(mut u, s, f) } }
+    if scope != .Runtime {
+        // Also= queues other units as they are encountered. An empty assignment
+        // cannot undo those requests, unlike a reset of an install target list.
+        for s in sets {
+            if s.section == "Install" && !(s.key == "Also" && s.value == "") { apply(mut u, s, f) }
+        }
         return u
     }
     // Folders of links say what a unit wants, needs and upholds.
@@ -277,10 +284,10 @@ pub fn tight<T: std.Clone>(v: Vec<T>) -> Vec<T> { if v.len() == 0 { [] } else { 
 
 /// All drop-in files for a unit, in the order they count. A file in an earlier folder hides those
 /// of the same name in later ones.
-priv fn drop_ins(x: Index, name: str) -> Vec<str> needs { Sys, std.os.Libc } {
+priv fn drop_ins(x: Index, name: str, install: bool) -> Vec<str> needs { Sys, std.os.Libc } {
     let names: Vec<str> = []
     let paths: Vec<str> = []
-    for d in drop_folders(name) {
+    for d in drop_folders(name, install) {
         let .Some(all) = x.folders.lookup(d) else { continue }
         for folder in all {
             for n in list(folder) {
@@ -296,10 +303,12 @@ priv fn drop_ins(x: Index, name: str) -> Vec<str> needs { Sys, std.os.Libc } {
 }
 
 /// `a-b@c.service.d`, `a-b@.service.d`, `a-.service.d`, `service.d`: from the closest to the widest.
-priv fn drop_folders(name: str) -> Vec<str> {
-    let t = type_of(name)
+priv fn drop_folders(name: str, install: bool) -> Vec<str> {
     let out: Vec<str> = ["$name.d"]
     if template_of(name) is .Some(m) { out.push("$m.d") }
+    // Dash prefixes and type-wide defaults only affect runtime loading.
+    if install { return out }
+    let t = type_of(name)
     let p = prefix_of(name)
     let b: [u8] = p
     let i = b.len()
