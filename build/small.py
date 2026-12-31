@@ -7,11 +7,11 @@ fast = re.compile(r'@"?blood\$(std\.(bytes|rt|simd|slice|num|mem|bits|compress|c
 every = sys.argv[2:] == ["all"]
 # Blood's runtime carries a profiler, a checker for locks and one for memory. Only a variable in the
 # environment turns them on, and bsys has no such variables: the question whether they are on is answered here.
-off = re.compile(r'(?m)^(define [^@\n]*(?:i1|i8|i64) @blood\$std\.rt\.(?:rt_prof_active|rt_prof_init_env|rt_prof_init_env_with|rt_prof_ensure_init_cold|rt_prof_try_late_init|blood_rt_profile_exit|rt_sanitize_flags|rt_sanitize_init|lockdep_maybe_on|lockdep_maybe_retire|lockdep_active_tls|lockdep_is_ready)\$[^\n]*\{)\n[\s\S]*?\n\}')
+off = re.compile(r'(?m)^(define [^@\n]*(?:i1|i8|i64) @blood\$std\.rt\.(?:rt_prof_active|rt_prof_init_env|rt_prof_init_env_with|rt_prof_ensure_init_cold|rt_prof_try_late_init|rt_prof_record_alloc|rt_prof_record_site|blood_rt_profile_exit|rt_sanitize_flags|rt_sanitize_init|lockdep_maybe_on|lockdep_maybe_retire|lockdep_active_tls|lockdep_is_ready)\$[^\n]*\{)\n[\s\S]*?\n\}')
 n = looks = asked = 0
 for p in pathlib.Path(sys.argv[1]).glob("*.ll"):
     # The word of flags is the one that link.sh sets: no checker, and blocks that are malloc's.
-    text, k = off.subn(lambda m: m[1] + "\n  ret " + re.search(r"(i1|i8|i64) @", m[1])[1] + (" 6979321856" if ".rt_sanitize_" in m[1] else " 0") + "\n}", p.read_text())
+    text, k = off.subn(lambda m: m[1] + "\n  ret " + re.search(r"(i1|i8|i64) @", m[1])[1] + (" 2684354560" if ".rt_sanitize_" in m[1] else " 0") + "\n}", p.read_text())
     asked += k
     out, small = [], False
     for l in text.split("\n"):
@@ -29,7 +29,7 @@ for p in pathlib.Path(sys.argv[1]).glob("*.ll"):
             l = head + ") " + words
         elif small:
             # The function that frees a text looks itself whether there is something to free.
-            l, k = re.subn(r"br i1 %sdst_(\d+), label %sddn_\1, label %sdfr_\1$", r"br label %sdfr_\1", l)
+            l, k = re.subn(r"br i1 %sdst_(\d+), label %sddn_\1, label %sdfr_\1(, !prof .*)?$", r"br label %sdfr_\1", l)
             looks += k
         out.append(l)
     p.write_text("\n".join(out))
