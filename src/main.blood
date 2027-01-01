@@ -56,6 +56,7 @@ pub fn run(c: Call) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         "systemd-binfmt" => binfmt(c.args)
         "systemd-random-seed" => random_seed(c.args)
         "systemd-remount-fs" => remount_fs()
+        "systemd-update-done" => if c.args.len() == 0 { update_done() } else { 1 }
         "systemd-user-sessions" => user_sessions(c.args)
         "systemd-fsck" => check_disk(c.args)
         "systemd-machine-id-setup" => machine_id_setup(c.args)

@@ -10,7 +10,7 @@ mkdir -p "$r"/usr/{bin,sbin,lib/bsys,lib/tmpfiles.d,lib/sysusers.d,share/dbus-1/
 install -m 755 out/init out/bsys "$r/usr/lib/bsys/"
 for n in systemctl journalctl loginctl hostnamectl timedatectl localectl systemd-{tmpfiles,sysusers,escape,notify,detect-virt,machine-id-setup,cat}; do ln -s ../lib/bsys/bsys "$r/usr/bin/$n"; done
 ln -s ../lib/bsys/bsys "$r/usr/bin/bsys"
-for n in sysctl modules-load binfmt random-seed remount-fs user-sessions fsck user-runtime-dir; do ln -s ../bsys/bsys "$sys/systemd-$n"; done
+for n in sysctl modules-load binfmt random-seed remount-fs update-done user-sessions fsck user-runtime-dir; do ln -s ../bsys/bsys "$sys/systemd-$n"; done
 ln -s ../bsys/init "$sys/systemd"
 # Logins, in the place of Debian's libpam-systemd. Files in /etc/pam.d may name the module either way.
 pam=$r/usr/lib/x86_64-linux-gnu/security; mkdir -p "$pam" "$r/usr/share/pam-configs"
