@@ -19,7 +19,7 @@
 | `check/like_systemd.py`: 58 units started, run and stopped by systemd and by bsys | 997 to 999 of 1,000 answers the same, depending on the run. One is Ubuntu's extra `/snap/bin` in `PATH`. In some runs two more differ, for a service of `Type=forking` whose process is gone at once: bsys gives `ExecMainCode` 1, systemd 0 |
 | the same, while bsys's manager is killed about 20 times | 997 to 999 of 1,000, the same ones |
 | `check/archive_units.py`: all 2,320 system units of Debian's archive read by both | 24,550 of 24,742 values the same |
-| `check/escape.py`: a program tries to break out in 121 ways, locked in by 66 units, under both | nothing gets out of bsys that systemd stops. bsys stops 12 more |
+| `check/escape.py`: a program tries to break out in 121 ways, locked in by 66 units, under both | on January 1, 2027, 125 tries got out of bsys that systemd stops. All are one gap: bsys's own start disk mounts `/run` without `nodev`, so a service that may make device nodes can open one there. bsys stops 12 tries more |
 | `check/unsafe.sh`: the refusal, dynamic users, credentials | 14 of 14 |
 | `check/like_setup.py`: all `sysusers.d` and `tmpfiles.d` files of the archive applied by both | 400 of 400 accounts and 503 of 508 files the same. The 5 are one link that differs only with `--root` |
 | `check/crash.py`: connections during 38 kills of the manager | 7,432 made, none refused, 6 cut, slowest answer 5 ms |
