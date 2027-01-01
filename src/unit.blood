@@ -444,8 +444,16 @@ priv fn caps(value: str, before_: u64, fresh: bool) -> u64 {
     let not = value.starts_with("~")
     let list = fields(if not { value[1..].clone() } else { value.clone() })
     let bits: u64 = 0
-    for w in list { bits = bits | cap_bit(w) }
+    for w in list { bits = bits | if not { caps_like(w) } else { cap_bit(w) } }
     if not { (if fresh { ALL_CAPS } else { before_ }) & ~bits } else if fresh { bits } else { before_ | bits }
+}
+
+/// The rights that one word of a list of forbidden ones means. A pattern such as `CAP_MAC_*` forbids all that it matches.
+priv fn caps_like(w: str) -> u64 {
+    if !w.contains("*") && !w.contains("?") { return cap_bit(w) }
+    let bits: u64 = 0
+    for n in fields(CAPS) { if glob(lower(w), "cap_$n") { bits = bits | cap_bit("cap_$n") } }
+    bits
 }
 
 priv fn folders_of(mut u: Unit, kind: str, value: str, f: Facts) {
@@ -737,8 +745,8 @@ priv fn program_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool
         "SyslogIdentifier" => u.ident = expand(v, n, fr, f)
         "NoNewPrivileges" => strict(mut u.no_new_rights, mut u.unsafe_, key, v)
         "CapabilityBoundingSet" => {
-            // A right that shall go and that nobody here knows can't be taken away.
-            if v.starts_with("~") { for w in fields(v[1..].clone()) { if cap_bit(w) == 0 { u.unsafe_.push("$key=~$w") } } }
+            // A right that doesn't exist can't be had either, so the service starts, and the journal says so.
+            if v.starts_with("~") { for w in fields(v[1..].clone()) { if caps_like(w) == 0 { u.not_applied.push("$key=~$w (there is no such right)") } } }
             u.caps_bound = .Some(caps(v, u.caps_bound ?? 0, u.caps_bound is .None))
         }
         "AmbientCapabilities" => u.caps_ambient = caps(v, u.caps_ambient, false)
@@ -1038,6 +1046,7 @@ test "a service file becomes a unit" {
     assert u.start.len() == 1 && u.start[0].path == "/bin/y" && u.start[0].args.len() == 1 && u.start[0].args[0] == "z"
     assert u.memory_max == 1 << 30 && u.cpu_quota == 15000 && u.limits[0].soft == 1024 && u.limits[0].hard == 4096
     assert u.folders.len() == 1 && u.folders[0].mode == 448 && u.caps_bound == .Some(33)
+    assert caps("~CAP_MAC_* CAP_SYS_BPF", 0, true) == ALL_CAPS & ~(cap_bit("cap_mac_admin") | cap_bit("cap_mac_override")) && caps("CAP_MAC_* CAP_KILL", 0, true) == cap_bit("cap_kill")
     assert u.not_applied.len() == 0 && u.unsafe_.len() == 0 && u.filters.len() == 1 && has(u.after, "network.target") && has(u.after, "basic.target") && has(u.conflicts, "shutdown.target")
     assert u.checks.len() == 1 && u.checks[0].not && !u.checks[0].hard
 }
