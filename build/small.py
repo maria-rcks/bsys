@@ -7,7 +7,7 @@ fast = re.compile(r'@"?blood\$(std\.(bytes|rt|simd|slice|num|mem|bits|compress|c
 every = sys.argv[2:] == ["all"]
 # Blood's runtime carries a profiler, a checker for locks and one for memory. Only a variable in the
 # environment turns them on, and bsys has no such variables: the question whether they are on is answered here.
-off = re.compile(r'(?m)^(define [^@\n]*(?:i1|i8|i64) @blood\$std\.rt\.(?:rt_prof_active|rt_prof_init_env|rt_prof_init_env_with|rt_prof_ensure_init_cold|rt_prof_try_late_init|rt_prof_record_alloc|rt_prof_record_site|blood_rt_profile_exit|rt_sanitize_flags|rt_sanitize_init|lockdep_maybe_on|lockdep_maybe_retire|lockdep_active_tls|lockdep_is_ready)\$[^\n]*\{)\n[\s\S]*?\n\}')
+off = re.compile(r'(?m)^(define [^@\n]*(?:i1|i8|i64) @blood\$std\.rt\.(?:rt_prof_active|rt_prof_init_env|rt_prof_init_env_with|rt_prof_ensure_init_cold|rt_prof_try_late_init|rt_prof_record_alloc|rt_prof_record_site|rt_guard_alloc|blood_rt_profile_exit|rt_sanitize_flags|rt_sanitize_init|lockdep_maybe_on|lockdep_maybe_retire|lockdep_active_tls|lockdep_is_ready)\$[^\n]*\{)\n[\s\S]*?\n\}')
 n = looks = asked = 0
 for p in pathlib.Path(sys.argv[1]).glob("*.ll"):
     # The word of flags is the one that link.sh sets: no checker, and blocks that are malloc's.

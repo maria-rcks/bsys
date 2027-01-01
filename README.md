@@ -21,7 +21,7 @@ Measured across nine init systems in a 4-vCPU, 2 GB Debian 13 KVM VM (medians of
 ## Build
 
 ```sh
-build/build.sh        # needs Blood 0.0.28, clang, lld, musl-dev and libpam0g-dev; makes out/
+build/build.sh        # needs Blood 0.0.30, clang, lld, musl-dev and libpam0g-dev; makes out/
 ```
 
 [In detail](docs/guide.md) · [How it works](DESIGN.md) · [What works](STATUS.md)
