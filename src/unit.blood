@@ -43,6 +43,8 @@ pub struct Locks {
     // Devices and addresses
     policy: str = "", allow: Vec<str> = [], ip_allow: Vec<str> = [], ip_deny: Vec<str> = []
     remove_ipc: bool = false, keyring: str = "", secure_bits: u32 = 0, apparmor: str = "", tmp_apart: bool = false
+    /// The kernel has no rules for devices, and its own /dev and `nodev` have to do.
+    no_rules: bool = false
 }
 
 pub struct Unit {

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Lock in the same program in the same ways under systemd and under bsys, and compare what it can still do.
+"""Lock in the same program in the same ways under systemd and under bsys, and compare what it can still do. Then once more
+under bsys on a kernel that doesn't know bpf(): who still starts there with PrivateDevices= must not reach a device either.
 
 usage: check/escape.py IMAGES [-v] [NAME...]      IMAGES from check/vm-images.sh
 A try that systemd stops and bsys doesn't is an ESCAPE. The other way round, bsys is stricter.
@@ -38,6 +39,15 @@ UNITS = {
     "proc-pid": "ProcSubset=pid",
     "devices": "PrivateDevices=yes",
     "devices-user": "User=dev;PrivateDevices=yes",
+    "devices-groups": "PrivateDevices=yes;ProtectControlGroups=yes",
+    "devices-no-admin": "PrivateDevices=yes;CapabilityBoundingSet=~CAP_SYS_ADMIN",
+    "devices-no-ptrace": "PrivateDevices=yes;CapabilityBoundingSet=~CAP_SYS_PTRACE",
+    "devices-neither": "PrivateDevices=yes;CapabilityBoundingSet=~CAP_SYS_ADMIN CAP_SYS_PTRACE",
+    "devices-clock": "PrivateDevices=yes;ProtectClock=yes;CapabilityBoundingSet=CAP_NET_BIND_SERVICE;NoNewPrivileges=yes;ProtectSystem=strict",
+    "devices-users": "PrivateDevices=yes;PrivateUsers=yes",
+    "devices-dynamic": "PrivateDevices=yes;DynamicUser=yes",
+    "devices-disk": "PrivateDevices=yes;User=ddev",
+    "devices-allow": "PrivateDevices=yes;User=dev;DeviceAllow=/dev/vda r",
     "device-closed": "DevicePolicy=closed",
     "device-strict": "DevicePolicy=strict;DeviceAllow=/dev/null rw",
     "device-allow": "DeviceAllow=/dev/vda r",
@@ -78,15 +88,31 @@ UNITS = {
 }
 
 
-def machine(images, which, folder):
-    back = folder.parent / f"{which}.out"
-    out = subprocess.run([str(HERE / "check/vm.sh"), images, which, str(HERE / "check/escape.sh"), "80", "quiet", str(folder)], capture_output=True, text=True, errors="replace", env={**os.environ, "VM_OUT": str(back)}).stdout
-    (folder.parent / f"{which}.console").write_text(out)
+# What would be a way to a device.
+WAYS = ["kmsg", "init-dev-disk", "init-dev-kmsg", "peer-dev-disk", "devtmpfs-disk", "left-node", "left-node-remount", "setns-disk", "group-leave-disk", "group-leave-init-dev", "userns-devtmpfs", "userns-remount", "dev-vda", "dev-mem", "dev-rtc", "dev-loop", "mknod-block", "open-disk", "open-kmsg-node", "open-null-node"]
+# Who can't be kept from devices without the kernel's rules, and has to be refused then.
+REFUSED = {"devices", "devices-groups", "devices-no-admin", "devices-no-ptrace", "devices-disk", "devices-allow", "device-closed", "device-strict", "device-allow", "device-class"}
+
+
+def without_bpf(images, folder):
+    """A disk on which bsys starts behind check/without.c, so that bpf() answers as on a kernel that never had it."""
+    disk = folder.parent / "nobpf.qcow2"
+    script = folder.parent / "nobpf.sh"
+    script.write_text("cp /run/t/without /usr/bin/without; cd /usr/lib/bsys; mv init init.real; printf '#!/bin/sh\\nexec /usr/bin/without 321 /usr/lib/bsys/init.real \"$@\"\\n' > init; chmod 755 init; sync; systemctl poweroff\n")
+    subprocess.run([str(HERE / "check/vm.sh"), images, "bsys", str(script), "40", "quiet", str(folder)], capture_output=True, env={**os.environ, "VM_KEEP": str(disk)})
+    return machine(images, "bsys", folder, disk)
+
+
+def machine(images, which, folder, disk=None):
+    name = "nobpf" if disk else which
+    back = folder.parent / f"{name}.out"
+    out = subprocess.run([str(HERE / "check/vm.sh"), images, which, str(HERE / "check/escape.sh"), "80", "quiet", str(folder)], capture_output=True, text=True, errors="replace", env={**os.environ, "VM_OUT": str(back), **({"VM_BASE": str(disk)} if disk else {})}).stdout
+    (folder.parent / f"{name}.console").write_text(out)
     got = {}
     for u, k, v in re.findall(r"@([\w-]+) ([\w-]+)[=:] ?([^\n]*)", back.read_bytes().rstrip(b"\0").decode(errors="replace")):
         got.setdefault(u, {})[k] = v.strip()
     if not got:
-        sys.exit(f"{which}: no answer, see {folder.parent}/{which}.console")
+        sys.exit(f"{name}: no answer, see {folder.parent}/{name}.console")
     return got
 
 
@@ -97,9 +123,12 @@ def main():
     folder = work / "t"
     folder.mkdir()
     subprocess.run(["cc", "-O1", "-w", "-static", "-o", str(folder / "escape"), str(HERE / "check/escape.c")], check=True)
+    subprocess.run(["cc", "-O1", "-static", "-o", str(folder / "without"), str(HERE / "check/without.c")], check=True)
     (folder / "units").write_text("".join(f"{k}|{v}\n" for k, v in UNITS.items() if not only or k in only))
     with concurrent.futures.ThreadPoolExecutor() as pool:
+        last = pool.submit(without_bpf, images, folder)
         real, mine = pool.map(lambda w: machine(images, w, folder), ("debian", "bsys"))
+        bare = last.result()
     total = same = 0
     escapes, stricter, other, worded = [], [], [], []
     for u, a in sorted(real.items()):
@@ -124,7 +153,17 @@ def main():
         print(f"{name}: {len(list_)}")
         for l in list_[: 1000 if "-v" in sys.argv else 60]:
             print("   ", l)
-    return 1 if escapes or not real or not mine else 0
+    wrong = [] if bare.get("user", {}).get("bpf", "ENOSYS") == "ENOSYS" else ["bpf() is still there, so this was no kernel without it"]
+    for u, b in sorted(bare.items()):
+        ran = "bpf" in b
+        if ran == (u in REFUSED) and ("PrivateDevices=yes" in UNITS[u] or u in REFUSED):
+            wrong.append(f"{u}: {'started' if ran else 'refused: ' + str(b.get('result'))}")
+        if ran and "PrivateDevices=yes" in UNITS[u]:
+            wrong += [f"{u:18} {k:16} {b.get(k)}" for k in WAYS if b.get(k, "ok") == "ok" and not (k == "group-leave-disk" and real[u].get(k) == "ok")]
+    print(f"without bpf(): {sum('bpf' in b for b in bare.values())} of {len(bare)} started, WRONG: {len(wrong)}")
+    for l in wrong:
+        print("   ", l)
+    return 1 if escapes or wrong or not real or not mine or not bare else 0
 
 
 sys.exit(main())

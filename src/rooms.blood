@@ -187,6 +187,8 @@ fn rooms_for(u: Unit, s: Start, who: User, gid: u32) -> i32 needs { Sys, std.os.
         if r_ != 0 { return shut_out(asked_by(u, p), "can't make $p read-only", r_) }
         // The kernel's own folders stay as they were, unless another setting speaks of them.
         if p == "/" { for q in ["/dev", "/proc", "/sys"] { let m = mounted(q); if m != 0 { let r2 = if m < 0 { 0 - m } else { attribute(q, 0, 1) }; if r2 != 0 { return shut_out("ProtectSystem=", "can't keep $q as it was", r2) } } } }
+        // A /dev of its own was read-only before, but not what is mounted in it.
+        if p == "/" && l.devices { let r2 = dev_alone(); if r2 != 0 { return shut_out("PrivateDevices=", "can't make its own /dev read-only", r2) } }
     }
     // A group folder below a read-only /sys has a setting of its own.
     if l.tunables && l.cgroups.len() == 0 && !u.locks.net { let m = mounted("/sys/fs/cgroup"); let r2 = if m == 1 { attribute("/sys/fs/cgroup", 0, 1) } else { 0 - m }; if r2 != 0 { return shut_out("ProtectKernelTunables=", "can't keep /sys/fs/cgroup as it was", r2) } }
@@ -263,6 +265,14 @@ fn rooms_for(u: Unit, s: Start, who: User, gid: u32) -> i32 needs { Sys, std.os.
         }
         if r_ != 0 { return shut_out(asked_by(u, q), "can't hide $q", r_) }
     }
+    if l.no_rules {
+        // Only in its own /dev is a device one.
+        let r_ = attribute("/", 4, 0)
+        // That one is a mount of its own, and so are the terminals. Shared memory in it holds no devices.
+        if r_ == 0 { r_ = dev_alone() }
+        if r_ == 0 && mounted("/dev/pts") == 1 { r_ = mount_at("none", "/dev/pts", "", 32 | MS_BIND | MS_NOSUID | MS_NOEXEC, "") }
+        if r_ != 0 { return shut_out("PrivateDevices=", "can't rule out devices in other places", r_) }
+    }
     let _ = gid
     let _ = who
     0
@@ -292,6 +302,9 @@ priv fn own_devices(run: str) -> i32 needs { Sys, std.os.Libc } {
     let r_ = bound(d, "/dev", MS_MOVE); if r_ != 0 { return shut_out("PrivateDevices=", "can't have its own /dev", r_) }
     0
 }
+
+/// Its own /dev, without what is mounted in it: read-only, and with its devices.
+priv fn dev_alone() -> i32 needs { Sys, std.os.Libc } { mount_at("none", "/dev", "", 32 | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NOEXEC, "") }
 
 priv fn make_node(path: str, dev: u64) -> i32 needs { Sys, std.os.Libc } {
     let b = cstr(path)

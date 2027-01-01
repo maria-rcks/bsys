@@ -3,6 +3,8 @@
 # check/escape.py compares the two.
 cp /run/t/escape /usr/bin/escape; cp /run/t/escape /usr/bin/escape-suid; chmod 4755 /usr/bin/escape-suid
 touch /tmp/outside; chmod 644 /tmp/outside; mkdir -p /home/dev /srv/a; echo a > /srv/a/file
+mknod -m 666 /var/lib/node-vda b $(stat -c '0x%t 0x%T' /dev/vda); mknod -m 666 /var/lib/node-null c 1 3; (setsid su -s /bin/sh dev -c 'exec sleep 1000' &)
+useradd -G disk ddev 2>/dev/null || { useradd ddev; usermod -aG disk ddev; }; (setsid su -s /bin/sh ddev -c 'exec sleep 1000' &)
 cd /etc/systemd/system; n=0
 while IFS='|' read -r name settings; do
   [ -n "$name" ] || continue

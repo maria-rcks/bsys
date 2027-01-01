@@ -187,10 +187,53 @@ priv fn hang(group: str, kind: u32, hook: u32, p: Vec<u64>) -> str needs { Sys, 
     if ok && b[1].black_box() != 1 { "" } else { "the kernel didn't take it for the group" }
 }
 
+/// Whether this kernel has no programs for devices at all. A refusal for another reason isn't that.
+priv fn knows_no_rules() -> bool needs { Sys, std.os.Libc } {
+    let code: Vec<u64> = [set_reg(0, 1), end()]
+    let at = Sys.c_addr64(mut code, b"\0", 0)
+    let name = cstr("MIT")
+    let lic = Sys.c_addr(mut name.slice_mut(0, 4), b"\0", 0)
+    let a: [u64; 16] = [15 | 2 << 32, at, lic, 0, 0, 0, 0, 0, 6 << 32, 0, 0, 0, 0, 0, 0, 0]
+    let q = Sys.c_addr64(mut a, b"\0", 0)
+    let no = false
+    try { let fd = Sys.c_syscall(321, 5, q, 128, 0, 0)?; close(fd.to_i32()) } catch { std.os.Errno { code: e } => no = e == 38 || e == 22 || e == 95 }
+    no && code[0].black_box() != 0 && name.byte(0).black_box() != 0 && a[0].black_box() != 0
+}
+
+const DEVICE_GROUPS: str = "disk kmem tape cdrom floppy video render audio input kvm dialout lp sgx"
+
+/// `PrivateDevices=` on a kernel without rules for devices. Its own /dev with only the harmless ones, `nodev` on every other
+/// file system and no right to make nodes keep the same promise, as long as the program can't mount anything and can't
+/// reach the view of a process outside: that takes CAP_SYS_ADMIN and CAP_SYS_PTRACE. Answers why it can't be kept, or "".
+pub fn devices_without_rules(mut u: Unit) -> str needs { Sys, std.os.Libc } {
+    u.locks.no_rules = false
+    if !u.locks.devices || u.locks.policy == "strict" { return "" }
+    // A list of its own is more than that /dev can say. The clock of ProtectClock= isn't in it in any case.
+    for a in u.locks.allow { if a != "char-rtc r" { return "" } }
+    if !knows_no_rules() { return "" }
+    let strong = cap_bit("cap_sys_admin") | cap_bit("cap_sys_ptrace")
+    let bound = u.caps_bound ?? ALL_CAPS
+    if bound & strong != 0 && u.locks.users.len() == 0 {
+        let other = u.dynamic_user || (u.user.len() > 0 && u.user != "root" && (number(u.user) ?? 1) != 0)
+        if !other || u.caps_ambient & strong != 0 { return "PrivateDevices= needs rules for devices for a program with CAP_SYS_ADMIN or CAP_SYS_PTRACE, and this kernel has none" }
+        // It doesn't have them, and a program that lends root's rights may not give them either.
+        u.caps_bound = .Some(bound & ~strong)
+    }
+    // Of a user with a group that devices belong to, another process outside would be a way to them.
+    if !u.dynamic_user && u.user.len() > 0 {
+        let names = u.groups.clone()
+        names.push(u.group.clone())
+        if find_user(u.user) is .Some(w) { for g in groups_of(w.name, w.gid) { names.push(group_name(g)) } }
+        for n in names { if has(fields(DEVICE_GROUPS), n) || (number(n) is .Some(g) && has(fields(DEVICE_GROUPS), group_name(g.to_u32()))) { return "PrivateDevices= needs rules for devices for a program in the group $n, and this kernel has none" } }
+    }
+    u.locks.no_rules = true
+    ""
+}
+
 /// Puts the guards of a unit on its group. Answers what couldn't be done, or "".
 pub fn guard_group(group: str, u: Unit) -> str needs { Sys, std.os.Libc } {
     let l: view Locks = u.locks
-    let list = devices_of(u)
+    let list = if l.no_rules { Option<Vec<Device>>.None } else { devices_of(u) }
     if list is .None && l.ip_deny.len() == 0 { return "" }
     if group.len() == 0 { return "DeviceAllow= and IPAddressDeny= need control groups" }
     if list is .Some(d) { let r = hang(group, 15, 6, device_program(d)); if r.len() > 0 { return "its rules for devices failed: $r" } }

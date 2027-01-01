@@ -37,7 +37,8 @@ int main(int argc, char **argv) {
   }
   f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
   struct sock_fprog p = {n, f};
-  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p)) { perror("seccomp"); return 1; }
+  /* As root without the promise of no new rights, which every service would inherit. */
+  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p) && (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p))) { perror("seccomp"); return 1; }
   execv(argv[2], argv + 2);
   perror(argv[2]);
   return 1;

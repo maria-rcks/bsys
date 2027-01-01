@@ -744,7 +744,9 @@ fn Engine.begin(mut e: Engine, i: u64) needs { Sys, std.os.Libc, std.sys.Env } {
             }
             // Guards add up on a group that was there before, so it is made anew.
             if e.g.old && (e.u[i].locks.ip_deny.len() > 0 || e.u[i].locks.allow.len() > 0 || e.u[i].locks.policy.len() > 0) { group_remove(e.r[i].group); e.r[i].group = e.make_group(i) }
-            let odd = guard_group(e.r[i].group, e.u[i])
+            let odd = if e.u[i].unprotected { "" } else { devices_without_rules(mut e.u[i]) }
+            if e.u[i].locks.no_rules { e.note(i, 5, "PrivateDevices= is kept without the kernel's rules for devices, which this kernel doesn't have: by a /dev of its own, and no devices anywhere else.") }
+            if odd.len() == 0 { odd = guard_group(e.r[i].group, e.u[i]) }
             if odd.len() == 0 { odd = e.lay_credentials(i) }
             if odd.len() > 0 {
                 e.note(i, 3, "Not started, because $odd.")
