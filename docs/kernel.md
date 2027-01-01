@@ -1,0 +1,93 @@
+# What bsys asks of the kernel
+
+Written for the kernel bernel, January 1, 2027. A service whose unit asks for a protection gets it, or it doesn't start and the journal says which setting failed and why. So each call below that a kernel doesn't have keeps services from starting.
+
+The calls were recorded, not guessed: bsys started all 1,930 services of Debian 13's packages on Linux, each with its own settings and `/usr/bin/true` as its program, under `strace`. 1,926 of them got as far as their program. (Eleven of these forbid `/usr/bin/true` itself with `NoExecPaths=`. Two were tried under systemd and end the same way.) Of the other four, two stop under systemd as well, because their folder is missing in this test. Two name rights that don't exist (`CAP_MAC_*`, `CAP_SYS_BPF`), so bsys refuses them and systemd passes over the names. 479 services need something that bernel's `main` (`2512fb1`) doesn't have. The sums are worked out from the recorded calls and bernel's source. Nothing here ran on bernel, and whether a program itself runs there is another question.
+
+## How many services start, step by step
+
+| Step | What the kernel can do then | Services that start |
+|---|---|---|
+| today | users, groups, limits, `umask`, no new rights, rings of keys | 1,447 |
+| 1 | real `nosuid`, `nodev`, `noexec` | 1,447 |
+| 2 | single capabilities, bounding and ambient set, securebits | 1,480 |
+| 3 | mount and user namespaces | 1,613 |
+| 4 | PID, IPC and network namespaces | 1,617 |
+| 5 | seccomp | 1,672 |
+| 6 | Landlock | 1,672 |
+| **not in the plan** | | |
+| 7 | a host name of its own (UTS namespace) | 1,697 |
+| 8 | BPF programs for devices on a control group | 1,893 |
+| 9 | BPF programs for addresses on a control group | 1,922 |
+| 10 | control group namespace | 1,923 |
+| 11 | real-time scheduling | 1,926 |
+
+- **Step 1 adds no service, and the later steps are worth less without it.** The kernel accepts the three flags and ignores them, so bsys can't notice. Every mount it makes for a service relies on them.
+- **Step 8 is the largest single gain.** `PrivateDevices=`, which 190 services use, also means `DevicePolicy=closed`, and that is a BPF program. Right after step 5, without step 7, it brings 99 services. The host name alone brings 25. Both together bring 221.
+- **Most services need several steps at once.** That is why 3 and 5 look small although 437 and 299 services use them.
+- **bsys uses neither PID namespaces nor Landlock.** No service here asks for a PID namespace. Programs may use either themselves.
+
+## Setting by setting
+
+"Services" counts those whose file sets it to something other than off. A setting can need more than one step, and then the service waits for the last of them. Every service also calls `setsid`, `umask`, `keyctl(KEYCTL_JOIN_SESSION_KEYRING)` and `chdir`.
+
+| Setting | Services | Calls | Steps |
+|---|---|---|---|
+| `User=` | 680 | `setgroups`, `setresgid`, `prctl(PR_SET_KEEPCAPS)`, `setresuid` | today |
+| `Group=`, `SupplementaryGroups=` | 445, 13 | `setgroups`, `setresgid` | today |
+| `Limit...=` | 285 | `setrlimit`, and `getrlimit` when it fails | today |
+| `StateDirectory=`, `RuntimeDirectory=` and the like | 322 | `mkdir`, `chmod`, `chown` | today |
+| `NoNewPrivileges=` | 187 | `prctl(PR_SET_NO_NEW_PRIVS)`, read back with `PR_GET_NO_NEW_PRIVS` | today |
+| `UMask=` | 48 | `umask`, twice, to read it back | today |
+| `KeyringMode=` | 12 | `keyctl(KEYCTL_JOIN_SESSION_KEYRING)`. "Not implemented" is the one error that only leads to a line in the journal | today |
+| `CPUSchedulingPolicy=idle`, `batch` | 16 | `sched_setscheduler` | today |
+| `CapabilityBoundingSet=` | 131 | for each right that goes `prctl(PR_CAPBSET_DROP)`, read back with `PR_CAPBSET_READ` | 2 |
+| `AmbientCapabilities=` | 70 | `prctl(PR_SET_KEEPCAPS)` that works, `capset` with single rights, `prctl(PR_CAP_AMBIENT, RAISE)`, read back with `IS_SET` | 2 |
+| `SecureBits=` | 4 | `prctl(PR_SET_SECUREBITS)`, read back with `PR_GET_SECUREBITS` | 2 |
+| all settings with a mount namespace | | `unshare(CLONE_NEWNS)`, then `mount("/", MS_REC\|MS_SLAVE)`, and `/proc/self/mountinfo` to read | 3 |
+| `PrivateTmp=` | 300 | `mount(MS_BIND\|MS_REC)` on `/tmp` and `/var/tmp` | 1, 3 |
+| `ProtectSystem=` | 288 | `mount(MS_BIND\|MS_REC)` of a folder on itself, `mount_setattr(AT_RECURSIVE)` that sets read-only. With `strict` on `/`, and then clears it again for `/dev`, `/proc`, `/sys` and what stays writable | 3 |
+| `ProtectHome=` | 251 | `yes`: an empty read-only `tmpfs` with `mode=000,size=4k`. `read-only`: as `ProtectSystem=` | 1, 3 |
+| `ReadOnlyPaths=`, `ReadWritePaths=` | 23, 74 | bind and `mount_setattr(AT_RECURSIVE)`, set or cleared | 3 |
+| `InaccessiblePaths=` | 19 | a folder: the empty `tmpfs`. A file: `mknod` or an empty file, bound over it, and `mount_setattr` with read-only, `nodev`, `noexec` | 1, 3 |
+| `NoExecPaths=`, `ExecPaths=` | 11, 11 | bind and `mount_setattr` that sets or clears `noexec` | 1, 3 |
+| `BindPaths=`, `BindReadOnlyPaths=`, `TemporaryFileSystem=` | 5, 1, 1 | bind, `tmpfs`, `mount_setattr` | 3 |
+| `PrivateMounts=` | 18 | only the namespace | 3 |
+| `ProtectControlGroups=yes` | 200 | `mount_setattr` on `/sys/fs/cgroup` | 3 |
+| `ProtectControlGroups=strict` | 1 | also `unshare(CLONE_NEWCGROUP)`, a new `cgroup2`, and `mount(MS_MOVE)` | 3, 10 |
+| `ProtectKernelTunables=` | 178 | binds and `mount_setattr` on `/sys`, `/proc/sys` and single files of `/proc`, two of them hidden | 1, 3 |
+| `ProtectProc=`, `ProcSubset=` | 68, 11 | a new `proc` with `hidepid=noaccess`, `invisible` or `ptraceable`, and `subset=pid` | 1, 3 |
+| `PrivateUsers=` | 41 | `unshare(CLONE_NEWUSER)`. A helper made before with `clone3` writes `uid_map` and `gid_map` from outside. `pipe2`, `wait4` | 3 |
+| `PrivateIPC=` | 12 | `unshare(CLONE_NEWIPC)` and, where `/dev/mqueue` is mounted, a new `mqueue` | 1, 3, 4 |
+| `PrivateNetwork=` | 40 | `unshare(CLONE_NEWNET)`, `lo` switched on, a new `sysfs` and a new `cgroup2` | 1, 3, 4 |
+| `RestrictRealtime=` | 166 | `seccomp(SECCOMP_SET_MODE_FILTER)`, a filter that compares an argument | 5 |
+| `LockPersonality=` | 159 | the same | 5 |
+| `MemoryDenyWriteExecute=` | 154 | the same, on the protection bits of `mmap`, `mprotect`, `pkey_mprotect` and the flags of `shmat` | 5 |
+| `RestrictAddressFamilies=` | 136 | the same, on the first argument of `socket` | 5 |
+| `RestrictNamespaces=` | 133 | the same, on the flags of `clone`, `unshare` and `setns` | 5 |
+| `RestrictSUIDSGID=` | 107 | the same, on modes, two filters | 5 |
+| `SystemCallArchitectures=` | 116 | a filter on the architecture alone | 5 |
+| `SystemCallFilter=` | 110 | a filter on the number, about 500 steps long | 5 |
+| any filter with `User=` | 108 | also `capset` that leaves only `CAP_SYS_ADMIN` until the filter is loaded | 2, 5 |
+| `ProtectClock=` | 116 | bounding set and a filter | 2, 5 |
+| `ProtectKernelModules=` | 188 | bounding set, a hidden folder and a filter | 1, 2, 3, 5 |
+| `ProtectKernelLogs=` | 144 | bounding set, two hidden devices and a filter | 1, 2, 3, 5 |
+| `DynamicUser=` | 43 | `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=`, `NoNewPrivileges=` and `RestrictSUIDSGID=` together | 1, 2, 3, 5 |
+| `ProtectHostname=` | 146 | `unshare(CLONE_NEWUTS)`, two read-only files in `/proc/sys/kernel` and a filter | 3, 5, **7** |
+| `PrivateDevices=` | 190 | a `tmpfs` with `mknod` of 7 devices, moved to `/dev`. Bounding set, a filter, and the device program of `DevicePolicy=closed` | 1, 2, 3, 5, **8** |
+| `DevicePolicy=`, `DeviceAllow=` | 46, 30 | `bpf(BPF_PROG_LOAD)` of type `CGROUP_DEVICE`, `bpf(BPF_PROG_ATTACH)` at `BPF_CGROUP_DEVICE` with `BPF_F_ALLOW_MULTI` | **8** |
+| `IPAddressDeny=`, `IPAddressAllow=` | 30, 1 | the same with two programs of type `CGROUP_SKB`, at `INET_INGRESS` and `INET_EGRESS` | **9** |
+| `CPUSchedulingPolicy=fifo`, `rr` | 3 | `sched_setscheduler` with a priority | **11** |
+| `AppArmorProfile=` | 1 | `/proc/self/attr/exec`. The one unit says that it may be missing | none |
+| `SELinuxContext=` | 1 | named in the journal as not applied | none |
+
+`Nice=` (35), `IOSchedulingClass=` (31) and `OOMScoreAdjust=` (40) are no protections: when their calls fail, the service starts anyway.
+
+## Details that are easy to miss
+
+- **Saying yes and doing nothing is the worst answer.** What bsys can read back, it reads back. It can't do that for mount flags.
+- **Filters are classic BPF.** They use loads of 32-bit words from `seccomp_data`, `and`, jumps, and the comparisons `==`, `>=` and "has one of these bits". The answers are allow, an error number, log, and the end of the process. Several filters on one process add up, and the strictest answer counts.
+- **The programs for devices and addresses need no maps.** They are short, run only forwards, and read their context and a little of the stack. The ones for addresses call one helper, `bpf_skb_load_bytes`.
+- **`mount_setattr` is needed, not only `mount(MS_REMOUNT)`**, because it changes everything below a folder in one call.
+- **Linux refuses the same file system twice at the same place (`EBUSY`)**, so bsys mounts `cgroup2` elsewhere and moves it.
+- **`/proc/devices`** is read for `DeviceAllow=char-...`.

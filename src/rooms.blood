@@ -18,23 +18,57 @@ const NEW_CGROUP: u64 = 0x02000000
 const NEW_MOUNTS: u64 = 0x00020000
 const NEW_USERS: u64 = 0x10000000
 
+/// A protection that the unit asks for and that can't be put in place: the program doesn't start.
+priv fn shut_out(setting: str, what: str, code: i32) -> i32 needs { Sys, std.os.Libc } { not_kept(if setting == "PrivateNetwork=" || setting == "NetworkNamespacePath=" { 225 } else { 226 }, setting, what, code) }
+
+/// Whether a path is there: 1 yes, 0 no, and a negative error when it can't be told. A path that only can't be looked at
+/// must not count as one that is missing and needs no protection.
+fn there(p: str) -> i32 needs { Sys, std.os.Libc } {
+    let b = cstr(p)
+    let len = b.len()
+    let at = Sys.c_addr(mut b.slice_mut(0, len), b"\0", 0)
+    let r: i32 = try { Sys.c_syscall(21, at, 0, 0, 0, 0)?.to_i32() } catch { std.os.Errno { code } => code }
+    if r == 0 && b.byte(0).black_box() != 0 { 1 } else if r == 2 || r == 20 { 0 } else { 0 - r }
+}
+
+/// Which settings want a view of the files of its own.
+priv fn view_of_files(u: Unit) -> str {
+    let l: view Locks = u.locks
+    let out: Vec<str> = []
+    for w in [("DynamicUser=", u.dynamic_user), ("PrivateTmp=", u.private_tmp), ("ProtectSystem=", u.protect_system.len() > 0), ("ProtectHome=", u.protect_home.len() > 0), ("ReadOnlyPaths=", u.read_only.len() > 0), ("ReadWritePaths=", u.read_write.len() > 0), ("InaccessiblePaths=", u.hidden.len() > 0), ("RootDirectory=", u.root_dir.len() > 0 && u.root_dir != "/"), ("PrivateDevices=", l.devices), ("ProtectKernelTunables=", l.tunables), ("ProtectHostname=", l.hostname), ("ProtectControlGroups=", l.cgroups.len() > 0), ("ProtectKernelModules=", l.modules), ("ProtectKernelLogs=", l.kernel_log), ("ProtectProc=", l.proc_.len() > 0), ("ProcSubset=", l.only_pids), ("PrivateMounts=", l.mounts), ("PrivateIPC=", l.ipc), ("PrivateNetwork=", l.net), ("BindPaths=", l.binds.len() > 0), ("BindReadOnlyPaths=", l.binds_ro.len() > 0), ("TemporaryFileSystem=", l.temp.len() > 0), ("NoExecPaths=", l.no_exec.len() > 0), ("ExecPaths=", l.exec.len() > 0)] { if w.1 { out.push(w.0.clone()) } }
+    join(out, " ")
+}
+
+/// The setting behind a path that becomes read-only or out of sight.
+priv fn asked_by(u: Unit, p: str) -> str {
+    let l: view Locks = u.locks
+    if has(u.hidden, p) || has(u.hidden, "-$p") { return "InaccessiblePaths=" }
+    if p == "/home" || p == "/root" || p == "/run/user" { return "ProtectHome=" }
+    if p == "/usr/lib/modules" { return "ProtectKernelModules=" }
+    if p == "/proc/kmsg" || p == "/dev/kmsg" { return "ProtectKernelLogs=" }
+    if p == "/sys/fs/cgroup" { return "ProtectControlGroups=" }
+    if l.hostname && p.starts_with("/proc/sys/kernel/") { return "ProtectHostname=" }
+    if p.starts_with("/proc") || p == "/sys" { return "ProtectKernelTunables=" }
+    "ProtectSystem="
+}
+
 priv fn apart(what: u64) -> i32 needs { Sys, std.os.Libc } { try { Sys.c_syscall(272, what, 0, 0, 0, 0)?.to_i32() } catch { std.os.Errno { code } => code } }
 
 /// Network, queues and names of its own. These come before the files, because /sys shows them.
 fn spaces_for(u: Unit) -> i32 needs { Sys, std.os.Libc } {
     if u.locks.net_path.len() > 0 {
         let fd = open(u.locks.net_path, O_RDONLY, 0)
-        let ok = fd >= 0 && try { Sys.c_syscall(308, fd.to_u64(), NEW_NET, 0, 0, 0)? == 0 } catch { std.os.Errno { .. } => false }
+        let why: i32 = if fd < 0 { 0 - fd } else { try { Sys.c_syscall(308, fd.to_u64(), NEW_NET, 0, 0, 0)?.to_i32() } catch { std.os.Errno { code } => code } }
         close(fd)
-        if !ok { return stop_with(225, "can't enter the network ${u.locks.net_path}", 1) }
+        if why != 0 { return shut_out("NetworkNamespacePath=", "can't enter the network ${u.locks.net_path}", why) }
     } else if u.locks.net {
         let r = apart(NEW_NET)
-        if r != 0 { return stop_with(225, "can't have a network of its own", r) }
+        if r != 0 { return shut_out("PrivateNetwork=", "can't have a network of its own", r) }
         loopback()
     }
-    if u.locks.ipc { let r = apart(NEW_IPC); if r != 0 { return stop_with(226, "can't have queues of its own", r) } }
-    if u.locks.hostname { let r = apart(NEW_UTS); if r != 0 { return stop_with(226, "can't have a host name of its own", r) } }
-    if u.locks.cgroups == "private" || u.locks.cgroups == "strict" { let r = apart(NEW_CGROUP); if r != 0 { return stop_with(226, "can't have control groups of its own", r) } }
+    if u.locks.ipc { let r = apart(NEW_IPC); if r != 0 { return shut_out("PrivateIPC=", "can't have queues of its own", r) } }
+    if u.locks.hostname { let r = apart(NEW_UTS); if r != 0 { return shut_out("ProtectHostname=", "can't have a host name of its own", r) } }
+    if u.locks.cgroups == "private" || u.locks.cgroups == "strict" { let r = apart(NEW_CGROUP); if r != 0 { return shut_out("ProtectControlGroups=", "can't have control groups of its own", r) } }
     0
 }
 
@@ -59,31 +93,41 @@ fn rooms_for(u: Unit, s: Start, who: User, gid: u32) -> i32 needs { Sys, std.os.
     if !needs_rooms(u) { return 0 }
     let l: view Locks = u.locks
     let r = apart(NEW_MOUNTS)
-    if r != 0 { return stop_with(226, "can't have its own view of the files", r) }
-    if !bind("none", "/", MS_REC | MS_SLAVE) { return stop_with(226, "can't have its own view of the files", 1) }
+    if r != 0 { return shut_out(view_of_files(u), "can't have its own view of the files", r) }
+    let r_ = bound("none", "/", MS_REC | MS_SLAVE); if r_ != 0 { return shut_out(view_of_files(u), "can't have its own view of the files", r_) }
 
     if u.private_tmp {
         for t in ["/tmp", "/var/tmp"] {
-            if l.tmp_apart { if !put_tmpfs(t, "mode=1777", MS_NOSUID | MS_NODEV) { return stop_with(226, "can't have its own $t", 1) }; continue }
+            if l.tmp_apart { let r_ = put_tmpfs(t, "mode=1777", MS_NOSUID | MS_NODEV); if r_ != 0 { return shut_out("PrivateTmp=", "can't have its own $t", r_) }; continue }
             let own = private_folder(t, u.name, "${s.boot}${s.run}")
             let _ = mkdir(own, 448)
             // Somebody else may have made it first, to read or plant files.
-            if link_info(own) is .Some(i) && i.is_dir() && i.uid == 0 && i.mode & 63 == 0 {} else { return stop_with(226, "$own belongs to somebody else", 1) }
+            if link_info(own) is .Some(i) && i.is_dir() && i.uid == 0 && i.mode & 63 == 0 {} else { return shut_out("PrivateTmp=", "$own belongs to somebody else", 1) }
             let inner = "$own/tmp"
             let _ = mkdir(inner, 1023)
-            let _ = Sys.c_chmod(cstr(inner).view_of(), 1023)
-            if !bind(inner, t, MS_BIND | MS_REC) { return stop_with(226, "can't have its own $t", 1) }
+            let r_ = on_path(90, inner, 1023, 0)
+            if r_ == 0 { r_ = bound(inner, t, MS_BIND | MS_REC) }; if r_ != 0 { return shut_out("PrivateTmp=", "can't have its own $t", r_) }
         }
     }
     if l.proc_.len() > 0 || l.only_pids {
         let o: Vec<str> = []
         match l.proc_ { "noaccess" => o.push("hidepid=noaccess"), "invisible" => o.push("hidepid=invisible"), "ptraceable" => o.push("hidepid=ptraceable"), _ => () }
         if l.only_pids { o.push("subset=pid") }
-        if !mount_at("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, join(o, ",")) { return stop_with(226, "can't have its own /proc", 1) }
+        let r_ = mount_at("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, join(o, ",")); if r_ != 0 { return shut_out(if l.proc_.len() > 0 { "ProtectProc=" } else { "ProcSubset=" }, "can't have its own /proc", r_) }
     }
-    if l.net && !mount_at("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "") { return stop_with(226, "can't have its own /sys", 1) }
-    if l.net || l.cgroups == "private" || l.cgroups == "strict" { if !mount_at("cgroup2", "/sys/fs/cgroup", "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, "") { return stop_with(226, "can't have its own control groups", 1) } }
-    if l.ipc { let _ = mount_at("mqueue", "/dev/mqueue", "mqueue", MS_NOSUID | MS_NODEV | MS_NOEXEC, "") }
+    if l.net { let r_ = mount_at("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, ""); if r_ != 0 { return shut_out("PrivateNetwork=", "can't have its own /sys", r_) } }
+    if l.net || l.cgroups == "private" || l.cgroups == "strict" {
+        // Not right over the other one: the kernel refuses the same file system twice at one place.
+        let d = "${s.run}/groups"
+        let _ = mkdir(d, 448)
+        let r_ = mount_at("cgroup2", d, "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, "")
+        if r_ == 0 { r_ = bound(d, "/sys/fs/cgroup", MS_MOVE) }
+        if r_ != 0 { return shut_out(if l.net { "PrivateNetwork=" } else { "ProtectControlGroups=" }, "can't have its own control groups", r_) }
+    }
+    // Without this one the queues of everybody else would still be there to see.
+    let queues = if l.ipc { mounted("/dev/mqueue") } else { 0 }
+    if queues < 0 { return shut_out("PrivateIPC=", "can't tell whether /dev/mqueue is there", 0 - queues) }
+    if queues == 1 { let r_ = mount_at("mqueue", "/dev/mqueue", "mqueue", MS_NOSUID | MS_NODEV | MS_NOEXEC, ""); if r_ != 0 { return shut_out("PrivateIPC=", "can't have its own /dev/mqueue", r_) } }
     if l.devices { let d = own_devices(s.run); if d != 0 { return d } }
 
     for t in l.temp {
@@ -93,7 +137,7 @@ fn rooms_for(u: Unit, s: Start, who: User, gid: u32) -> i32 needs { Sys, std.os.
         let opts = if c < t.len() { t[c + 1..].clone() } else { "" }
         let ro = has(opts.split(","), "ro")
         let rest = join(opts.split(",").filter { x => x != "ro" && x != "rw" && x.len() > 0 }, ",")
-        if !put_tmpfs(path, if rest.len() > 0 { "mode=0755,$rest" } else { "mode=0755" }, MS_NODEV | (if ro { MS_RDONLY } else { 0 })) { return stop_with(226, "can't put an empty folder on $path", 1) }
+        let r_ = put_tmpfs(path, if rest.len() > 0 { "mode=0755,$rest" } else { "mode=0755" }, MS_NODEV | (if ro { MS_RDONLY } else { 0 })); if r_ != 0 { return shut_out("TemporaryFileSystem=", "can't put an empty folder on $path", r_) }
     }
     for list in [(l.binds.clone(), false), (l.binds_ro.clone(), true)] {
         for b in list.0 {
@@ -102,17 +146,17 @@ fn rooms_for(u: Unit, s: Start, who: User, gid: u32) -> i32 needs { Sys, std.os.
             let from = p[0].clone()
             let to = if p.len() > 1 && p[1].len() > 0 { p[1].clone() } else { from.clone() }
             let i = info(from)
-            if i is .None { if o.may { continue }; return stop_with(226, "there is no $from to show", 2) }
+            if i is .None { if o.may { continue }; return shut_out(if list.1 { "BindReadOnlyPaths=" } else { "BindPaths=" }, "there is no $from", 2) }
             if info(to) is .None { if i is .Some(x) && x.is_dir() { let _ = mkdirs(to, 493) } else { let _ = mkdirs(dir_of(to), 493); close(open(to, O_WRONLY | O_CREAT, 420)) } }
             let deep = !(p.len() > 2 && p[2] == "norbind")
-            if !bind(from, to, MS_BIND | (if deep { MS_REC } else { 0 })) { return stop_with(226, "can't show $from at $to", 1) }
-            if list.1 && !attribute(to, 1, 0) { return stop_with(226, "can't make $to read-only", 1) }
+            let r_ = bound(from, to, MS_BIND | (if deep { MS_REC } else { 0 })); if r_ != 0 { return shut_out(if list.1 { "BindReadOnlyPaths=" } else { "BindPaths=" }, "can't show $from at $to", r_) }
+            if list.1 { let r2 = attribute(to, 1, 0); if r2 != 0 { return shut_out("BindReadOnlyPaths=", "can't make $to read-only", r2) } }
         }
     }
 
     // What stays writable gets a mount of its own first, so that the read-only bit can skip it.
     let open_: Vec<str> = []
-    for p in u.read_write { let o = optional(p); if exists(o.path) { open_.push(o.path.clone()) } else if !o.may && !has_folder(u, o.path) { return stop_with(226, "ReadWritePaths= names ${o.path}, which is missing", 2) } }
+    for p in u.read_write { let o = optional(p); let t = there(o.path); if t < 0 { return shut_out("ReadWritePaths=", "can't look at ${o.path}", 0 - t) }; if t == 1 { open_.push(o.path.clone()) } else if !o.may && !has_folder(u, o.path) { return shut_out("ReadWritePaths=", "${o.path} is missing", 2) } }
     for d in u.folders { if d.kind != "Configuration" { open_.push(folder_path(u, d)) } }
     let shut: Vec<str> = []
     match u.protect_system { "strict" => shut.push("/"), "full" => { shut.push("/usr"); shut.push("/boot"); shut.push("/efi"); shut.push("/etc") }, "yes" => { shut.push("/usr"); shut.push("/boot"); shut.push("/efi") }, _ => () }
@@ -132,30 +176,52 @@ fn rooms_for(u: Unit, s: Start, who: User, gid: u32) -> i32 needs { Sys, std.os.
     if strict_ && u.private_tmp { open_.push("/tmp"); open_.push("/var/tmp") }
     for p in l.temp { open_.push(p[0..at_byte(p, ':')].clone()) }
     for p in l.binds { let o = optional(p); let q = o.path.split(":"); let at_ = if q.len() > 1 && q[1].len() > 0 { q[1].clone() } else { q[0].clone() }; open_.push(at_) }
-    for p in open_ { if !exists(p) { continue }; if !bind(p, p, MS_BIND | MS_REC) { return stop_with(226, "can't keep $p writable", 1) } }
+    for p in open_ { let t = there(p); if t < 0 { return shut_out(if u.dynamic_user { "DynamicUser=" } else { "ReadWritePaths=" }, "can't look at $p", 0 - t) }; if t == 0 { continue }; let r_ = bound(p, p, MS_BIND | MS_REC); if r_ != 0 { return shut_out("ReadWritePaths=", "can't keep $p writable", r_) } }
     for p in shut.clone() {
-        if !exists(p) { continue }
-        if p != "/" && !is_mount(p) && !bind(p, p, MS_BIND | MS_REC) { return stop_with(226, "can't make $p read-only", 1) }
-        if !attribute(p, 1, 0) { return stop_with(226, "can't make $p read-only", 1) }
+        let t = there(p)
+        if t < 0 { return shut_out(asked_by(u, p), "can't look at $p", 0 - t) }
+        if t == 0 { continue }
+        let own = if p == "/" { 1 } else { mounted(p) }
+        let r_: i32 = if own == 0 { bound(p, p, MS_BIND | MS_REC) } else if own < 0 { 0 - own } else { 0 }
+        if r_ == 0 { r_ = attribute(p, 1, 0) }
+        if r_ != 0 { return shut_out(asked_by(u, p), "can't make $p read-only", r_) }
         // The kernel's own folders stay as they were, unless another setting speaks of them.
-        if p == "/" { for q in ["/dev", "/proc", "/sys"] { let _ = attribute(q, 0, 1) } }
+        if p == "/" { for q in ["/dev", "/proc", "/sys"] { let m = mounted(q); if m != 0 { let r2 = if m < 0 { 0 - m } else { attribute(q, 0, 1) }; if r2 != 0 { return shut_out("ProtectSystem=", "can't keep $q as it was", r2) } } } }
     }
     // A group folder below a read-only /sys has a setting of its own.
-    if l.tunables && l.cgroups.len() == 0 && !u.locks.net { let _ = attribute("/sys/fs/cgroup", 0, 1) }
-    for p in open_ { if exists(p) && !attribute(p, 0, 1) { return stop_with(226, "can't keep $p writable", 1) } }
+    if l.tunables && l.cgroups.len() == 0 && !u.locks.net { let m = mounted("/sys/fs/cgroup"); let r2 = if m == 1 { attribute("/sys/fs/cgroup", 0, 1) } else { 0 - m }; if r2 != 0 { return shut_out("ProtectKernelTunables=", "can't keep /sys/fs/cgroup as it was", r2) } }
+    for p in open_ { let t = there(p); if t < 0 { return shut_out("ReadWritePaths=", "can't look at $p", 0 - t) }; if t == 1 { let r_ = attribute(p, 0, 1); if r_ != 0 { return shut_out("ReadWritePaths=", "can't keep $p writable", r_) } } }
+    let only: Vec<str> = []
     for p in u.read_only {
         let o = optional(p)
-        if !exists(o.path) { if o.may { continue }; return stop_with(226, "ReadOnlyPaths= names ${o.path}, which is missing", 2) }
-        if o.path != "/" && !bind(o.path, o.path, MS_BIND | MS_REC) || !attribute(o.path, 1, 0) { return stop_with(226, "can't make ${o.path} read-only", 1) }
+        // That is done, and with its exceptions.
+        if o.path == "/" && strict_ { continue }
+        let t = there(o.path)
+        if t < 1 { if t == 0 && o.may { continue }; return shut_out("ReadOnlyPaths=", if t == 0 { "${o.path} is missing" } else { "can't look at ${o.path}" }, if t == 0 { 2 } else { 0 - t }) }
+        let r_ = if o.path != "/" { bound(o.path, o.path, MS_BIND | MS_REC) } else { 0 }
+        if r_ == 0 { r_ = attribute(o.path, 1, 0) }
+        if r_ != 0 { return shut_out("ReadOnlyPaths=", "can't make ${o.path} read-only", r_) }
+        only.push(o.path.clone())
+    }
+    // Of two paths, one in the other, the inner one has the last word.
+    let inner: Vec<(str, bool)> = []
+    for p in only { inner.push((p.clone(), true)) }
+    for p in open_ { let under = only.any { o => within(p, o) }; if under && there(p) == 1 { inner.push((p.clone(), false)) } }
+    if inner.len() > only.len() {
+        inner.sort_by { a, b => a.0.len().cmp(b.0.len()) }
+        for p in inner { let r_ = if p.1 { attribute(p.0, 1, 0) } else { attribute(p.0, 0, 1) }; if r_ != 0 { return shut_out(if p.1 { "ReadOnlyPaths=" } else { "ReadWritePaths=" }, "can't make ${p.0} ${if p.1 { "read-only" } else { "writable" }}", r_) } }
     }
     if l.no_exec.len() > 0 {
-        for p in l.exec { let o = optional(p); if exists(o.path) { let _ = bind(o.path, o.path, MS_BIND | MS_REC) } }
+        for p in l.exec { let o = optional(p); if exists(o.path) { let _ = bound(o.path, o.path, MS_BIND | MS_REC) } }
         for p in l.no_exec {
             let o = optional(p)
-            if !exists(o.path) { if o.may { continue }; return stop_with(226, "NoExecPaths= names ${o.path}, which is missing", 2) }
-            if o.path != "/" && !bind(o.path, o.path, MS_BIND | MS_REC) || !attribute(o.path, 8, 0) { return stop_with(226, "can't forbid programs in ${o.path}", 1) }
+            let t = there(o.path)
+            if t < 1 { if t == 0 && o.may { continue }; return shut_out("NoExecPaths=", if t == 0 { "${o.path} is missing" } else { "can't look at ${o.path}" }, if t == 0 { 2 } else { 0 - t }) }
+            let r_ = if o.path != "/" { bound(o.path, o.path, MS_BIND | MS_REC) } else { 0 }
+            if r_ == 0 { r_ = attribute(o.path, 8, 0) }
+            if r_ != 0 { return shut_out("NoExecPaths=", "can't forbid programs in ${o.path}", r_) }
         }
-        for p in l.exec { let o = optional(p); if exists(o.path) && !attribute(o.path, 0, 8) { return stop_with(226, "can't allow programs in ${o.path}", 1) } }
+        for p in l.exec { let o = optional(p); if exists(o.path) { let r_ = attribute(o.path, 0, 8); if r_ != 0 { return shut_out("ExecPaths=", "can't allow programs in ${o.path}", r_) } } }
     }
 
     if u.dynamic_user {
@@ -165,10 +231,12 @@ fn rooms_for(u: Unit, s: Start, who: User, gid: u32) -> i32 needs { Sys, std.os.
             let top = "${folder_base(kind)}/private"
             for d in u.folders { if d.kind == kind { let p = "$top/${d.name}"; mine.push((p.clone(), open(p, 0x200000, 0))) } }
             if mine.len() == 0 { continue }
-            if !put_tmpfs(top, "mode=0755", MS_NOSUID | MS_NODEV | MS_NOEXEC) { return stop_with(226, "can't hide $top", 1) }
+            let r_ = put_tmpfs(top, "mode=0755", MS_NOSUID | MS_NODEV | MS_NOEXEC); if r_ != 0 { return shut_out("DynamicUser=", "can't hide $top", r_) }
             for m in mine {
                 let _ = mkdirs(m.0, 493)
-                if m.1 < 0 || !bind("/proc/self/fd/${m.1}", m.0, MS_BIND | MS_REC) || !attribute(m.0, 0, 1) { return stop_with(226, "can't show ${m.0}", 1) }
+                let r2 = if m.1 < 0 { 0 - m.1 } else { bound("/proc/self/fd/${m.1}", m.0, MS_BIND | MS_REC) }
+                if r2 == 0 { r2 = attribute(m.0, 0, 1) }
+                if r2 != 0 { return shut_out("DynamicUser=", "can't show ${m.0}", r2) }
                 close(m.1)
             }
         }
@@ -179,57 +247,68 @@ fn rooms_for(u: Unit, s: Start, who: User, gid: u32) -> i32 needs { Sys, std.os.
         let o = optional(p)
         let q = o.path.clone()
         let .Some(i) = info(q) else {
+            let t = there(q)
+            if t != 0 { return shut_out(asked_by(u, q), "can't look at $q", if t < 0 { 0 - t } else { 1 }) }
             if o.may || q.starts_with("/proc/") || q.starts_with("/dev/") || q == "/usr/lib/modules" { continue }
-            return stop_with(226, "InaccessiblePaths= names $q, which is missing", 2)
+            return shut_out("InaccessiblePaths=", "$q is missing", 2)
         }
-        let ok = if i.is_dir() { put_tmpfs(q, "mode=000,size=4k", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY) } else {
+        let r_ = if i.is_dir() { put_tmpfs(q, "mode=000,size=4k", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY) } else {
             // An empty file that nobody may read. In place of a device it is a device that can't be
             // opened, not even by root.
             let node = i.mode & 0xf000 == 0x2000 || i.mode & 0xf000 == 0x6000 || q.starts_with("/proc/")
             let shut_ = if node { "${s.run}/shut-device" } else { "${s.run}/shut" }
-            if link_info(shut_) is .None { if node { make_node(shut_, 0) } else { close(open(shut_, O_WRONLY | O_CREAT, 0)) }; let _ = Sys.c_chmod(cstr(shut_).view_of(), 0) }
-            bind(shut_, q, MS_BIND) && attribute(q, 1 | 4 | 8, 0)
+            if link_info(shut_) is .None { if node { let _ = make_node(shut_, 0) } else { close(open(shut_, O_WRONLY | O_CREAT, 0)) }; let _ = Sys.c_chmod(cstr(shut_).view_of(), 0) }
+            let r2 = bound(shut_, q, MS_BIND)
+            if r2 == 0 { attribute(q, 1 | 4 | 8, 0) } else { r2 }
         }
-        if !ok { return stop_with(226, "can't hide $q", 1) }
+        if r_ != 0 { return shut_out(asked_by(u, q), "can't hide $q", r_) }
     }
     let _ = gid
     let _ = who
     0
 }
 
+priv fn within(p: str, top: str) -> bool { p != top && (top == "/" || p.starts_with("$top/")) }
+
 /// A /dev that holds only what every program may use.
 priv fn own_devices(run: str) -> i32 needs { Sys, std.os.Libc } {
     let d = "$run/dev"
     let _ = mkdir(d, 448)
-    if !mount_at("tmpfs", d, "tmpfs", MS_NOSUID | MS_NOEXEC, "mode=0755,size=64k,nr_inodes=64") { return stop_with(226, "can't have its own /dev", 1) }
+    let r_ = mount_at("tmpfs", d, "tmpfs", MS_NOSUID | MS_NOEXEC, "mode=0755,size=64k,nr_inodes=64"); if r_ != 0 { return shut_out("PrivateDevices=", "can't have its own /dev", r_) }
     let old = Sys.c_umask(0)
-    for n in [("null", 3u64), ("zero", 5), ("full", 7), ("random", 8), ("urandom", 9)] { make_node("$d/${n.0}", 1 << 8 | n.1) }
-    make_node("$d/tty", 5 << 8)
-    for n in ["pts", "shm", "mqueue", "hugepages"] { let _ = mkdir("$d/$n", 493); if exists("/dev/$n") { let _ = bind("/dev/$n", "$d/$n", MS_BIND | MS_REC) } }
+    for n in [("null", 3u64), ("zero", 5), ("full", 7), ("random", 8), ("urandom", 9)] { let r_ = make_node("$d/${n.0}", 1 << 8 | n.1); if r_ != 0 { return shut_out("PrivateDevices=", "can't make its own /dev/${n.0}", r_) } }
+    for n in [("tty", 5u64 << 8), ("ptmx", 5 << 8 | 2)] { let r_ = make_node("$d/${n.0}", n.1); if r_ != 0 { return shut_out("PrivateDevices=", "can't make its own /dev/${n.0}", r_) } }
+    for n in ["pts", "shm", "mqueue", "hugepages"] {
+        let _ = mkdir("$d/$n", 493)
+        let t = there("/dev/$n")
+        let r_ = if t == 1 { bound("/dev/$n", "$d/$n", MS_BIND | MS_REC) } else { 0 - t }
+        if r_ != 0 { return shut_out("PrivateDevices=", "can't show /dev/$n in its own /dev", r_) }
+    }
     let _ = Sys.c_umask(old)
-    make_node("$d/ptmx", 5 << 8 | 2)
     for n in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2"), ("log", "/run/systemd/journal/dev-log")] { let _ = symlink(n.1, "$d/${n.0}") }
-    if info("$d/null") is .None { return stop_with(226, "can't have its own /dev", 1) }
     // Only the folder itself becomes read-only, not the terminals and shared memory in it.
-    let _ = try Sys.c_mount(b"none\0", cstr(d).view_of(), b"\0", 32 | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NOEXEC, b"\0")
-    if !bind(d, "/dev", MS_MOVE) { return stop_with(226, "can't have its own /dev", 1) }
+    let shut = mount_at("none", d, "", 32 | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NOEXEC, "")
+    if shut != 0 { return shut_out("PrivateDevices=", "can't make its own /dev read-only", shut) }
+    let r_ = bound(d, "/dev", MS_MOVE); if r_ != 0 { return shut_out("PrivateDevices=", "can't have its own /dev", r_) }
     0
 }
 
-priv fn make_node(path: str, dev: u64) needs { Sys, std.os.Libc } {
+priv fn make_node(path: str, dev: u64) -> i32 needs { Sys, std.os.Libc } {
     let b = cstr(path)
     let len = b.len()
     let at = Sys.c_addr(mut b.slice_mut(0, len), b"\0", 0)
     // A character device that everybody may read and write.
-    let _ = try Sys.c_syscall(133, at, 0x21b6, dev, 0, 0)
-    if b.byte(0).black_box() == 0 { return }
+    let r: i32 = try { Sys.c_syscall(133, at, 0x21b6, dev, 0, 0)?.to_i32() } catch { std.os.Errno { code } => code }
+    if b.byte(0).black_box() == 0 { 22 } else { r }
 }
 
-priv fn mount_at(from: str, to: str, fs: str, flags: u64, options: str) -> bool needs { Sys, std.os.Libc } {
-    try { Sys.c_mount(cstr(from).view_of(), cstr(to).view_of(), cstr(fs).view_of(), flags, cstr(options).view_of())? == 0 } catch { std.os.Errno { .. } => false }
+/// These four answer 0, or the kernel's error.
+priv fn mount_at(from: str, to: str, fs: str, flags: u64, options: str) -> i32 needs { Sys, std.os.Libc } {
+    try { Sys.c_mount(cstr(from).view_of(), cstr(to).view_of(), cstr(fs).view_of(), flags, cstr(options).view_of())? } catch { std.os.Errno { code } => code }
 }
+priv fn bound(from: str, to: str, flags: u64) -> i32 needs { Sys, std.os.Libc } { mount_at(from, to, "none", flags, "") }
 
-priv fn put_tmpfs(at: str, options: str, flags: u64) -> bool needs { Sys, std.os.Libc } { mount_at("tmpfs", at, "tmpfs", flags, options) }
+priv fn put_tmpfs(at: str, options: str, flags: u64) -> i32 needs { Sys, std.os.Libc } { mount_at("tmpfs", at, "tmpfs", flags, options) }
 
 /// The same for every start on one boot under one manager. `key` is both of them.
 pub fn private_folder(top: str, name: str, key: str) -> str {
@@ -258,22 +337,26 @@ pub fn bind(from: str, to: str, flags: u64) -> bool needs { Sys, std.os.Libc } {
 }
 
 /// Sets and clears bits of everything mounted at `path` and below: 1 read-only, 8 no programs.
-priv fn attribute(path: str, on: u64, off: u64) -> bool needs { Sys, std.os.Libc } {
+priv fn attribute(path: str, on: u64, off: u64) -> i32 needs { Sys, std.os.Libc } {
     let p = cstr(path)
     let len = p.len()
     let at = Sys.c_addr(mut p.slice_mut(0, len), b"\0", 0)
     let attr: [u64; 4] = [on, off, 0, 0]
     let a = Sys.c_addr64(mut attr, b"\0", 0)
-    let ok = try { Sys.c_syscall(442, 0xffff_ff9c, at, 0x8000, a, 32)? == 0 } catch { std.os.Errno { .. } => false }
-    ok && p.byte(0).black_box() != 0 && attr[3].black_box() == 0
+    let code: i32 = try { Sys.c_syscall(442, 0xffff_ff9c, at, 0x8000, a, 32)?.to_i32() } catch { std.os.Errno { code } => code }
+    if p.byte(0).black_box() == 0 || attr[3].black_box() != 0 { 22 } else { code }
 }
 
 /// Users of its own: root and the service's user stay themselves, and everybody else is nobody. A
-/// helper outside writes that down, because only somebody outside may.
-fn users_for(u: Unit, uid: u32, gid: u32) -> i32 needs { Sys, std.os.Libc } {
-    if u.locks.users.len() == 0 { return 0 }
+/// helper outside writes that down, because only somebody outside may. It begins before the files change, as /proc can
+/// be read-only or hidden afterwards.
+@derive(Copy)
+struct Helper { pid: i32, tell: i32 }
+
+fn users_helper(u: Unit, uid: u32, gid: u32, far: i64) -> Helper needs { Sys, std.os.Libc } {
+    if u.locks.users.len() == 0 { return Helper { pid: 0, tell: -1 } }
     let there: [i32; 2] = [-1, -1]
-    if Sys.c_pipe2(mut there, O_CLOEXEC) != 0 { return stop_with(217, "can't have users of its own", 1) }
+    if Sys.c_pipe2(mut there, O_CLOEXEC) != 0 { return Helper { pid: -1, tell: -1 } }
     let me = Sys.c_getpid()
     let pid: i64 = new_process(0, 17, -1)
     if pid == 0 {
@@ -283,12 +366,22 @@ fn users_for(u: Unit, uid: u32, gid: u32) -> i32 needs { Sys, std.os.Libc } {
         Sys.c_exit(write_maps(me, u.locks.users == "identity", uid, gid))
     }
     close(there[0])
-    let r = apart(NEW_USERS)
-    if r == 0 { let _ = write(there[1], b"x") }
+    // Out of the way of the sockets that the program gets.
+    let tell = Sys.c_fcntl(there[1], 1030, far)
     close(there[1])
+    Helper { pid: pid.to_i32(), tell }
+}
+
+fn users_for(u: Unit, h: Helper) -> i32 needs { Sys, std.os.Libc } {
+    if u.locks.users.len() == 0 { return 0 }
+    if h.pid <= 0 || h.tell < 0 { return not_kept(217, "PrivateUsers=", "can't have users of its own", 1) }
+    let r = apart(NEW_USERS)
+    if r == 0 { let _ = write(h.tell, b"x") }
+    close(h.tell)
     let st: i32 = 0
-    let _ = Sys.c_waitpid(pid.to_i32(), mut st, 0)
-    if pid < 0 || r != 0 || st != 0 { return stop_with(217, "can't have users of its own", r) }
+    // Before the helper is done the program would run as nobody, or as more than it may.
+    let done = Sys.c_waitpid(h.pid, mut st, 0)
+    if r != 0 || done != h.pid || st != 0 { return not_kept(217, "PrivateUsers=", "can't have users of its own", if r != 0 { r } else { 1 }) }
     0
 }
 

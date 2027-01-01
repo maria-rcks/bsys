@@ -51,10 +51,14 @@ priv fn glob_exists(p: str) -> bool needs { Sys, std.os.Libc } {
     false
 }
 
-pub fn is_mount(path: str) -> bool needs { Sys, std.os.Libc } {
+pub fn is_mount(path: str) -> bool needs { Sys, std.os.Libc } { mounted(path) == 1 }
+
+/// 1 yes, 0 no, and -5 when the kernel doesn't tell.
+pub fn mounted(path: str) -> i32 needs { Sys, std.os.Libc } {
     let p = if path.len() > 1 { before(path, "/") ?? path } else { path.clone() }
-    for l in (read_text("/proc/self/mountinfo") ?? "").split("\n") { let f = fields(l); if f.len() > 4 && f[4].replace("\\040", " ") == p { return true } }
-    false
+    let .Some(all) = read_text("/proc/self/mountinfo") else { return -5 }
+    for l in all.split("\n") { let f = fields(l); if f.len() > 4 && f[4].replace("\\040", " ") == p { return 1 } }
+    0
 }
 
 pub fn on_command_line(v: str) -> bool needs { Sys, std.os.Libc } {

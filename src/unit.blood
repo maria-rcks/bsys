@@ -736,7 +736,11 @@ priv fn program_setting(mut u: Unit, key: str, v: str, n: str, f: Facts) -> bool
         "TTYPath" => u.tty = expand(v, n, fr, f)
         "SyslogIdentifier" => u.ident = expand(v, n, fr, f)
         "NoNewPrivileges" => strict(mut u.no_new_rights, mut u.unsafe_, key, v)
-        "CapabilityBoundingSet" => u.caps_bound = .Some(caps(v, u.caps_bound ?? 0, u.caps_bound is .None))
+        "CapabilityBoundingSet" => {
+            // A right that shall go and that nobody here knows can't be taken away.
+            if v.starts_with("~") { for w in fields(v[1..].clone()) { if cap_bit(w) == 0 { u.unsafe_.push("$key=~$w") } } }
+            u.caps_bound = .Some(caps(v, u.caps_bound ?? 0, u.caps_bound is .None))
+        }
         "AmbientCapabilities" => u.caps_ambient = caps(v, u.caps_ambient, false)
         "PrivateTmp" => { u.locks.tmp_apart = v == "disconnected"; if !u.locks.tmp_apart { strict(mut u.private_tmp, mut u.unsafe_, key, v) } else { u.private_tmp = true } }
         "ProtectSystem" => { if v.len() > 0 && yes_no(v) is .None && v != "strict" && v != "full" { u.unsafe_.push("$key=$v") }; u.protect_system = if v == "strict" || v == "full" { v.clone() } else if yes_no(v) ?? false { "yes" } else { "" } }
@@ -959,6 +963,12 @@ priv fn finish(mut u: Unit, f: Facts) {
         // An ordinary user can't give a service a view of its own.
         let l: view Locks = u.locks
         if u.private_tmp || u.protect_system.len() > 0 || u.protect_home.len() > 0 || u.read_only.len() > 0 || u.hidden.len() > 0 || u.dynamic_user || l.devices || l.tunables || l.cgroups.len() > 0 || l.proc_.len() > 0 || l.net || l.ipc || l.users.len() > 0 || l.allow.len() > 0 || l.ip_deny.len() > 0 || l.policy.len() > 0 || l.modules || l.kernel_log { u.unsafe_.push("settings that only the system's manager can apply") }
+        // An ordinary user has no rights to give away. What is left is what other programs could give, and that the promise
+        // of no new rights rules out.
+        if (u.caps_bound ?? ALL_CAPS) != ALL_CAPS && gone == 0 && !u.no_new_rights { u.unsafe_.push("CapabilityBoundingSet= without NoNewPrivileges=yes, for a user's service") }
+        if u.caps_ambient != 0 { u.unsafe_.push("AmbientCapabilities=, for a user's service") }
+        if l.secure_bits != 0 { u.unsafe_.push("SecureBits=, for a user's service") }
+        if u.groups.len() > 0 { u.unsafe_.push("SupplementaryGroups=, for a user's service") }
     }
     let odd_: Vec<str> = []
     u.filters = filters_of(u, mut odd_)

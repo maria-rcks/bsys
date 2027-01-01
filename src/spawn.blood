@@ -56,6 +56,27 @@ pub fn stop_with(status: i32, what: str, code: i32) -> i32 needs { Sys, std.os.L
     status
 }
 
+/// The same for a protection or a limit that the unit asks for: it holds, or the program doesn't start.
+pub fn not_kept(status: i32, setting: str, what: str, code_: i32) -> i32 needs { Sys, std.os.Libc } {
+    let code = if code_ < 0 { 0 - code_ } else { code_ }
+    complain("bsys: Not started, because $setting can't be put in place: $what (error $code${match code { 1 => ", not permitted", 2 => ", no such thing", 5 => ", input/output", 12 => ", no memory", 13 => ", no access", 16 => ", busy", 19 => ", no such device", 22 => ", not valid", 28 => ", no room", 38 => ", the kernel doesn't have it", 95 => ", not supported", _ => "" }})")
+    status
+}
+
+/// One call to the kernel: 0, or its error.
+priv fn asked_kernel(nr: i64, a: u64, b: u64, c: u64) -> i32 needs { Sys, std.os.Libc } { try { let _ = Sys.c_syscall(nr, a, b, c, 0, 0)?; 0 } catch { std.os.Errno { code } => code } }
+/// chmod(2) is 90 and chown(2) 92.
+fn on_path(nr: i64, path: str, a: u64, b: u64) -> i32 needs { Sys, std.os.Libc } {
+    let p = cstr(path)
+    let len = p.len()
+    let r = asked_kernel(nr, Sys.c_addr(mut p.slice_mut(0, len), b"\0", 0), a, b)
+    if p.byte(0).black_box() == 0 { 22 } else { r }
+}
+priv fn limit_name(what: i32) -> str { let all = ["CPU", "FSIZE", "DATA", "STACK", "CORE", "RSS", "NPROC", "NOFILE", "MEMLOCK", "AS", "LOCKS", "SIGPENDING", "MSGQUEUE", "NICE", "RTPRIO", "RTTIME"]; if what >= 0 && what < 16 { all[what.to_u64()] } else { "$what" } }
+priv fn told(op: u64, a: u64, b: u64) -> i32 needs { Sys, std.os.Libc } { asked_kernel(157, op, a, b) }
+/// What the kernel answers to a question of prctl(2), or its error as a negative number.
+priv fn prctl_says(op: u64, a: u64, b: u64) -> i32 needs { Sys, std.os.Libc } { try { Sys.c_syscall(157, op, a, b, 0, 0)?.to_i32() } catch { std.os.Errno { code } => 0 - code } }
+
 /// Runs in the new process. Answers only when something failed.
 priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = Sys.c_setsid()
@@ -63,6 +84,23 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
     // All others mean the usual since the manager began. This one it ignores for itself.
     if u.hear_sigpipe { let _ = Sys.c_signal(13, 0) }
     let _ = Sys.c_sigprocmask(2, none, 0)
+    // Until the program starts, what goes wrong has to be in the log, also when the unit sends its own errors elsewhere.
+    let talk = Talk { own: -1, log: -1 }
+    if s.fifo.len() > 0 {
+        let name = if u.ident.len() > 0 { u.ident.clone() } else { base_of(c.path) }
+        let line = "\0$name ${Sys.c_getpid()}${if u.stdout.ends_with("+console") || u.stderr.ends_with("+console") { "+" } else { "" }}\n"
+        let quick = open(s.fifo, O_RDWR | O_NONBLOCK, 0)
+        if quick >= 0 { let _ = write(quick, line) }
+        // This one waits when the log is full for a moment.
+        let slow = open(s.fifo, O_RDWR, 0)
+        let fd = if slow >= 0 { slow } else { quick }
+        if fd >= 0 {
+            talk.log = Sys.c_fcntl(fd, 1030, 3 + s.sockets.len().to_i64() + 16)
+            let _ = Sys.c_dup2(fd, 2)
+        }
+        close(quick)
+        close(slow)
+    }
     // Who it runs as. Read while the usual files are still in reach.
     let root = User { name: "root", uid: 0, gid: 0, home: "/root", shell: "/bin/sh" }
     let changes = u.user.len() > 0 && !c.full_rights && !c.keep_user
@@ -72,29 +110,28 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
 
     // Whoever may not log in anymore runs no services either. PAM says so for a login, and nobody asks
     // it here.
+    if u.pam.len() > 0 && Sys.c_getuid() == 0 && there("/etc/shadow") != 0 && read_text("/etc/shadow") is .None { return stop_with(224, "can't tell whether the account ${who.name} has expired", 5) }
     if u.pam.len() > 0 && has_expired(who.name) { return stop_with(224, "the account ${who.name} has expired", 0) }
 
     // Input and output. The log pipe is opened for reading too: then writing to it never fails,
     // not even while nobody reads.
     let err = open_outputs(u, s, who, gid)
     if err != 0 { return err }
-    if s.fifo.len() > 0 {
-        let name = if u.ident.len() > 0 { u.ident.clone() } else { base_of(c.path) }
-        let line = "\0$name ${Sys.c_getpid()}${if u.stdout.ends_with("+console") || u.stderr.ends_with("+console") { "+" } else { "" }}\n"
-        let fd = open(s.fifo, O_RDWR | O_NONBLOCK, 0)
-        if fd >= 0 { let _ = write(fd, line) }
-        close(fd)
+    if talk.log >= 0 && !goes_to_log(u, s, if u.stderr == "inherit" { u.stdout } else { u.stderr }) {
+        talk.own = Sys.c_fcntl(2, 1030, 3 + s.sockets.len().to_i64() + 16)
+        if talk.own >= 0 { let _ = Sys.c_dup2(talk.log, 2) }
     }
 
     for l in u.limits {
         let v: [u64; 2] = [l.soft, l.hard]
-        if Sys.c_setrlimit(l.what, v) != 0 {
-            // Without the right to raise it, the most this process may have.
-            let have: [u64; 2] = [0, 0]
-            let _ = Sys.c_getrlimit(l.what, mut have)
-            let low: [u64; 2] = [std.num.min(l.soft, have[1]), std.num.min(l.hard, have[1])]
-            let _ = Sys.c_setrlimit(l.what, low)
-        }
+        let at = Sys.c_addr64(mut v, b"\0", 0)
+        let why = asked_kernel(160, l.what.to_u64(), at, 0)
+        if why == 0 && v[0].black_box() == l.soft { continue }
+        // Without the right to raise it, the most this process may have. That is less than asked and never more.
+        let have: [u64; 2] = [0, 0]
+        let _ = Sys.c_getrlimit(l.what, mut have)
+        let low: [u64; 2] = [std.num.min(l.soft, have[1]), std.num.min(l.hard, have[1])]
+        if low[1] == l.hard && low[0] == l.soft || Sys.c_setrlimit(l.what, low) != 0 { return not_kept(205, "Limit${limit_name(l.what)}=", "the kernel refuses it", why) }
     }
     // A service that divides its share itself owns its group.
     if u.delegate && who.uid != 0 && s.group.len() > 0 {
@@ -117,8 +154,8 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
     }
     if u.pam.len() > 0 && exists("/run/user/${who.uid}") { put(mut vars, "XDG_RUNTIME_DIR=/run/user/${who.uid}") }
     for d in u.folders {
-        let made = make_folder(u, d, s, who, gid)
-        if made.len() == 0 { return stop_with(233, "can't make the folder ${d.name}", 0) }
+        let (made, why) = make_folder(u, d, s, who, gid)
+        if why != 0 { return not_kept(233, "${d.kind}Directory=", "can't make the folder ${d.name} with its mode and owner", why) }
         let key = "${upper(d.kind)}_DIRECTORY"
         let old = value_of(vars, key)
         put(mut vars, if old.len() > 0 { "$key=$old:$made" } else { "$key=$made" })
@@ -155,13 +192,25 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
     if s.creds.len() > 0 { put(mut vars, "CREDENTIALS_DIRECTORY=${s.creds}") }
     let odd = schedule_for(u)
     if odd != 0 { return odd }
+    let helper = Helper { pid: 0, tell: -1 }
     if !c.full_rights {
         // What the unit keeps in the kernel's ring of keys is its own, and nobody else's.
-        if u.locks.keyring != "inherit" && system { let _ = try Sys.c_syscall(250, 1, 0, 0, 0, 0) }
-        if u.locks.apparmor.len() > 0 && (read_text("/sys/module/apparmor/parameters/enabled") ?? "").starts_with("Y") {
-            let name = after(u.locks.apparmor, "-") ?? u.locks.apparmor
-            if poke("/proc/self/attr/exec", "exec $name") != 0 && !u.locks.apparmor.starts_with("-") { return stop_with(231, "there is no AppArmor profile $name", 0) }
+        // A user's own services get one only when they ask for it.
+        if u.locks.keyring != "inherit" && (system || u.locks.keyring.len() > 0) {
+            let r = asked_kernel(250, 1, 0, 0)
+            // Without the setting it is only what every service gets where the kernel can do it.
+            if r != 0 && u.locks.keyring.len() > 0 {
+                // A kernel without keys has none that could be seen. systemd goes on there as well.
+                if r == 38 { complain("bsys: KeyringMode= has no effect, because the kernel has no keys") } else { return not_kept(237, "KeyringMode=", "can't have a ring of keys of its own", r) }
+            }
         }
+        if u.locks.apparmor.len() > 0 {
+            let on = (read_text("/sys/module/apparmor/parameters/enabled") ?? "").starts_with("Y")
+            if !on && !u.locks.apparmor.starts_with("-") { return not_kept(231, "AppArmorProfile=", "the kernel has no AppArmor, or it is off", 38) }
+            let name = after(u.locks.apparmor, "-") ?? u.locks.apparmor
+            if on && poke("/proc/self/attr/exec", "exec $name") != 0 && !u.locks.apparmor.starts_with("-") { return not_kept(231, "AppArmorProfile=", "there is no profile $name", 2) }
+        }
+        helper = users_helper(u, who.uid, gid, 3 + s.sockets.len().to_i64() + 16)
         let odd2 = spaces_for(u)
         if odd2 != 0 { return odd2 }
         let odd3 = rooms_for(u, s, who, gid)
@@ -169,20 +218,25 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
     }
     if u.root_dir.len() > 0 && u.root_dir != "/" {
         let code: i32 = try { Sys.c_chroot(cstr(u.root_dir).view_of())? } catch { std.os.Errno { code } => code }
-        if code != 0 { return stop_with(210, "can't enter ${u.root_dir}", code) }
+        if code != 0 { return not_kept(210, "RootDirectory=", "can't enter ${u.root_dir}", code) }
     }
 
     let _ = Sys.c_umask(u.umask)
+    if Sys.c_umask(u.umask) != u.umask { return not_kept(226, "UMask=", "the kernel doesn't keep it", 38) }
     if s.sockets.len() > 0 || s.link >= 0 { hand_over(s, mut vars) }
 
     if !c.full_rights {
-        let odd4 = users_for(u, who.uid, gid)
+        let odd4 = users_for(u, helper)
         if odd4 != 0 { return odd4 }
         let code = change_rights(u, who, gid, changes)
         if code != 0 { return code }
         // Filters need the rights of root, which stay until the program starts, or this promise.
         let filtered = u.filters.len() > 0 && !system
-        if (u.no_new_rights || filtered) && Sys.c_prctl(38, 1, 0, 0, 0) != 0 { return stop_with(227, "can't give up new rights", 1) }
+        if u.no_new_rights || filtered {
+            let r = told(38, 1, 0)
+            if r == 0 && prctl_says(39, 0, 0) != 1 { r = 38 }
+            if r != 0 { return not_kept(227, "NoNewPrivileges=", "can't give up new rights", r) }
+        }
     }
 
     let dir = if u.work_dir == "~" { who.home.clone() } else if u.work_dir.len() > 0 { u.work_dir.clone() } else { if system { "/" } else { env("HOME") ?? "/" } }
@@ -198,6 +252,7 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
         if r != NOT_HERE { return stop_with(32, "can't mount ${u.what} on ${u.where_}", r) }
     }
     if bare && u.kind == .Service && !changes && u.env.len() + u.env_files.len() == 0 && is_own_program(c.path) {
+        talk.hand_over()
         // The manager's files are not for this one.
         let _ = try Sys.c_syscall(436, 3, 0xffff_ffff, 0, 0, 0)
         let name = cstr(base_of(c.path))
@@ -209,7 +264,8 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
     let words = if c.raw_env { c.args.clone() } else { fill_vars(c.args, vars) }
     let args = CWords.new(words)
     let envs = CWords.new(vars)
-    if !c.full_rights { for f in u.filters { let r = load_filter(f); if r != 0 { return stop_with(228, "the kernel refused a filter for system calls", r) } } }
+    talk.hand_over()
+    if !c.full_rights { for f in u.filters { let r = load_filter(f); if r != 0 { talk.take_back(); return not_kept(228, filter_settings(u), "the kernel refuses a filter for system calls", r) } } }
     let code: i32 = 2
     for p in programs(c.path, value_of(vars, "PATH")) {
         code = try { Sys.c_execve(cstr(p).view_of(), args.at.view_of(), envs.at.view_of())? } catch { std.os.Errno { code } => code }
@@ -218,6 +274,7 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
     if !args.alive() || !envs.alive() { return 203 }
     if s.report >= 0 { let _ = write(s.report, b"x") }
     if c.may_fail && code == 2 { return 0 }
+    talk.take_back()
     stop_with(203, "can't start ${c.path}", code)
 }
 
@@ -403,6 +460,21 @@ priv fn open_outputs(u: Unit, s: Start, who: User, gid: u32) -> i32 needs { Sys,
     0
 }
 
+/// The error output that the unit asked for, and the log, while they are two things.
+@derive(Copy)
+priv struct Talk { own: i32, log: i32 }
+priv fn Talk.hand_over(t: Talk) needs { Sys } { if t.own >= 0 { let _ = Sys.c_dup2(t.own, 2) } }
+priv fn Talk.take_back(t: Talk) needs { Sys } { if t.own >= 0 && t.log >= 0 { let _ = Sys.c_dup2(t.log, 2) } }
+
+priv fn goes_to_log(u: Unit, s: Start, how: str) -> bool {
+    match how {
+        "null" | "tty" | "kmsg" | "kmsg+console" => false
+        "socket" => s.link < 0
+        "inherit" => u.stdin == "null"
+        _ => !(how.starts_with("file:") || how.starts_with("append:") || how.starts_with("truncate:"))
+    }
+}
+
 priv fn one_output(u: Unit, s: Start, how: str, input: i32) -> i32 needs { Sys, std.os.Libc } {
     match how {
         "null" => return open("/dev/null", O_WRONLY, 0)
@@ -420,7 +492,7 @@ priv fn one_output(u: Unit, s: Start, how: str, input: i32) -> i32 needs { Sys, 
     open(s.fifo, O_RDWR, 0)
 }
 
-priv fn make_folder(u: Unit, d: Folder, s: Start, who: User, gid: u32) -> str needs { Sys, std.os.Libc } {
+priv fn make_folder(u: Unit, d: Folder, s: Start, who: User, gid: u32) -> (str, i32) needs { Sys, std.os.Libc } {
     let base: str = match d.kind { "Runtime" => s.facts_run.clone(), "State" => s.facts_state.clone(), "Cache" => s.facts_cache.clone(), "Logs" => s.facts_log.clone(), _ => s.facts_conf.clone() }
     let shown = "$base/${d.name}"
     let p = shown.clone()
@@ -428,20 +500,28 @@ priv fn make_folder(u: Unit, d: Folder, s: Start, who: User, gid: u32) -> str ne
     if hidden {
         // Behind a door of root's: files of a user that is gone must be out of everybody's reach.
         let door_ = "$base/private"
-        if mkdirs(door_, 448) != 0 || Sys.c_chmod(cstr(door_).view_of(), 448) != 0 { return "" }
+        let w = mkdirs(door_, 448)
+        if w == 0 { w = on_path(90, door_, 448, 0) }
+        if w != 0 { return ("", w) }
         p = "$door_/${d.name}"
         // From the time before the unit had a dynamic user.
         if link_info(shown) is .Some(i) && i.is_dir() && !exists(p) { let _ = mkdirs(dir_of(p), 493); let _ = try Sys.c_rename(cstr(shown).view_of(), cstr(p).view_of()) }
     }
-    if mkdirs(p, d.mode) != 0 { return "" }
+    let w = mkdirs(p, d.mode)
+    if w != 0 { return ("", w) }
     if hidden && link_info(shown) is .None { let _ = mkdirs(dir_of(shown), 493); let _ = symlink(if d.name.contains("/") { p.clone() } else { "private/${d.name}" }, shown) }
-    let _ = Sys.c_chmod(cstr(p).view_of(), d.mode)
+    // Its mode keeps others out, and its owner lets this one in.
+    w = on_path(90, p, d.mode.to_u64(), 0)
+    if w != 0 { return ("", w) }
     if Sys.c_getuid() == 0 && d.kind != "Configuration" {
         // A dynamic user can get another number than last time. Then everything in the folder follows.
         if hidden && info(p) is .Some(i) && i.uid != who.uid { give(p, who.uid, gid) }
-        let _ = Sys.c_chown(cstr(p).view_of(), who.uid, gid)
+        w = on_path(92, p, who.uid.to_u64(), gid.to_u64())
+        // A new owner takes some of the bits away.
+        if w == 0 && d.mode & 3072 != 0 { w = on_path(90, p, d.mode.to_u64(), 0) }
+        if w != 0 { return ("", w) }
     }
-    shown
+    (shown, 0)
 }
 
 /// Gives a folder and all in it to a user, without following links.
@@ -504,40 +584,70 @@ priv fn change_rights(u: Unit, who: User, gid: u32, changes: bool) -> i32 needs 
         for g in u.groups { let n = find_group(g) ?? return stop_with(216, "there is no group $g", 0); if !groups.contains(n) { groups.push(n) } }
         let code: i32 = try { Sys.c_setgroups(groups.len(), groups.view_of())? } catch { std.os.Errno { code } => code }
         if code == 0 { code = try { Sys.c_setresgid(gid, gid, gid)? } catch { std.os.Errno { code } => code } }
-        if code != 0 { return stop_with(216, "can't change the group", code) }
+        if code != 0 { return not_kept(216, if u.groups.len() > 0 { "SupplementaryGroups=" } else if u.group.len() > 0 { "Group=" } else { "User=" }, "can't change the groups", code) }
     }
+    // What the program may never have isn't passed on to it either.
+    let ambient = u.caps_ambient & (u.caps_bound ?? u.caps_ambient)
     if u.caps_bound is .Some(keep) {
-        for i in 0..41 {
+        let last: u64 = 64
+        for i in 0u64..41 {
             let one: u64 = 1
-            if keep & one << i == 0 { let _ = Sys.c_prctl(24, i, 0, 0, 0) }
+            if keep & one << i != 0 { continue }
+            let r = told(24, i, 0)
+            // A kernel that took the call may still not have done it.
+            if r == 0 && prctl_says(23, i, 0) == 1 { r = 38 }
+            if r == 0 { continue }
+            // One that an older kernel doesn't know can't be had there either.
+            if last == 64 { last = number((read_text("/proc/sys/kernel/cap_last_cap") ?? "").trim()) ?? 40 }
+            if r == 22 && i > last { continue }
+            return not_kept(218, "CapabilityBoundingSet=", "can't give up cap_${fields(CAPS)[i]}", r)
         }
     }
-    if !changes {
-        if u.locks.secure_bits != 0 && Sys.c_prctl(28, u.locks.secure_bits.to_u64(), 0, 0, 0) != 0 { return stop_with(218, "can't set SecureBits", 1) }
-        return 0
-    }
+    // While all rights are still there: no other user could set them.
+    let odd = secure_bits_of(u)
+    if odd != 0 || !changes { return odd }
     // Keeps the rights over the change of the user. Those not in `caps_ambient` go when the program starts.
     let _ = Sys.c_prctl(8, 1, 0, 0, 0)
     let code: i32 = try { Sys.c_setresuid(who.uid, who.uid, who.uid)? } catch { std.os.Errno { code } => code }
-    if code != 0 { return stop_with(217, "can't become ${who.name}", code) }
-    if who.uid != 0 && (u.caps_ambient != 0 || u.filters.len() > 0) {
+    if code != 0 { return not_kept(217, "User=", "can't become ${who.name}", code) }
+    if who.uid != 0 && (ambient != 0 || u.filters.len() > 0) {
         // Loading a filter takes this one, after everything else is given up.
-        let now_ = u.caps_ambient | (if u.filters.len() > 0 { cap_bit("cap_sys_admin") } else { 0 })
+        let now_ = ambient | (if u.filters.len() > 0 { cap_bit("cap_sys_admin") } else { 0 })
         let lo = (now_ & 0xffff_ffff).to_u32().to_u64()
         let hi = now_ >> 32
-        let keep_lo = u.caps_ambient & 0xffff_ffff
-        let keep_hi = u.caps_ambient >> 32
+        let keep_lo = ambient & 0xffff_ffff
+        let keep_hi = ambient >> 32
         // Version 3 of the header, then effective, permitted and inheritable, low half first.
         let head: [u64; 1] = [0x2008_0522]
         let data: [u64; 3] = [lo << 32 | lo, hi << 32 | keep_lo, keep_hi << 32 | hi]
         let h = Sys.c_addr64(mut head, b"\0", 0)
         let d = Sys.c_addr64(mut data, b"\0", 0)
         let code: i64 = try { Sys.c_syscall(126, h, d, 0, 0, 0)? } catch { std.os.Errno { code } => code.to_i64() }
-        if code != 0 || head[0].black_box() == 0 || data[0].black_box() == 1 { return stop_with(218, "can't keep AmbientCapabilities", code.to_i32()) }
-        if u.locks.secure_bits != 0 && Sys.c_prctl(28, u.locks.secure_bits.to_u64(), 0, 0, 0) != 0 { return stop_with(218, "can't set SecureBits", 1) }
-        for i in 0..41 { let one: u64 = 1; if u.caps_ambient & one << i != 0 { let _ = Sys.c_prctl(47, 2, i, 0, 0) } }
+        if code != 0 || head[0].black_box() == 0 || data[0].black_box() == 1 { return not_kept(218, if ambient != 0 { "AmbientCapabilities=" } else { filter_settings(u) }, "can't keep the rights that it takes", code.to_i32()) }
+        for i in 0u64..41 {
+            let one: u64 = 1
+            if ambient & one << i == 0 { continue }
+            let r = told(47, 2, i)
+            if r == 0 && prctl_says(47, 1, i) != 1 { r = 38 }
+            if r != 0 { return not_kept(218, "AmbientCapabilities=", "can't pass on cap_${fields(CAPS)[i]}", r) }
+        }
     }
     0
+}
+
+priv fn secure_bits_of(u: Unit) -> i32 needs { Sys, std.os.Libc } {
+    if u.locks.secure_bits == 0 { return 0 }
+    let r = told(28, u.locks.secure_bits.to_u64(), 0)
+    if r == 0 && prctl_says(27, 0, 0) != u.locks.secure_bits.to_i32() { r = 38 }
+    if r != 0 { not_kept(218, "SecureBits=", "the kernel refuses them", r) } else { 0 }
+}
+
+/// The settings that need a filter for system calls.
+priv fn filter_settings(u: Unit) -> str {
+    let l: view Locks = u.locks
+    let out: Vec<str> = []
+    for w in [("SystemCallFilter=", l.calls.len() > 0), ("SystemCallArchitectures=", l.archs.len() > 0), ("RestrictAddressFamilies=", l.families.len() > 0), ("RestrictNamespaces=", l.spaces.len() > 0), ("MemoryDenyWriteExecute=", l.no_wx), ("RestrictRealtime=", l.no_realtime), ("RestrictSUIDSGID=", l.no_suid), ("LockPersonality=", l.personality), ("ProtectClock=", l.clock), ("ProtectKernelModules=", l.modules), ("ProtectKernelLogs=", l.kernel_log), ("ProtectHostname=", l.hostname), ("PrivateDevices=", l.devices), ("SystemCallLog=", l.log_calls.len() > 0)] { if w.1 { out.push(w.0.clone()) } }
+    join(out, " ")
 }
 
 test "variables in words" {

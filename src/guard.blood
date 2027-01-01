@@ -25,6 +25,8 @@ priv fn devices_of(u: Unit) -> Option<Vec<Device>> needs { Sys, std.os.Libc } {
         for m in [0u32, 2] { out.push(Device { kind: 2, major: .Some(5), minor: .Some(m), may: 7 }) }
         out.push(Device { kind: 2, major: .Some(136), minor: .None, may: 7 })
     }
+    // Its own /dev is made in the group already. Making a node is not yet opening it.
+    if l.policy == "strict" && l.devices { for m in [(1u32, 3u32), (1, 5), (1, 7), (1, 8), (1, 9), (5, 0), (5, 2)] { out.push(Device { kind: 2, major: .Some(m.0), minor: .Some(m.1), may: 1 }) } }
     let known = (read_text("/proc/devices") ?? "").split("\n")
     for a in l.allow {
         let f = fields(a)
