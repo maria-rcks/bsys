@@ -27,6 +27,8 @@ pub fn network(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
         // The unit that waits for all devices only has to when `ifup` does the work.
         "pre" => { if why.len() > 0 { let _ = udev_settle_all(); }; 0 }
         "start" => {
+            // After a start that failed nobody stopped the one that goes on.
+            end_asker()
             if why.len() > 0 { say("The file has $why, so ifup does it.\n"); return give_to_ifup(["/usr/sbin/ifup", "-a", "--read-environment"]) }
             net_start(n)
         }
@@ -165,13 +167,39 @@ priv fn write_resolver(dns: Vec<str>, domain: str, search: str) needs { Sys, std
     if (read_text("/etc/resolv.conf") ?? "") != t { let _ = replace_file("/etc/resolv.conf", t, 420, false) }
 }
 
-priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
+/// Whether all cards that are in the machine have had their turn. `since` is when this began to hold.
+///
+/// Without /sys nothing looks at devices and nobody gives other names, so what is there is all there is. Else the part for
+/// devices has to be done. A second more is for drivers that find their card a moment later.
+priv fn all_seen(begun: u64, mut since: u64) -> bool needs { Sys, std.os.Libc } {
+    if !exists("/sys/kernel") || !exists("/sys/class/net") { return true }
+    // Where nothing looks at devices, five seconds tell.
+    let done = if exists("/run/udev/cold") { !exists("/run/udev/queue") } else { !exists("/run/udev") && mono() - begun > 5 * SEC }
+    if !done { since = 0; return false }
+    if since == 0 { since = mono() }
+    mono() - since > SEC
+}
+
+/// A line that the log keeps as a warning.
+priv fn warn(text: str) needs { Sys, std.os.Libc, std.sys.Env } { complain("${if env("INVOCATION_ID") is .Some(_) { "<4>" } else { "" }}$text") }
+
+/// `ens3` is asked for and the card is called `eth0`: both names belong in the log, and early.
+priv fn say_missing(left: Vec<str>) needs { Sys, std.os.Libc, std.sys.Env } {
+    let there = cards()
+    let have = if there.len() == 0 { "There is no card at all." } else if there.len() == 1 { "The only card is called ${there[0]}." } else { "The cards are called ${join(there, ", ")}." }
+    warn("bsys-net: there is no card called ${join(left, " or ")}, which /etc/network/interfaces asks for. $have")
+    warn("bsys-net: the start goes on without ${if left.len() == 1 { "it" } else { "them" }}. If a card of that name comes within a minute, it is still set up.")
+}
+
+priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc, std.sys.Env } {
     let _ = mkdirs(NET_RUN, 493)
     let l = Link.open(0)
     let left = n.auto.clone()
     let clients: Vec<Client> = []
     let code: u8 = 0
-    let end = mono() + 60 * SEC
+    let begun = mono()
+    let end = begun + 60 * SEC
+    let since: u64 = 0
     let said = false
     // The scripts also run once for all together, before the first and after the last.
     let whole = Stanza { name: "--all", family: "meta", method: "none", keys: [], values: [] }
@@ -190,13 +218,13 @@ priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
         left = move wait
         for i in 0..clients.len() { if clients[i].turn(mut l) { settled(n, clients, i) } }
         if left.len() > 0 {
+            if all_seen(begun, mut since) { say_missing(left); code = 1; break }
             // Somebody who looks at a start that hangs should see why.
             if !said && mono() > end - 58 * SEC { said = true; complain("bsys-net: still waits for ${join(left, ", ")}, for a minute at most") }
             sleep_ms(1)
         }
     }
-    for x in left { complain("bsys-net: there is no $x"); code = 1 }
-    if clients.len() == 0 { let _ = hooks(whole, [], "start", "post-up", "if-up.d"); return code }
+    if clients.len() == 0 && left.len() == 0 { let _ = hooks(whole, [], "start", "post-up", "if-up.d"); return code }
     // From here in two: one goes on asking, the other ends when all have an address, or after a minute.
     let ends: [i32; 2] = [-1, -1]
     let _ = Sys.c_pipe2(mut ends, O_CLOEXEC)
@@ -204,8 +232,8 @@ priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
     if pid > 0 {
         close(ends[1])
         let p: [u32; 2] = [ends[0].to_u32(), 1]
-        // That is no failure: the end of a failed service would also end the one that goes on asking.
-        if Sys.c_poll(mut p, 1, 60000) <= 0 { complain("bsys-net: no server gave an address within a minute. It goes on asking.") }
+        // That is no failure. A card that isn't there is one, as in Debian. The unit says KillMode=process, so the other one goes on.
+        if clients.len() > 0 && Sys.c_poll(mut p, 1, 60000) <= 0 { complain("bsys-net: no server gave an address within a minute. It goes on asking.") }
         let _ = hooks(whole, [], "start", "post-up", "if-up.d")
         return code
     }
@@ -216,6 +244,24 @@ priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
     let told = false
     let up: Vec<bool> = [sys_of(c.name, "carrier") == "1" for c in clients]
     loop {
+        if left.len() > 0 {
+            let wait: Vec<str> = []
+            for name in left {
+                if !card_ready(name) { wait.push(name.clone()); continue }
+                complain("bsys-net: $name is there now")
+                if n.stanzas.find_index({ s => s.name == name }) is .None { complain("bsys-net: nothing says what $name should be"); continue }
+                if !bring_up(n, name, mut l) { continue }
+                let metric: u64 = 0
+                for s in n.stanzas { if s.name == name && s.method == "dhcp" { metric = number(s.get("metric")) ?? 0 } }
+                if Client.new(name, metric) is .Some(c) { up.push(sys_of(name, "carrier") == "1"); clients.push(c) } else { complain("bsys-net: can't ask for an address on $name") }
+            }
+            left = move wait
+            if mono() >= end {
+                for x in left { warn("bsys-net: there is still no card called $x. It is not set up.") }
+                left.clear()
+            }
+        }
+        if left.len() == 0 && clients.len() == 0 { return 0 }
         for i in 0..clients.len() { if clients[i].turn(mut l) { settled(n, clients, i) } }
         let all = true
         let next: u64 = std.u64.MAX
@@ -225,6 +271,8 @@ priv fn net_start(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
         let p: Vec<u32> = [events.fd.to_u32(), 1]
         for c in clients { p.push(c.fd.to_u32()); p.push(1) }
         let now = mono()
+        // A card that is waited for is looked for ten times a second.
+        if left.len() > 0 { next = std.num.min(next, now + SEC / 10) }
         let ms: i32 = if next <= now { 0 } else { std.num.min((next - now) / 1000 + 1, 86_400_000).to_i32() }
         let len = p.len()
         let _ = rested(Sys.c_poll(mut p.slice_mut(0, len), len / 2, ms))
@@ -259,9 +307,14 @@ priv fn settled(n: Interfaces, all: Vec<Client>, i: u64) needs { Sys, std.os.Lib
     for s in n.stanzas { if s.name == name && s.method == "dhcp" { let _ = hooks(s, ["up", "post-up"], "start", "post-up", "if-up.d") } }
 }
 
-priv fn net_stop(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
+/// Ends the process that an earlier start left behind, for addresses and cards that were still to come.
+priv fn end_asker() needs { Sys, std.os.Libc } {
     if number((read_text("$NET_RUN/bsys-net.pid") ?? "").trim()) is .Some(p) && (read_text("/proc/$p/cmdline") ?? "").starts_with("bsys-net") { let _ = send(p.to_i32(), 15) }
     let _ = unlink("$NET_RUN/bsys-net.pid")
+}
+
+priv fn net_stop(n: Interfaces) -> u8 needs { Sys, std.os.Libc } {
+    end_asker()
     // At the end of the machine the kernel does the rest, unless somebody wants to do something first.
     let last = exists("/run/bsys/ending")
     let whole = Stanza { name: "--all", family: "meta", method: "none", keys: [], values: [] }

@@ -39,7 +39,7 @@ bernel `a8d2db6`, January 1, 2027, in QEMU with Debian 13 and bsys as process 1.
 
 **What bernel lets through and Linux doesn't.** A root process without any rights can read `/proc/1/environ` and go through `/proc/1/root`, to the disk's device too. It reads `maps` and lists `fd` of other processes as well. Linux asks for all rights that the other process has, or CAP_SYS_PTRACE. Such a process can also make control groups at the top, because bernel gives that folder the mode 755 where Linux has 555. So `CapabilityBoundingSet=` and `SecureBits=` hold less there than they say.
 
-**What else differs.** nginx starts, but without its workers, and answers nobody: `ioctl(FIOASYNC)` on its sockets gives ENOTTY. There is no `/sys/class`, so bsys doesn't look at devices, and the card keeps the name `eth0`. A file that asks for `ens3` costs a minute at the start. The test image changes that line by itself.
+**What else differs.** nginx starts, but without its workers, and answers nobody: `ioctl(FIOASYNC)` on its sockets gives ENOTTY. There is no `/sys/class`, so bsys doesn't look at devices, and the card keeps the name `eth0`. For a file that asks for `ens3` the journal names both, and the start goes on without the net. The test image changes that line by itself.
 
 ## Starting a service all the same
 

@@ -759,6 +759,8 @@ ExecStart=/usr/bin/udevadm settle
 === networking.service.d/50-bsys.conf
 # bsys reads /etc/network/interfaces itself. What it doesn't know it gives to ifup, as before.
 [Service]
+# When one card is missing the start has failed, and the others still need somebody who keeps their addresses.
+KillMode=process
 ExecStart=
 ExecStart=@/usr/lib/bsys/bsys bsys-net network start
 ExecStop=

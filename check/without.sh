@@ -93,7 +93,7 @@ three() { # as on a young kernel: no /sys, control groups, inotify or named pipe
     kill $dns; ip netns del $srv
   else echo "no dnsmasq here, so DHCP isn't checked"; fi
   put "$r/etc/network/interfaces" 'auto never0\niface never0 inet dhcp\n'
-  is "little: and it says what it waits for" "$(timeout 4 nsenter -t "$(cat "$r/pid")" -a chroot "$r" /usr/lib/bsys/bsys network start 2>&1 | grep -c 'still waits for never0')" 1
+  is "little: and it says what it waits for" "$(timeout 4 nsenter -t "$(cat "$r/pid")" -a chroot "$r" /usr/lib/bsys/bsys network start 2>&1 | grep -c 'there is no card called never0, which .* The .*dummy0')" 1
   quiet little
   end little
 }
