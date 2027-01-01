@@ -288,7 +288,7 @@ pub fn dpkg_divert(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env }
     match what {
         "--list" => { for d in all { if file.len() == 0 || glob(file, d.from) || glob(file, d.to) || glob(file, d.by) { say("${named(d)}\n") } }; return 0 }
         "--truename" => { for d in all { if d.from == file { say("${d.to}\n"); return 0 } }; say("$file\n"); return 0 }
-        "--listpackage" => { for d in all { if d.from == file { say(if d.by == ":" { "LOCAL\n" } else { "${d.by}\n" }) } }; return 0 }
+        "--listpackage" => { for d in all { if d.from == file || d.to == file { say(if d.by == ":" { "LOCAL\n" } else { "${d.by}\n" }) } }; return 0 }
         _ => ()
     }
     if !file.starts_with("/") { complain("dpkg-divert: error: filename \"$file\" is not absolute"); return 2 }
@@ -298,9 +298,9 @@ pub fn dpkg_divert(args: Vec<str>) -> u8 needs { Sys, std.os.Libc, std.sys.Env }
         let d = Divert { from: file.clone(), to: to.clone(), by: by.clone() }
         if info("$root$file") is .Some(x) && x.is_dir() { complain("dpkg-divert: error: cannot divert directories"); return 2 }
         if to == file { complain("dpkg-divert: error: cannot divert file '$file' to itself\n\nUse --help for help about diverting files."); return 2 }
-        // Another one for the same file counts first.
-        let near: Vec<Divert> = all.filter { o => o.from == file }
-        for o in all { if o.from != file { near.push(o.clone()) } }
+        // One that has to do with the same file counts before one that only has to do with its new name.
+        let near: Vec<Divert> = all.filter { o => o.from == file || o.to == file }
+        for o in all { if o.from != file && o.to != file { near.push(o.clone()) } }
         for o in near {
             if o.from != file && o.to != to && o.from != to && o.to != file { continue }
             if o.from == d.from && o.to == d.to && o.by == d.by { if !quiet { say("Leaving '${named(d)}'\n") }; return 0 }
