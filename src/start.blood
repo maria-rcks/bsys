@@ -252,7 +252,9 @@ pub fn root_node(what: str) -> Option<str> needs { Sys, std.os.Libc } {
 /// `/init` of the start disk. Its arguments are the words that the kernel had no use for. They are for
 /// the real process 1.
 pub fn start_machine(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
-    for m in [("devtmpfs", "/dev", "devtmpfs", "mode=0755"), ("proc", "/proc", "proc", ""), ("sysfs", "/sys", "sysfs", ""), ("tmpfs", "/run", "tmpfs", "mode=0755")] { let _ = mkdirs(m.1, 493); let _ = mount_here(m.0, m.1, m.2, "nosuid${if m.3.len() > 0 { ",${m.3}" } else { "" }}") }
+    // They stay for the whole machine, so they are as strict as Debian's start disk makes them: nobody needs a device or a
+    // program in there.
+    for m in [("devtmpfs", "/dev", "devtmpfs", "nosuid,mode=0755"), ("proc", "/proc", "proc", "nosuid,nodev,noexec"), ("sysfs", "/sys", "sysfs", "nosuid,nodev,noexec"), ("tmpfs", "/run", "tmpfs", "nosuid,nodev,noexec,mode=0755,size=10%")] { let _ = mkdirs(m.1, 493); let _ = mount_here(m.0, m.1, m.2, m.3) }
     let words = kernel_words(read_text("/proc/cmdline") ?? "")
     let what = ""
     let fs = ""

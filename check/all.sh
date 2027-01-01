@@ -26,6 +26,8 @@ echo; is() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "BAD  $1: wanted
 r=/sys/kernel/rcu_expedited; at=$(cat $r); over() { for i in $(seq 75); do [ -e /run/bsys/settled ] && break; sleep 0.2; done; sleep 0.5; echo "$(cat $r)$(ls /run/bsys/hurry 2>/dev/null)"; }
 if grep -q rcu_expedited=1 /proc/cmdline; then is "what the kernel's line says stays" "$(over)" 1
 else is "the kernel hurries during the start" "$at" 1; for k in 1 2 3; do kill -9 "$(pgrep -xf '/usr/lib/bsys/bsys manager')"; sleep 0.15; done; is "and not after it, with the manager killed three times" "$(over)" 0; fi
+for m in "/run nosuid nodev noexec size=" "/proc nosuid nodev noexec" "/sys nosuid nodev noexec" "/dev nosuid" "/dev/shm nosuid nodev" "/tmp nosuid nodev"; do
+  set -- $m; o=,$(awk -v d="$1" '$2 == d { o = $4 } END { print o }' /proc/self/mounts); d=$1; shift; left=; for w; do case $o in *,$w*) ;; *) left="$left $w";; esac; done; is "$d is mounted as strictly as in Debian" "$left" ""; done
 is "the disk reads ahead as before" "$(cat /sys/block/vda/queue/read_ahead_kb)" 128
 echo "=== end"; systemctl poweroff
 S
