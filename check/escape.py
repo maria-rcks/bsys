@@ -4,6 +4,8 @@ under bsys on a kernel that doesn't know bpf(): who still starts there with Priv
 
 usage: check/escape.py IMAGES [-v] [NAME...]      IMAGES from check/vm-images.sh
 A try that systemd stops and bsys doesn't is an ESCAPE. The other way round, bsys is stricter.
+With VM_KERNEL=FILE bsys runs on that kernel, and systemd still on Debian's. Then there is no third run without bpf(), and
+what doesn't start is listed.
 """
 import concurrent.futures, os, pathlib, re, subprocess, sys, tempfile
 
@@ -106,7 +108,7 @@ def without_bpf(images, folder):
 def machine(images, which, folder, disk=None):
     name = "nobpf" if disk else which
     back = folder.parent / f"{name}.out"
-    out = subprocess.run([str(HERE / "check/vm.sh"), images, which, str(HERE / "check/escape.sh"), "80", "quiet", str(folder)], capture_output=True, text=True, errors="replace", env={**os.environ, "VM_OUT": str(back), **({"VM_BASE": str(disk)} if disk else {})}).stdout
+    out = subprocess.run([str(HERE / "check/vm.sh"), images, which, str(HERE / "check/escape.sh"), "80", "quiet", str(folder)], capture_output=True, text=True, errors="replace", env={**os.environ, "VM_OUT": str(back), "VM_KERNEL": os.environ.get("VM_KERNEL", "") if which == "bsys" else "", **({"VM_BASE": str(disk)} if disk else {})}).stdout
     (folder.parent / f"{name}.console").write_text(out)
     got = {}
     for u, k, v in re.findall(r"@([\w-]+) ([\w-]+)[=:] ?([^\n]*)", back.read_bytes().rstrip(b"\0").decode(errors="replace")):
@@ -119,6 +121,7 @@ def machine(images, which, folder, disk=None):
 def main():
     args = [a for a in sys.argv[1:] if a != "-v"]
     images, only = args[0], args[1:]
+    other_kernel = bool(os.environ.get("VM_KERNEL"))
     work = pathlib.Path(tempfile.mkdtemp(prefix="bsys-escape."))
     folder = work / "t"
     folder.mkdir()
@@ -126,13 +129,16 @@ def main():
     subprocess.run(["cc", "-O1", "-static", "-o", str(folder / "without"), str(HERE / "check/without.c")], check=True)
     (folder / "units").write_text("".join(f"{k}|{v}\n" for k, v in UNITS.items() if not only or k in only))
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        last = pool.submit(without_bpf, images, folder)
+        last = pool.submit(without_bpf, images, folder) if not other_kernel else None
         real, mine = pool.map(lambda w: machine(images, w, folder), ("debian", "bsys"))
-        bare = last.result()
+        bare = last.result() if last else {}
     total = same = 0
-    escapes, stricter, other, worded = [], [], [], []
+    escapes, stricter, other, worded, refused = [], [], [], [], []
     for u, a in sorted(real.items()):
         b = mine.get(u, {})
+        if other_kernel and len(b) <= 2:
+            refused.append(f"{u:18} {UNITS[u][:150]}")
+            continue
         for k, x in a.items():
             y = b.get(k, "nothing")
             total += 1
@@ -153,6 +159,11 @@ def main():
         print(f"{name}: {len(list_)}")
         for l in list_[: 1000 if "-v" in sys.argv else 60]:
             print("   ", l)
+    if other_kernel:
+        print(f"on {os.environ['VM_KERNEL']}: {len(real) - len(refused)} of {len(real)} started, refused:")
+        for l in refused:
+            print("   ", l)
+        return 1 if escapes or not real or not mine else 0
     wrong = [] if bare.get("user", {}).get("bpf", "ENOSYS") == "ENOSYS" else ["bpf() is still there, so this was no kernel without it"]
     for u, b in sorted(bare.items()):
         ran = "bpf" in b

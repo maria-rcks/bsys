@@ -1,6 +1,8 @@
 #!/bin/bash
 # Every check that needs a machine, side by side.
 # usage: check/all.sh IMAGES      after check/vm-images.sh; ends with a line for each check
+# VM_KERNEL=FILE check/all.sh IMAGES [ARCHIVE] runs on that kernel what makes sense without a start disk, modules and
+# /sys/kernel, then check/escape.py, and with ARCHIVE from check/archive.py every service of Debian's packages.
 set -u
 cd "$(dirname "$0")/.."; img=$1; w=$(mktemp -d /tmp/bsys-all.XXXXXX)
 bad=0
@@ -17,7 +19,7 @@ run() { # CHECK SECONDS WORDS NAME
 run broken 120 "" broken; run asked 120 "" asked; run tools 120 "" tools; run paths 90 "" paths; run logins 90 "" logins; run unsafe 60 "" unsafe
 for p in redis-server:redis-server.service memcached:memcached.service at:atd.service postgresql-common:postgresql.service mariadb-server:mariadb.service haproxy:haproxy.service; do run packages 240 "pkg=$p" "package-${p%%:*}"; done
 wait
-for c in repair watchdog; do check/$c.sh "$img" > "$w/$c" 2>&1; echo "=== end" >> "$w/$c"; done
+[ -n "${VM_KERNEL:-}" ] || for c in repair watchdog; do check/$c.sh "$img" > "$w/$c" 2>&1; echo "=== end" >> "$w/$c"; done
 # The kernel hurries while the machine starts (/sys/kernel/rcu_expedited). That ends with the start, also when the
 # manager is killed in the middle of it, and what the kernel's own line says is left alone.
 own=$(mktemp -d); trap 'rm -rf "$own"' EXIT
@@ -31,8 +33,14 @@ for m in "/run nosuid nodev noexec size=" "/proc nosuid nodev noexec" "/sys nosu
 is "the disk reads ahead as before" "$(cat /sys/block/vda/queue/read_ahead_kb)" 128
 echo "=== end"; systemctl poweroff
 S
-check/vm.sh "$img" bsys "$own/hurry.sh" 60 quiet > "$w/hurry" 2>&1 & check/vm.sh "$img" bsys "$own/hurry.sh" 60 "quiet rcupdate.rcu_expedited=1" > "$w/hurry-kept" 2>&1 & wait
+if [ -z "${VM_KERNEL:-}" ]; then
+  check/vm.sh "$img" bsys "$own/hurry.sh" 60 quiet > "$w/hurry" 2>&1 & check/vm.sh "$img" bsys "$own/hurry.sh" 60 "quiet rcupdate.rcu_expedited=1" > "$w/hurry-kept" 2>&1 & wait
+fi
 for f in "$w"/*; do count "$f" "$(basename "$f")"; done
 check/power.sh "$img" 8 | tee "$w/power"; [ "$(grep -c 'LEFT active active active' "$w/power")" = 8 ] || bad=1
+if [ -n "${VM_KERNEL:-}" ]; then
+  python3 check/escape.py "$img" || bad=1
+  [ -z "${2:-}" ] || python3 check/archive_units.py "$img" "$2" --start || bad=1
+fi
 echo "consoles in $w"
 [ $bad = 0 ] && echo "all of it passed" || { echo "SOMETHING IS WRONG, see above"; exit 1; }

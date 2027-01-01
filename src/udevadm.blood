@@ -249,7 +249,8 @@ priv fn udev_settle(args: Vec<str>) -> u8 needs { Sys, std.os.Libc } {
         if until.len() > 0 && exists(until) { return 0 }
         // The daemon takes the file away when nothing is left, so it has to be gone twice in a row.
         if exists("/run/udev/queue") || !exists("/run/udev/cold") { quiet = 0 } else { quiet += 1 }
-        if quiet >= 3 { return 0 }
+        // Without /sys nobody looks at devices, so there is nothing to wait for.
+        if quiet >= 3 || until.len() == 0 && !exists("/sys/kernel") { return 0 }
         if mono() >= end { return 1 }
         sleep_ms(2)
         continue()

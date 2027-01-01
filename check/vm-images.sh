@@ -58,6 +58,7 @@ After=systemd-remount-fs.service
 ConditionPathExists=!/sys/class/net
 [Service]
 Type=oneshot
+RemainAfterExit=yes
 ExecStart=/bin/sed -i s/ens3/eth0/ /etc/network/interfaces
 U
   mkdir -p "$root/etc/systemd/system/multi-user.target.wants" "$root/etc/systemd/system/sysinit.target.wants"

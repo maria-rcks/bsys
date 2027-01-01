@@ -2,19 +2,44 @@
 
 Written for the kernel bernel, January 1, 2027. A service whose unit asks for a protection gets it, or it doesn't start and the journal says which setting failed and why. So each call below that a kernel doesn't have keeps services from starting.
 
-The calls were recorded, not guessed: bsys started all 1,930 services of Debian 13's packages on Linux, each with its own settings and `/usr/bin/true` as its program, under `strace`. 1,926 of them got as far as their program. (Eleven of these forbid `/usr/bin/true` itself with `NoExecPaths=`. Two were tried under systemd and end the same way.) Of the other four, two stop under systemd as well, because their folder is missing in this test. The last two forbid rights that don't exist (`CAP_MAC_*`, `CAP_SYS_BPF`) and were refused in this run. Since then bsys starts them: it takes the first as a pattern and names the second in the journal. 479 services need something that bernel's `main` (`2512fb1`) doesn't have. The sums are worked out from the recorded calls and bernel's source. The table and its sums are worked out, not run on bernel, and whether a program itself runs there is another question.
+The calls were recorded, not guessed: bsys started all 1,930 services of Debian 13's packages on Linux, each with its own settings and `/usr/bin/true` as its program, under `strace`. 1,926 of them got as far as their program. (Eleven of these forbid `/usr/bin/true` itself with `NoExecPaths=`. Two were tried under systemd and end the same way.) Of the other four, two stop under systemd as well, because their folder is missing in this test. The last two forbid rights that don't exist (`CAP_MAC_*`, `CAP_SYS_BPF`) and were refused in this run. Since then bsys starts them: it takes the first as a pattern and names the second in the journal. 479 services need something that bernel's `main` (`2512fb1`) doesn't have. The sums are worked out from the recorded calls and bernel's source. The sums of the steps are worked out. Only the one for today's bernel was run there, see below. Whether a program itself runs is another question.
 
 ## What ran on bernel
 
-bernel `a8d2db6`, January 1, 2027, in QEMU with Debian 13 and bsys as process 1. One command starts it, and the script is any that `check/vm.sh` takes:
+bernel `a8d2db6`, January 1, 2027, in QEMU with Debian 13 and bsys as process 1. One command runs every check that makes sense there, in four minutes on four processors, and ends with what starts and what is refused:
 
-    VM_KERNEL=bernel/out/bernel check/vm.sh IMAGES bsys check/asked.sh 60
+    VM_KERNEL=bernel/out/bernel check/all.sh IMAGES ARCHIVE
 
-- **The system comes up**: nginx, ssh, cron and D-Bus run, the card gets its address from QEMU's DHCP server, `su` gets its user's folder, and `systemctl reboot` and `poweroff` end it.
-- **`check/asked.sh`: 48 of 52.** bernel has no control groups for `cpuset` and `io`, so `AllowedCPUs=` and the two limits for disks don't work, and the journal says so. It has no `SCHED_RESET_ON_FORK` either. Without it bsys's manager doesn't put itself before its services, because they would inherit that.
-- **Steps 1 and 2 of the table below are there.** `nosuid`, `nodev`, `noexec` and a read-only bind mount hold, and so do the bounding set, ambient rights and "no new rights". `SecureBits=` is accepted.
-- **Steps 3 to 5 and 7 to 11 are missing.** `unshare` of every kind, filters and `bpf` answer ENOSYS, real-time scheduling EPERM. Landlock was not tried. Of this image's own services two stay off for that: `rsyslog` (namespaces, filters, devices) and `e2scrub_reap` (a network of its own).
-- **There is no `/sys/class`**, so bsys doesn't look at devices, and the card keeps the name `eth0`. A file that asks for `ens3` costs a minute of waiting at the start. The test image changes that line by itself.
+`ARCHIVE` comes from `check/archive.py`. Without it the list of Debian's services is left out. A single check runs with `VM_KERNEL=bernel/out/bernel check/vm.sh IMAGES bsys check/asked.sh 60`. The command says "SOMETHING IS WRONG" as long as bernel lacks something: the lines before it are the list.
+
+- **1,482 of Debian's 1,930 services start**, each with its own settings and `/usr/bin/true` as its program. On Debian's kernel it is 1,917. (11 of the other 13 forbid `/usr/bin/true` itself, and two want a folder that is missing here.) 1,480 were worked out for step 2 of the table below.
+- **With `X-BsysUnprotected=yes` all but 51 start.** 48 of these have a user or folders that need mount namespaces, and three want real-time scheduling.
+- **The journal names a reason for all 448.** The first one that bsys meets is counted here, and many lack more than one:
+
+| Services | What is missing first |
+|---|---|
+| 231 | mount namespaces |
+| 92 | BPF programs for devices: 34 with a device list of their own, 58 with `PrivateDevices=` and too many rights to do without |
+| 68 | a host name of its own |
+| 21 | network namespaces |
+| 19 | BPF programs for addresses |
+| 11 | IPC namespaces |
+| 4 | filters |
+| 2 | real-time scheduling |
+
+| Check | On bernel | What differs |
+|---|---|---|
+| `escape.py` | 7 of 75 ways to lock in start | 15 ways out, see below. They are bernel's |
+| `asked.sh` | 49 of 53 | no control groups `cpuset` and `io` (3), no `SCHED_RESET_ON_FORK`: without it bsys's manager doesn't put itself before its services, because they would inherit that |
+| `broken.sh`, `logins.sh` | 20 of 21, 23 of 26 | `rsyslog` and `e2scrub_reap` stay off, and nginx takes ten seconds to stop |
+| `paths.sh`, `power.sh` | 14 of 14, 8 of 8 | |
+| `tools.sh` | 47 of 49 | no `/proc/sys/kernel/panic`, and no devices without `/sys` |
+| `unsafe.sh` | 14 of 19 | needs mount namespaces |
+| `packages.sh` | at and postgresql run | haproxy, mariadb, memcached and redis are refused. The packages themselves install and go |
+
+**What bernel lets through and Linux doesn't.** A root process without any rights can read `/proc/1/environ` and go through `/proc/1/root`, to the disk's device too. It reads `maps` and lists `fd` of other processes as well. Linux asks for all rights that the other process has, or CAP_SYS_PTRACE. Such a process can also make control groups at the top, because bernel gives that folder the mode 755 where Linux has 555. So `CapabilityBoundingSet=` and `SecureBits=` hold less there than they say.
+
+**What else differs.** nginx starts, but without its workers, and answers nobody: `ioctl(FIOASYNC)` on its sockets gives ENOTTY. There is no `/sys/class`, so bsys doesn't look at devices, and the card keeps the name `eth0`. A file that asks for `ens3` costs a minute at the start. The test image changes that line by itself.
 
 ## Starting a service all the same
 

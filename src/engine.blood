@@ -54,6 +54,9 @@ pub fn JobEnd.word(s: JobEnd) -> str {
 pub struct Engine {
     /// How far `prepare` got.
     ahead: u64 = 0
+    /// Pipes for output that are new, and since when. What a service leaves in one that nobody has open is gone when it
+    /// ends, and the log may open it only a moment later.
+    fresh: Vec<(i32, u64)> = []
     /// Services whose process is to be made next, all together.
     wave: Vec<Next> = []
     /// Units whose main process has its signal, while the others in the group still wait for theirs, and since when.
@@ -666,7 +669,7 @@ pub fn Engine.prepare(mut e: Engine) -> bool needs { Sys, std.os.Libc } {
         // Something is left of an earlier life. That is for the start itself to look at.
         if e.g.old { e.r[i].group = ""; continue }
         e.r[i].made = e.r[i].group.len() > 0
-        let _ = try Sys.c_mkfifo(cstr("${e.run}/log/${e.u[i].name}").view_of(), 384)
+        e.make_pipe(i)
         return true
     }
     false
@@ -939,8 +942,28 @@ fn Engine.send_wave(mut e: Engine) needs { Sys, std.os.Libc, std.sys.Env } {
     }
 }
 
-fn Engine.start_facts(e: Engine, i: u64, sub: Sub) -> Start needs { Sys, std.os.Libc } {
-    let _ = try Sys.c_mkfifo(cstr("${e.run}/log/${e.u[i].name}").view_of(), 384)
+priv const FIONREAD: i32 = 0x541b
+
+/// The pipe for a unit's output. It stays open here until the log has read it.
+fn Engine.make_pipe(mut e: Engine, i: u64) needs { Sys, std.os.Libc } {
+    let now = mono()
+    let gone: u64 = 0
+    // The oldest first. Ten seconds are enough for a log that has to start again itself.
+    while gone < e.fresh.len() && (now - e.fresh[gone].1 > 10 * SEC || e.fresh.len() - gone > 200) {
+        let n: [i32; 1] = [0]
+        if Sys.c_ioctl(e.fresh[gone].0, FIONREAD, Sys.c_addr32(mut n, b"\0", 0)) == 0 && n[0].black_box() > 0 && e.fresh.len() - gone < 400 { break }
+        close(e.fresh[gone].0)
+        gone += 1
+    }
+    if gone > 0 { e.fresh = e.fresh.slice(gone, e.fresh.len()) }
+    let path = "${e.run}/log/${e.u[i].name}"
+    if !(try { Sys.c_mkfifo(cstr(path).view_of(), 384)? == 0 } catch { std.os.Errno { .. } => false }) { return }
+    let fd = open(path, O_RDWR | O_NONBLOCK, 0)
+    if fd >= 0 { e.fresh.push((fd, now)) }
+}
+
+fn Engine.start_facts(mut e: Engine, i: u64, sub: Sub) -> Start needs { Sys, std.os.Libc } {
+    e.make_pipe(i)
     let vars = e.vars.clone()
     if e.r[i].main > 0 { vars.push("MAINPID=${e.r[i].main}") }
     if sub == .Stop || sub == .StopPost {

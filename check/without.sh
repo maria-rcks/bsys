@@ -77,6 +77,7 @@ three() { # as on a young kernel: no /sys, control groups, inotify or named pipe
   look little
   is "little: it says once what is missing" "$(grep -c 'goes without /sys .*control groups .*inotify .*named pipes ' "$r/console")" 1
   is "little: and nothing on the console but that and one line for each unit in trouble" "$(grep -vcE 'goes without|lost.service: Not started' "$r/console") $(grep -c 'bad.service: ' "$r/console")" "1 1"
+  is "little: nobody waits for devices that are never looked at" "$(inside "$r" /bin/busybox timeout 5 /usr/lib/bsys/bsys udevadm settle; echo $?)" 0
   # The network too: a card with an address by hand, and one that never comes.
   put "$r/etc/network/interfaces" 'auto lo dummy0\niface lo inet loopback\niface dummy0 inet static\n address 10.9.8.7/24\n mtu 1400\n'
   local n; n="nsenter -t $(cat "$r/pid") -n ip"; $n link add dummy0 type dummy
