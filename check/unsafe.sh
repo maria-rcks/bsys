@@ -17,6 +17,18 @@ systemctl start fine.service; is "a protection that is turned off is not missed"
 mkdir -p /etc/systemd/system/soon.service.d; printf '[Service]\nX-BsysUnprotected=yes\n' > /etc/systemd/system/soon.service.d/allow.conf
 systemctl daemon-reload; systemctl start soon.service; is "its own drop-in lets it start, one for all units didn't" "$(systemctl is-active soon.service)" active
 
+# What the kernel itself refuses is left out with that line too, and only that. Who it runs as never is.
+unit part.service <<<$'[Service]\nExecStart=/bin/sleep 1000\nUser=dev\nAppArmorProfile=no-such-profile\nPrivateTmp=yes\nNoNewPrivileges=yes\nSystemCallFilter=@system-service\nCapabilityBoundingSet=CAP_KILL\nProtectSystem=strict'
+systemctl daemon-reload; systemctl start part.service; sleep 0.5; is "a protection that the kernel refuses keeps it from starting" "$(systemctl is-active part.service)" failed
+mkdir -p /etc/systemd/system/part.service.d; printf '[Service]\nX-BsysUnprotected=yes\n' > /etc/systemd/system/part.service.d/allow.conf
+systemctl daemon-reload; systemctl reset-failed part.service; systemctl start part.service; sleep 0.5; is "its own drop-in lets it start" "$(systemctl is-active part.service)" active
+p=$(systemctl show -P MainPID part.service); is "as the user it asks for, and with all else in place" "$(awk '/^(Uid|NoNewPrivs|Seccomp|CapBnd):/ {printf "%s ", $2}' /proc/$p/status)$(awk '$5 == "/tmp" {r = $4} END {print r ~ /private/}' /proc/$p/mountinfo) $(grep -c ' / / ro' /proc/$p/mountinfo)" "$(id -u dev) 0000000000000020 1 2 1 1"
+is "and the journal says what is missing" "$(journalctl -u part -o cat --no-pager | grep -c 'X-BsysUnprotected=yes, so it starts without AppArmorProfile=')" 1
+journalctl -u part -n 6 -o cat --no-pager
+unit who.service <<<$'[Service]\nExecStart=/bin/sleep 1000\nUser=no-such-user\nX-BsysUnprotected=yes'
+mkdir -p /etc/systemd/system/who.service.d; printf '[Service]\nX-BsysUnprotected=yes\n' > /etc/systemd/system/who.service.d/allow.conf
+systemctl daemon-reload; systemctl start who.service 2>/dev/null; sleep 0.5; is "but never as somebody else" "$(systemctl is-active who.service)" failed
+
 echo secret > /root/cred; chmod 600 /root/cred
 unit dyn.service <<<$'[Service]\nType=oneshot\nDynamicUser=yes\nStateDirectory=dyn\nRuntimeDirectory=dyn\nLoadCredential=a:/root/cred\nSetCredential=b:two\nExecStart=/bin/sh -c "id; stat -c %%U /var/lib/dyn/ $STATE_DIRECTORY; cat $CREDENTIALS_DIRECTORY/a $CREDENTIALS_DIRECTORY/b; echo x >> $STATE_DIRECTORY/log; ls -la /var/lib/private; touch /dev/shm/left; env | sort"\nStandardOutput=file:/var/log/dyn'
 systemctl daemon-reload; systemctl start dyn.service; is "a dynamic user runs" "$?" 0

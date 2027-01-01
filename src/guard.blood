@@ -175,7 +175,7 @@ priv fn hang(group: str, kind: u32, hook: u32, p: Vec<u64>) -> str needs { Sys, 
         let _ = try Sys.c_syscall(321, 5, q, 128, 0, 0)
         let t = std.text.from_utf8_lossy(log.view_range(0, std.bytes.find_byte(log, 0, 65536, 0))).split("\n")
         let last = if t.len() > 3 { join(t.slice(t.len() - 4, t.len()), "; ") } else { join(t, "; ") }
-        return "the kernel refused its program (error ${0 - fd}, $last)"
+        return "the kernel refused its program (error ${0 - fd}${if last.trim().len() > 0 { ", $last" } else if fd == -38 { ", the kernel doesn't have it" } else { "" }})"
     }
     if code[0].black_box() == 0 || name.byte(0).black_box() == 0 || a[0].black_box() == 0 { return "it was gone too early" }
     let dir = open(group, O_RDONLY | O_DIRECTORY, 0)

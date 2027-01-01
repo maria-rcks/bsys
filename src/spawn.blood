@@ -31,7 +31,7 @@ pub fn spawn(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, std
 pub fn spawn_into(u: Unit, c: Command, s: Start, dir: i32) -> i32 needs { Sys, std.os.Libc, std.sys.Env } {
     let pid = new_process(CLONE_PARENT, 0, dir)
     if pid == 0 {
-        let why = child(u, c, s)
+        let why = if u.unprotected && !c.full_rights { child_without(u, c, s) } else { child(u, c, s, false, false) }
         Sys.c_exit(why)
     }
     pid.to_i32()
@@ -77,14 +77,72 @@ priv fn told(op: u64, a: u64, b: u64) -> i32 needs { Sys, std.os.Libc } { asked_
 /// What the kernel answers to a question of prctl(2), or its error as a negative number.
 priv fn prctl_says(op: u64, a: u64, b: u64) -> i32 needs { Sys, std.os.Libc } { try { Sys.c_syscall(157, op, a, b, 0, 0)?.to_i32() } catch { std.os.Errno { code } => 0 - code } }
 
-/// Runs in the new process. Answers only when something failed.
-priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, std.sys.Env } {
+/// With `X-BsysUnprotected=yes`. A process of its own puts everything in place first, as the program will have it. What the
+/// kernel refuses there is left out, by name, and the next one tries again. All else still holds.
+priv fn child_without(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, std.sys.Env } {
+    let v = u.clone()
     let _ = Sys.c_setsid()
-    let none: [u64; 16] = [0; 16]
-    // All others mean the usual since the manager began. This one it ignores for itself.
-    if u.hear_sigpipe { let _ = Sys.c_signal(13, 0) }
-    let _ = Sys.c_sigprocmask(2, none, 0)
-    // Until the program starts, what goes wrong has to be in the log, also when the unit sends its own errors elsewhere.
+    let _ = to_log(v, c, s)
+    for _ in 0..40 {
+        let ends: [i32; 2] = [-1, -1]
+        if Sys.c_pipe2(mut ends, O_CLOEXEC) != 0 { break }
+        let pid: i64 = new_process(0, 17, -1)
+        if pid == 0 {
+            // What goes wrong is for the one who asked, not for the log.
+            let _ = Sys.c_dup2(ends[1], 2)
+            close(ends[1])
+            Sys.c_exit(child(v, c, s, true, true))
+        }
+        close(ends[1])
+        let said = if pid > 0 { said_by(ends[0]) } else { "" }
+        close(ends[0])
+        let st: i32 = 0
+        if pid > 0 { let _ = Sys.c_waitpid(pid.to_i32(), mut st, 0) }
+        // A filter that ends it for the call to end is in place.
+        if pid <= 0 || st == 0 || st & 127 == 31 { break }
+        let .Some(t) = after(said, "bsys: Not started, because ") else { break }
+        let at = place_of(t, " can't be put in place: ")
+        if at == t.len() || !leave_out(mut v, t[0..at].clone(), t.contains("a filter for system calls")) { break }
+        // Those that were left out before had filters of their own, which are only missed now.
+        let what = if at == 0 { "the filters of the settings above" } else { t[0..at].clone() }
+        complain("bsys: X-BsysUnprotected=yes, so it starts without $what: ${t[at + 23..].trim()}")
+    }
+    child(v, c, s, false, true)
+}
+
+/// Takes settings out of a unit. False when one of them isn't a protection but says what the program works with: without
+/// its user or its folders it would do something else, or the same with more rights.
+fn leave_out(mut u: Unit, names: str, filter: bool) -> bool {
+    if filter { u.filters = []; return true }
+    for n in fields(names) {
+        match n {
+            "PrivateTmp=" => u.private_tmp = false, "ProtectSystem=" => u.protect_system = "", "ProtectHome=" => u.protect_home = ""
+            "ReadOnlyPaths=" => u.read_only = [], "ReadWritePaths=" => u.read_write = [], "InaccessiblePaths=" => u.hidden = []
+            "PrivateDevices=" => { u.locks.devices = false; u.locks.no_rules = false }
+            "ProtectKernelTunables=" => u.locks.tunables = false, "ProtectHostname=" => u.locks.hostname = false, "ProtectControlGroups=" => u.locks.cgroups = ""
+            "ProtectKernelModules=" => u.locks.modules = false, "ProtectKernelLogs=" => u.locks.kernel_log = false
+            "ProtectProc=" => u.locks.proc_ = "", "ProcSubset=" => u.locks.only_pids = false
+            "PrivateMounts=" => u.locks.mounts = false, "PrivateIPC=" => u.locks.ipc = false, "PrivateNetwork=" => u.locks.net = false
+            "NoExecPaths=" => u.locks.no_exec = [], "ExecPaths=" => u.locks.exec = []
+            "PrivateUsers=" => u.locks.users = "", "CapabilityBoundingSet=" => u.caps_bound = .None, "SecureBits=" => u.locks.secure_bits = 0
+            "NoNewPrivileges=" => u.no_new_rights = false, "AppArmorProfile=" => u.locks.apparmor = "", "KeyringMode=" => u.locks.keyring = ""
+            _ => { if !n.starts_with("Limit") { return false }; u.limits.retain { l => "Limit${limit_name(l.what)}=" != n } }
+        }
+    }
+    true
+}
+
+priv fn place_of(s: str, what: str) -> u64 { let a: [u8] = s; let b: [u8] = what; std.bytes.find(a, 0, a.len(), b) }
+
+priv fn said_by(fd: i32) -> str needs { Sys } {
+    let out = std.bytes.Bytes.new()
+    let b: [u8; 1024] = [0; 1024]
+    loop { let n: i64 = try { Sys.c_read(fd, mut b)? } catch { std.os.Errno { .. } => 0 }; if n <= 0 { break }; out.push_bytes(b[0..n.to_u64()]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Sends what goes wrong to the log until the program starts, also when the unit sends its own errors elsewhere.
+priv fn to_log(u: Unit, c: Command, s: Start) -> Talk needs { Sys, std.os.Libc } {
     let talk = Talk { own: -1, log: -1 }
     if s.fifo.len() > 0 {
         let name = if u.ident.len() > 0 { u.ident.clone() } else { base_of(c.path) }
@@ -101,6 +159,18 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
         close(quick)
         close(slow)
     }
+    talk
+}
+
+/// Runs in the new process. Answers only when something failed. `trial`: it stops before the program would start.
+/// `logged`: [[to_log]] was called already.
+priv fn child(u: Unit, c: Command, s: Start, trial: bool, logged: bool) -> i32 needs { Sys, std.os.Libc, std.sys.Env } {
+    let _ = Sys.c_setsid()
+    let none: [u64; 16] = [0; 16]
+    // All others mean the usual since the manager began. This one it ignores for itself.
+    if u.hear_sigpipe { let _ = Sys.c_signal(13, 0) }
+    let _ = Sys.c_sigprocmask(2, none, 0)
+    let talk = if logged { Talk { own: -1, log: if trial { -1 } else { Sys.c_fcntl(2, 1030, 3 + s.sockets.len().to_i64() + 16) } } } else { to_log(u, c, s) }
     // Who it runs as. Read while the usual files are still in reach.
     let root = User { name: "root", uid: 0, gid: 0, home: "/root", shell: "/bin/sh" }
     let changes = u.user.len() > 0 && !c.full_rights && !c.keep_user
@@ -115,7 +185,7 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
 
     // Input and output. The log pipe is opened for reading too: then writing to it never fails,
     // not even while nobody reads.
-    let err = open_outputs(u, s, who, gid)
+    let err = if trial { 0 } else { open_outputs(u, s, who, gid) }
     if err != 0 { return err }
     if talk.log >= 0 && !goes_to_log(u, s, if u.stderr == "inherit" { u.stdout } else { u.stderr }) {
         talk.own = Sys.c_fcntl(2, 1030, 3 + s.sockets.len().to_i64() + 16)
@@ -237,6 +307,11 @@ priv fn child(u: Unit, c: Command, s: Start) -> i32 needs { Sys, std.os.Libc, st
             if r == 0 && prctl_says(39, 0, 0) != 1 { r = 38 }
             if r != 0 { return not_kept(227, "NoNewPrivileges=", "can't give up new rights", r) }
         }
+    }
+
+    if trial {
+        if !c.full_rights { for f in u.filters { let r = load_filter(f); if r != 0 { return not_kept(228, filter_settings(u), "the kernel refuses a filter for system calls", r) } } }
+        return 0
     }
 
     let dir = if u.work_dir == "~" { who.home.clone() } else if u.work_dir.len() > 0 { u.work_dir.clone() } else { if system { "/" } else { env("HOME") ?? "/" } }

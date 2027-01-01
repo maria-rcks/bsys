@@ -48,8 +48,21 @@ ExecStart=/usr/bin/python3 /usr/local/bin/vm-clock
 StandardOutput=file:/dev/ttyS0
 StandardError=inherit
 U
+  # A kernel without /sys/class/net, as bernel is, leaves the card its first name.
+  cat > "$root/etc/systemd/system/vm-card.service" <<'U'
+[Unit]
+Description=The name of the card
+DefaultDependencies=no
+Before=networking.service
+After=systemd-remount-fs.service
+ConditionPathExists=!/sys/class/net
+[Service]
+Type=oneshot
+ExecStart=/bin/sed -i s/ens3/eth0/ /etc/network/interfaces
+U
   mkdir -p "$root/etc/systemd/system/multi-user.target.wants" "$root/etc/systemd/system/sysinit.target.wants"
   ln -sf ../vm-debug.service "$root/etc/systemd/system/sysinit.target.wants/vm-debug.service"
+  ln -sf ../vm-card.service "$root/etc/systemd/system/sysinit.target.wants/vm-card.service"
   ln -sf ../vm-test.service "$root/etc/systemd/system/multi-user.target.wants/vm-test.service"
   ln -sf ../vm-clock.service "$root/etc/systemd/system/sysinit.target.wants/vm-clock.service"
   if [ -x "$root/home/dev/.local/bin/t3" ]; then

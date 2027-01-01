@@ -2,15 +2,39 @@
 
 Written for the kernel bernel, January 1, 2027. A service whose unit asks for a protection gets it, or it doesn't start and the journal says which setting failed and why. So each call below that a kernel doesn't have keeps services from starting.
 
-The calls were recorded, not guessed: bsys started all 1,930 services of Debian 13's packages on Linux, each with its own settings and `/usr/bin/true` as its program, under `strace`. 1,926 of them got as far as their program. (Eleven of these forbid `/usr/bin/true` itself with `NoExecPaths=`. Two were tried under systemd and end the same way.) Of the other four, two stop under systemd as well, because their folder is missing in this test. The last two forbid rights that don't exist (`CAP_MAC_*`, `CAP_SYS_BPF`) and were refused in this run. Since then bsys starts them: it takes the first as a pattern and names the second in the journal. 479 services need something that bernel's `main` (`2512fb1`) doesn't have. The sums are worked out from the recorded calls and bernel's source. Nothing here ran on bernel, and whether a program itself runs there is another question.
+The calls were recorded, not guessed: bsys started all 1,930 services of Debian 13's packages on Linux, each with its own settings and `/usr/bin/true` as its program, under `strace`. 1,926 of them got as far as their program. (Eleven of these forbid `/usr/bin/true` itself with `NoExecPaths=`. Two were tried under systemd and end the same way.) Of the other four, two stop under systemd as well, because their folder is missing in this test. The last two forbid rights that don't exist (`CAP_MAC_*`, `CAP_SYS_BPF`) and were refused in this run. Since then bsys starts them: it takes the first as a pattern and names the second in the journal. 479 services need something that bernel's `main` (`2512fb1`) doesn't have. The sums are worked out from the recorded calls and bernel's source. The table and its sums are worked out, not run on bernel, and whether a program itself runs there is another question.
+
+## What ran on bernel
+
+bernel `a8d2db6`, January 1, 2027, in QEMU with Debian 13 and bsys as process 1. One command starts it, and the script is any that `check/vm.sh` takes:
+
+    VM_KERNEL=bernel/out/bernel check/vm.sh IMAGES bsys check/asked.sh 60
+
+- **The system comes up**: nginx, ssh, cron and D-Bus run, the card gets its address from QEMU's DHCP server, `su` gets its user's folder, and `systemctl reboot` and `poweroff` end it.
+- **`check/asked.sh`: 48 of 52.** bernel has no control groups for `cpuset` and `io`, so `AllowedCPUs=` and the two limits for disks don't work, and the journal says so. It has no `SCHED_RESET_ON_FORK` either. Without it bsys's manager doesn't put itself before its services, because they would inherit that.
+- **Steps 1 and 2 of the table below are there.** `nosuid`, `nodev`, `noexec` and a read-only bind mount hold, and so do the bounding set, ambient rights and "no new rights". `SecureBits=` is accepted.
+- **Steps 3 to 5 and 7 to 11 are missing.** `unshare` of every kind, filters and `bpf` answer ENOSYS, real-time scheduling EPERM. Landlock was not tried. Of this image's own services two stay off for that: `rsyslog` (namespaces, filters, devices) and `e2scrub_reap` (a network of its own).
+- **There is no `/sys/class`**, so bsys doesn't look at devices, and the card keeps the name `eth0`. A file that asks for `ens3` costs a minute of waiting at the start. The test image changes that line by itself.
+
+## Starting a service all the same
+
+`X-BsysUnprotected=yes` in a service's own drop-in, `/etc/systemd/system/NAME.service.d/allow.conf`, lets it start without what the kernel refuses:
+
+    [Service]
+    X-BsysUnprotected=yes
+
+- **Only what is refused is left out**, and the journal names each setting at each start. A process of its own tries everything first, and what works there stays in place. On bernel a service with `User=`, `NoNewPrivileges=`, `CapabilityBoundingSet=` and `ProtectSystem=strict` loses only the last.
+- **Settings that need the same call go together.** Without mount namespaces these are all that change the view of the files. Without filters these are all filters.
+- **It never drops who a program runs as or what it works with**: users, groups, `DynamicUser=`, ambient rights, `RootDirectory=`, `BindPaths=`, `TemporaryFileSystem=` and the service's own folders. Such a service stays off.
+- **On a kernel that has everything the line changes nothing**, but for the protections bsys itself can't give.
 
 ## How many services start, step by step
 
 | Step | What the kernel can do then | Services that start |
 |---|---|---|
-| today | users, groups, limits, `umask`, no new rights, rings of keys | 1,447 |
+| at `2512fb1` | users, groups, limits, `umask`, no new rights, rings of keys | 1,447 |
 | 1 | real `nosuid`, `nodev`, `noexec` | 1,447 |
-| 2 | single capabilities, bounding and ambient set, securebits | 1,480 |
+| 2, `a8d2db6` is here | single capabilities, bounding and ambient set, securebits | 1,480 |
 | 3 | mount and user namespaces | 1,613 |
 | 4 | PID, IPC and network namespaces | 1,617 |
 | 5 | seccomp | 1,672 |
@@ -22,7 +46,7 @@ The calls were recorded, not guessed: bsys started all 1,930 services of Debian 
 | 10 | control group namespace | 1,923 |
 | 11 | real-time scheduling | 1,926 |
 
-- **Step 1 adds no service, and the later steps are worth less without it.** The kernel accepts the three flags and ignores them, so bsys can't notice. Every mount it makes for a service relies on them.
+- **Step 1 adds no service, and the later steps are worth less without it.** A kernel that accepts the three flags and ignores them, as bernel did at `2512fb1`, can't be noticed. Every mount it makes for a service relies on them.
 - **Step 8 is the largest single gain.** `PrivateDevices=`, which 190 services use, also means `DevicePolicy=closed`, and that is a BPF program. Right after step 5, without step 7, it brings 99 services. The host name alone brings 25. Both together bring 221.
 - **`PrivateDevices=` doesn't wait for step 8 any more.** When `bpf()` answers ENOSYS, EINVAL or EOPNOTSUPP for a device program, bsys keeps the promise with what it has already: a `/dev` of its own with the harmless devices, `nodev` on every other mount, and no right to make nodes. For that the kernel needs mount namespaces, a recursive `mount_setattr(MOUNT_ATTR_NODEV)`, and `mount(MS_REMOUNT | MS_BIND)` that sets a mount's own flags and can take `nodev` away again. `nodev` has to hold for paths through `/proc/PID/root` as well, by the flags of the mount that is reached. It covers 128 of the 190 services. The journal says so at each start. Refused are programs with CAP_SYS_ADMIN or CAP_SYS_PTRACE, which could mount devices or reach them through another process, those with a device list of their own, and users in a group such as `disk`. A service with its own user also loses these two rights from its bounding set. The sums in the tables here don't count this.
 - **Most services need several steps at once.** That is why 3 and 5 look small although 437 and 299 services use them.
